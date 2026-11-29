@@ -5,9 +5,10 @@ use std::collections::HashMap;
 use crate::ast::*;
 use crate::diag::Diagnostic;
 use crate::lexer::Span;
+use crate::load::{FileDiagnostic, SourceFile};
 
-pub fn check(module: &Module) -> Vec<Diagnostic> {
-    let mut cx = Checker::new(module);
+pub fn check(files: &[SourceFile]) -> Vec<FileDiagnostic> {
+    let mut cx = Checker::new(files);
     cx.run();
     cx.diags
 }
@@ -190,12 +191,21 @@ struct Sig {
     ret: Ty,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum Def {
     Struct(usize),
     Enum(usize),
     Global(usize),
     Fn(usize),
+}
+
+/// What a top-level name means inside one file.
+#[derive(Clone, Copy)]
+enum Name {
+    Own(Def),
+    Imported(Def),
+    /// Imported from more than one file; an error only if used.
+    Ambiguous,
 }
 
 /// Definite-assignment state at one point in a function body.
@@ -238,7 +248,13 @@ struct Local {
 }
 
 struct Checker<'a> {
-    names: HashMap<&'a str, Def>,
+    files: &'a [SourceFile],
+    /// The file being checked; diagnostics and name lookups use it.
+    file: usize,
+    /// Per file.
+    names: Vec<HashMap<&'a str, Name>>,
+    /// Declaring file and whether the item is `public`.
+    defs: HashMap<Def, (usize, bool)>,
     struct_decls: Vec<&'a StructDecl>,
     structs: Vec<Slot<Vec<(String, Ty)>>>,
     enum_decls: Vec<&'a EnumDecl>,
@@ -254,13 +270,16 @@ struct Checker<'a> {
     /// Joined flow at the `break`s of each enclosing loop or switch, innermost last.
     breaks: Vec<Flow>,
     continues: Vec<Flow>,
-    diags: Vec<Diagnostic>,
+    diags: Vec<FileDiagnostic>,
 }
 
 impl<'a> Checker<'a> {
-    fn new(module: &'a Module) -> Self {
+    fn new(files: &'a [SourceFile]) -> Self {
         let mut cx = Checker {
-            names: HashMap::new(),
+            files,
+            file: 0,
+            names: vec![HashMap::new(); files.len()],
+            defs: HashMap::new(),
             struct_decls: Vec::new(),
             structs: Vec::new(),
             enum_decls: Vec::new(),
@@ -277,12 +296,21 @@ impl<'a> Checker<'a> {
             continues: Vec::new(),
             diags: Vec::new(),
         };
+        for (file, source) in files.iter().enumerate() {
+            cx.file = file;
+            cx.declare_items(&source.module);
+        }
+        for file in 0..files.len() {
+            cx.import_names(file);
+        }
+        cx
+    }
+
+    fn declare_items(&mut self, module: &'a Module) {
+        let cx = self;
         for item in &module.items {
             let (name, def) = match &item.kind {
-                ItemKind::Import(_) => {
-                    cx.error("imports are not supported yet", item.span.clone());
-                    continue;
-                }
+                ItemKind::Import(_) => continue,
                 ItemKind::Struct(s) => {
                     cx.struct_decls.push(s);
                     cx.structs.push(Slot::Todo);
@@ -304,20 +332,54 @@ impl<'a> Checker<'a> {
                     (&f.name, Def::Fn(cx.fns.len() - 1))
                 }
             };
+            cx.defs.insert(def, (cx.file, item.public));
             if name.name.is_empty() {
                 continue;
             }
+            let names = &mut cx.names[cx.file];
             if is_builtin_type(&name.name) {
                 let msg = format!("`{}` is a built-in type name", name.name);
                 cx.error(msg, name.span.clone());
-            } else if cx.names.contains_key(name.name.as_str()) {
+            } else if names.contains_key(name.name.as_str()) {
                 let msg = format!("`{}` is already defined", name.name);
                 cx.error(msg, name.span.clone());
             } else {
-                cx.names.insert(&name.name, def);
+                names.insert(&name.name, Name::Own(def));
             }
         }
-        cx
+    }
+
+    /// Brings the `public` items of `file`'s imports into its namespace. Its own items win.
+    fn import_names(&mut self, file: usize) {
+        for &from in self.files[file].imports.iter().flatten() {
+            let exported: Vec<(&'a str, Def)> = self.names[from]
+                .iter()
+                .filter_map(|(&name, n)| match n {
+                    Name::Own(def) if self.is_public(*def) => Some((name, *def)),
+                    _ => None,
+                })
+                .collect();
+            for (name, def) in exported {
+                let names = &mut self.names[file];
+                match names.get(name) {
+                    None => {
+                        names.insert(name, Name::Imported(def));
+                    }
+                    Some(Name::Imported(other)) if *other != def => {
+                        names.insert(name, Name::Ambiguous);
+                    }
+                    Some(_) => {}
+                }
+            }
+        }
+    }
+
+    fn is_public(&self, def: Def) -> bool {
+        self.defs[&def].1
+    }
+
+    fn file_of(&self, def: Def) -> usize {
+        self.defs[&def].0
     }
 
     fn run(&mut self) {
@@ -340,12 +402,56 @@ impl<'a> Checker<'a> {
     }
 
     fn error(&mut self, msg: impl Into<String>, span: Span) {
-        self.diags.push(Diagnostic::error(msg, span));
+        self.diags.push((self.file, Diagnostic::error(msg, span)));
     }
 
     fn error_help(&mut self, msg: impl Into<String>, span: Span, help: impl Into<String>) {
-        self.diags
-            .push(Diagnostic::error(msg, span).with_help(help));
+        let diag = Diagnostic::error(msg, span).with_help(help);
+        self.diags.push((self.file, diag));
+    }
+
+    /// Runs `f` with names and diagnostics in the file that declares `def`.
+    fn in_file_of<T>(&mut self, def: Def, f: impl FnOnce(&mut Self) -> T) -> T {
+        let file = self.file_of(def);
+        let saved = std::mem::replace(&mut self.file, file);
+        let out = f(self);
+        self.file = saved;
+        out
+    }
+
+    /// The item `name` refers to in the current file, if it is unambiguous.
+    fn peek_item(&self, name: &str) -> Option<Def> {
+        match self.names[self.file].get(name)? {
+            Name::Own(def) | Name::Imported(def) => Some(*def),
+            Name::Ambiguous => None,
+        }
+    }
+
+    /// Looks up a top-level name. `Err` means an error was already reported.
+    fn lookup_item(&mut self, name: &str, span: &Span) -> Result<Option<Def>, ()> {
+        if let Some(Name::Ambiguous) = self.names[self.file].get(name) {
+            let msg = format!("`{name}` is ambiguous: more than one imported file defines it");
+            self.error(msg, span.clone());
+            return Err(());
+        }
+        Ok(self.peek_item(name))
+    }
+
+    /// Reports that `name` does not exist, pointing out a non-`public` item in an imported file.
+    fn not_found(&mut self, msg: String, name: &str, span: &Span) {
+        let hidden = self.files[self.file].imports.iter().flatten().find(|&&from| {
+            matches!(self.names[from].get(name), Some(Name::Own(def)) if !self.is_public(*def))
+        });
+        match hidden {
+            Some(&from) => {
+                let help = format!(
+                    "`{name}` in `{}` is not `public`",
+                    self.files[from].path.display()
+                );
+                self.error_help(msg, span.clone(), help);
+            }
+            None => self.error(msg, span.clone()),
+        }
     }
 
     fn cycle_error(&mut self, name: &Ident) {
@@ -388,6 +494,10 @@ impl<'a> Checker<'a> {
     }
 
     fn struct_fields(&mut self, id: usize) -> Vec<(String, Ty)> {
+        self.in_file_of(Def::Struct(id), |cx| cx.struct_fields_in(id))
+    }
+
+    fn struct_fields_in(&mut self, id: usize) -> Vec<(String, Ty)> {
         let decl = self.struct_decls[id];
         match &self.structs[id] {
             Slot::Done(fields) => return fields.clone(),
@@ -413,6 +523,10 @@ impl<'a> Checker<'a> {
     }
 
     fn enum_values(&mut self, id: usize) -> Vec<i64> {
+        self.in_file_of(Def::Enum(id), |cx| cx.enum_values_in(id))
+    }
+
+    fn enum_values_in(&mut self, id: usize) -> Vec<i64> {
         let decl = self.enum_decls[id];
         match &self.enums[id] {
             Slot::Done(values) => return values.clone(),
@@ -453,6 +567,10 @@ impl<'a> Checker<'a> {
     }
 
     fn global(&mut self, id: usize) -> Global {
+        self.in_file_of(Def::Global(id), |cx| cx.global_in(id))
+    }
+
+    fn global_in(&mut self, id: usize) -> Global {
         let decl = self.global_decls[id];
         match &self.globals[id] {
             Slot::Done(g) => return g.clone(),
@@ -497,6 +615,10 @@ impl<'a> Checker<'a> {
     }
 
     fn sig(&mut self, id: usize) -> Sig {
+        self.in_file_of(Def::Fn(id), |cx| cx.sig_in(id))
+    }
+
+    fn sig_in(&mut self, id: usize) -> Sig {
         let decl = self.fn_decls[id];
         match &self.fns[id] {
             Slot::Done(sig) => return sig.clone(),
@@ -531,7 +653,8 @@ impl<'a> Checker<'a> {
                 let name = &self.struct_decls[id].name;
                 let msg = format!("struct `{}` contains itself", name.name);
                 let help = format!("refer to another `{}` through a pointer", name.name);
-                self.error_help(msg, name.span.clone(), help);
+                let span = name.span.clone();
+                self.in_file_of(Def::Struct(id), |cx| cx.error_help(msg, span, help));
                 return;
             }
             2 => return,
@@ -568,17 +691,18 @@ impl<'a> Checker<'a> {
                         self.error_help(msg, ty.span.clone(), help);
                         return Ty::Error;
                     }
-                    match self.names.get(name.as_str()) {
-                        Some(Def::Struct(id)) => Ty::Struct(*id),
-                        Some(Def::Enum(id)) => Ty::Enum(*id),
-                        Some(_) => {
+                    match self.lookup_item(name, &ty.span) {
+                        Ok(Some(Def::Struct(id))) => Ty::Struct(id),
+                        Ok(Some(Def::Enum(id))) => Ty::Enum(id),
+                        Ok(Some(_)) => {
                             self.error(format!("`{name}` is not a type"), ty.span.clone());
                             Ty::Error
                         }
-                        None => {
-                            self.error(format!("unknown type `{name}`"), ty.span.clone());
+                        Ok(None) => {
+                            self.not_found(format!("unknown type `{name}`"), name, &ty.span);
                             Ty::Error
                         }
+                        Err(()) => Ty::Error,
                     }
                 }
             },
@@ -707,6 +831,7 @@ impl<'a> Checker<'a> {
     }
 
     fn check_fn(&mut self, id: usize) {
+        self.file = self.file_of(Def::Fn(id));
         let decl = self.fn_decls[id];
         let sig = self.sig(id);
         self.ret = sig.ret;
@@ -1110,7 +1235,10 @@ impl<'a> Checker<'a> {
                 span,
             };
         }
-        match self.names.get(name).copied() {
+        let Ok(def) = self.lookup_item(name, &span) else {
+            return Val::error(span);
+        };
+        match def {
             Some(Def::Global(id)) => {
                 let g = self.global(id);
                 Val {
@@ -1130,7 +1258,7 @@ impl<'a> Checker<'a> {
                 Val::error(span)
             }
             None => {
-                self.error(format!("cannot find `{name}` in this scope"), span.clone());
+                self.not_found(format!("cannot find `{name}` in this scope"), name, &span);
                 Val::error(span)
             }
         }
@@ -1414,17 +1542,18 @@ impl<'a> Checker<'a> {
     fn call(&mut self, f: &Expr, args: &[Expr], span: Span) -> Val {
         let sig = match &f.kind {
             ExprKind::Name(name) if self.lookup_local(name).is_none() => {
-                match self.names.get(name.as_str()).copied() {
-                    Some(Def::Fn(id)) => Some((name, self.sig(id))),
-                    Some(_) => {
+                match self.lookup_item(name, &f.span) {
+                    Ok(Some(Def::Fn(id))) => Some((name, self.sig(id))),
+                    Ok(Some(_)) => {
                         self.error(format!("`{name}` is not a function"), f.span.clone());
                         None
                     }
-                    None => {
+                    Ok(None) => {
                         let msg = format!("cannot find function `{name}`");
-                        self.error(msg, f.span.clone());
+                        self.not_found(msg, name, &f.span);
                         None
                     }
+                    Err(()) => None,
                 }
             }
             ExprKind::Name(name) => {
@@ -1518,7 +1647,7 @@ impl<'a> Checker<'a> {
     fn field(&mut self, base: &Expr, field: &Ident, span: Span) -> Val {
         if let ExprKind::Name(name) = &base.kind
             && self.lookup_local(name).is_none()
-            && let Some(Def::Enum(id)) = self.names.get(name.as_str()).copied()
+            && let Some(Def::Enum(id)) = self.peek_item(name)
         {
             let decl = self.enum_decls[id];
             let values = self.enum_values(id);
@@ -1767,12 +1896,23 @@ fn op_str(op: BinOp) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::lower::parse_module;
+    use crate::load::load_mem;
 
     fn errors(src: &str) -> Vec<String> {
-        let (module, diags) = parse_module(src);
-        assert!(diags.is_empty(), "parse errors: {diags:#?}");
-        check(&module).into_iter().map(|d| d.message).collect()
+        errors_in(&[("main.spk", src)])
+            .into_iter()
+            .map(|(_, msg)| msg)
+            .collect()
+    }
+
+    /// Checks a program of in-memory files; the first is the root. Returns `(file, message)`.
+    fn errors_in(files: &[(&str, &str)]) -> Vec<(String, String)> {
+        let (loaded, diags) = load_mem(files);
+        assert!(diags.is_empty(), "load errors: {diags:#?}");
+        check(&loaded)
+            .into_iter()
+            .map(|(f, d)| (loaded[f].path.display().to_string(), d.message))
+            .collect()
     }
 
     fn ok(src: &str) {
@@ -1962,6 +2102,68 @@ mod tests {
         fails(
             "u8 f(bool c) { u8 x; while (c) { if (c) { break; } x = 1; } return x; }",
             used,
+        );
+    }
+
+    #[test]
+    fn imports_bring_in_public_items() {
+        let errs = errors_in(&[
+            (
+                "main.spk",
+                "import \"player.spk\";
+                 void main() { Player p = player_new(); p.x = MAX; Dir d = Dir.Up; }",
+            ),
+            (
+                "player.spk",
+                "import \"main.spk\";
+                 public struct Player { u8 x; }
+                 public enum Dir { Up }
+                 public const u8 MAX = 7;
+                 public Player player_new() { Player p = {}; return p; }
+                 u8 hidden() { return 0; }",
+            ),
+        ]);
+        assert!(errs.is_empty(), "{errs:?}");
+    }
+
+    #[test]
+    fn private_and_ambiguous_imports_are_errors() {
+        let errs = errors_in(&[
+            (
+                "main.spk",
+                "import \"a.spk\"; import \"b.spk\";
+                 void main() { u8 x = secret(); u8 y = both(); }",
+            ),
+            (
+                "a.spk",
+                "u8 secret() { return 1; } public u8 both() { return 1; }",
+            ),
+            ("b.spk", "public u8 both() { return 2; }"),
+        ]);
+        assert_eq!(
+            errs,
+            [
+                ("main.spk".into(), "cannot find function `secret`".into()),
+                (
+                    "main.spk".into(),
+                    "`both` is ambiguous: more than one imported file defines it".into()
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn own_items_shadow_imports_and_errors_land_in_their_file() {
+        let errs = errors_in(&[
+            (
+                "main.spk",
+                "import \"lib.spk\"; u8 f() { return 1; } void main() { u8 x = f(); }",
+            ),
+            ("lib.spk", "public u8 f() { return 300; }"),
+        ]);
+        assert_eq!(
+            errs,
+            [("lib.spk".into(), "300 does not fit in `u8`".into())]
         );
     }
 

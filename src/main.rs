@@ -1,3 +1,4 @@
+use std::path::Path;
 use std::process::ExitCode;
 
 const USAGE: &str = "usage: sprk check <file.spk>";
@@ -14,19 +15,23 @@ fn main() -> ExitCode {
 }
 
 fn check(path: &str) -> ExitCode {
-    let src = match std::fs::read_to_string(path) {
-        Ok(src) => src,
+    let (files, mut diags) = match sprk::load::load(Path::new(path), |p| std::fs::read_to_string(p))
+    {
+        Ok(loaded) => loaded,
         Err(err) => {
             eprintln!("error: cannot read {path}: {err}");
             return ExitCode::FAILURE;
         }
     };
-    let (module, mut diags) = sprk::lower::parse_module(&src);
     if diags.is_empty() {
-        diags = sprk::sema::check(&module);
+        diags = sprk::sema::check(&files);
     }
-    for diag in &diags {
-        eprint!("{}", diag.render(path, &src));
+    for (file, diag) in &diags {
+        let file = &files[*file];
+        eprint!(
+            "{}",
+            diag.render(&file.path.display().to_string(), &file.src)
+        );
     }
     if diags.is_empty() {
         ExitCode::SUCCESS
