@@ -649,6 +649,25 @@ mod tests {
     }
 
     #[test]
+    fn deep_nesting_is_an_error_not_a_stack_overflow() {
+        let deep = [
+            format!("u8 x = {}1{};", "(".repeat(5000), ")".repeat(5000)),
+            format!("u8 x = {}1;", "1 + ".repeat(20000)),
+            format!("u8 x = p{};", "[0]".repeat(20000)),
+            format!("u8{} p;", "*".repeat(20000)),
+            format!("u8 a{};", "[1]".repeat(20000)),
+            format!("void f() {}{}", "{".repeat(20000), "}".repeat(20000)),
+            format!("u8 x = {}1{};", "{".repeat(20000), "}".repeat(20000)),
+        ];
+        for src in &deep {
+            let (_, diags) = parse_checked(src);
+            let messages: Vec<_> = diags.iter().map(|d| d.message.as_str()).collect();
+            assert_eq!(messages, ["nesting is too deep; the limit is 128 levels"]);
+        }
+        parse_ok(&format!("u8 x = {}1;", "1 + ".repeat(100)));
+    }
+
+    #[test]
     fn missing_semicolon_points_after_previous_token() {
         let src = "void f() { u8 x = 1\n u8 y = 2; }";
         let (module, diags) = parse_checked(src);

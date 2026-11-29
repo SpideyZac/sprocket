@@ -19,6 +19,7 @@ pub fn parse(src: &str) -> (SyntaxNode, Vec<Diagnostic>) {
         builder: Builder::default(),
         diags: lex_errors.into_iter().map(Diagnostic::from).collect(),
         last_error_at: None,
+        depth: 0,
     };
     p.builder.start(N::Root);
     while !p.at_eof() {
@@ -45,7 +46,13 @@ struct Parser<'a> {
     diags: Vec<Diagnostic>,
     /// `cur` at the last reported error; further errors there are cascades and are dropped.
     last_error_at: Option<usize>,
+    /// Current statement/expression nesting, bounded by `MAX_DEPTH`.
+    depth: u32,
 }
+
+/// Deeper nesting is reported instead of parsed, so no input can overflow the stack here or in
+/// the recursive stages after parsing.
+const MAX_DEPTH: u32 = 128;
 
 /// Tokens a broken expression or statement stops at instead of swallowing.
 fn is_sync(kind: T) -> bool {
@@ -193,6 +200,36 @@ impl Parser<'_> {
         self.last_error_at = Some(self.cur);
     }
 
+    /// Runs `f` one nesting level deeper, unless that is too deep.
+    fn nested(&mut self, f: impl FnOnce(&mut Self)) {
+        if self.deeper() {
+            f(self);
+            self.depth -= 1;
+        }
+    }
+
+    /// Enters one more level of tree depth. At the limit, reports it and consumes the rest of the
+    /// file instead, so every enclosing level finishes at end of file.
+    fn deeper(&mut self) -> bool {
+        if self.depth < MAX_DEPTH {
+            self.depth += 1;
+            return true;
+        }
+        self.too_deep();
+        false
+    }
+
+    fn too_deep(&mut self) {
+        let msg = format!("nesting is too deep; the limit is {MAX_DEPTH} levels");
+        self.report(Diagnostic::error(msg, self.span()));
+        self.start(N::Error);
+        while !self.at_eof() {
+            self.bump();
+        }
+        self.finish();
+        self.last_error_at = Some(self.cur);
+    }
+
     fn item(&mut self) {
         let cp = self.checkpoint();
         self.eat(T::KwPublic);
@@ -315,21 +352,26 @@ impl Parser<'_> {
             self.report(Diagnostic::error(msg, self.span()));
             return;
         }
-        while self.at(T::Star) {
+        let depth = self.depth;
+        while self.at(T::Star) && self.deeper() {
             self.start_at(cp, N::PointerType);
             self.bump();
             self.finish();
         }
+        self.depth = depth;
     }
 
+    /// Each suffix nests the declared type one level deeper once lowered.
     fn array_suffixes(&mut self) {
-        while self.at(T::LBracket) {
+        let depth = self.depth;
+        while self.at(T::LBracket) && self.deeper() {
             self.start(N::ArraySuffix);
             self.bump();
             self.expr();
             self.expect(T::RBracket, "`]`");
             self.finish();
         }
+        self.depth = depth;
     }
 
     /// After `start(VarDecl)`: `[const] T name [N]... [= init];`
@@ -349,6 +391,10 @@ impl Parser<'_> {
     }
 
     fn initializer(&mut self) {
+        self.nested(Self::initializer_inner);
+    }
+
+    fn initializer_inner(&mut self) {
         if !self.at(T::LBrace) {
             self.expr();
             return;
@@ -405,6 +451,10 @@ impl Parser<'_> {
     }
 
     fn stmt(&mut self) {
+        self.nested(Self::stmt_inner);
+    }
+
+    fn stmt_inner(&mut self) {
         match self.peek() {
             Some(T::LBrace) => self.block(),
             Some(T::KwIf) => {
@@ -579,6 +629,10 @@ impl Parser<'_> {
     }
 
     fn expr(&mut self) {
+        self.nested(Self::expr_inner);
+    }
+
+    fn expr_inner(&mut self) {
         let cp = self.checkpoint();
         self.binary(0);
         if self.at(T::Question) {
@@ -594,9 +648,10 @@ impl Parser<'_> {
     /// Precedence climbing over C's binary operator levels.
     fn binary(&mut self, min_prec: u8) {
         let cp = self.checkpoint();
+        let depth = self.depth;
         self.unary();
         while let Some(prec) = self.peek().and_then(binop_prec) {
-            if prec < min_prec {
+            if prec < min_prec || !self.deeper() {
                 break;
             }
             self.start_at(cp, N::Binary);
@@ -604,9 +659,14 @@ impl Parser<'_> {
             self.binary(prec + 1);
             self.finish();
         }
+        self.depth = depth;
     }
 
     fn unary(&mut self) {
+        self.nested(Self::unary_inner);
+    }
+
+    fn unary_inner(&mut self) {
         match self.peek() {
             Some(T::Minus | T::Bang | T::Tilde | T::Amp | T::Star) => {
                 self.start(N::Unary);
@@ -645,7 +705,12 @@ impl Parser<'_> {
         if !self.primary() {
             return;
         }
-        loop {
+        let depth = self.depth;
+        while matches!(
+            self.peek(),
+            Some(T::LParen | T::LBracket | T::Dot | T::Arrow)
+        ) && self.deeper()
+        {
             match self.peek() {
                 Some(T::LParen) => {
                     self.start_at(cp, N::Call);
@@ -678,10 +743,11 @@ impl Parser<'_> {
                     self.bump();
                     self.expect(T::Ident, "a field name");
                 }
-                _ => return,
+                _ => unreachable!("checked by the loop condition"),
             }
             self.finish();
         }
+        self.depth = depth;
     }
 
     /// Returns false if no expression was found.

@@ -1,0 +1,172 @@
+//! Mutates valid programs at random (fixed seeds) and checks the front end never panics, the
+//! syntax tree stays lossless, and every diagnostic renders.
+
+use std::path::Path;
+
+use sprk::{load, parser, sema};
+
+const CORPUS: &[&str] = &[
+    "struct Player { u8 x; u8 y; i8 vx; fix8_8 speed; u8 trail[4]; }
+     enum Dir { Up, Down = 4, Left, }
+     const u8 MAX = 4;
+     const u8 TABLE[MAX] = {1, 2, 3, 4};
+     u16 score = 0;
+     Player players[MAX * 2] = {};
+     u16 add(u16 a, u8 b) { return a + b; }
+     void step(Player* p, Dir d) {
+         p.x += 1;
+         p.speed = p.speed + 1;
+         switch (d) {
+             case Dir.Up, Dir.Down: p.y--;
+             case Dir.Left: p.vx = -1;
+             default: break;
+         }
+     }",
+    "void main() {
+         u8 i = 0;
+         for (u8 j = 0; j < 10; j++) {
+             if (j == 2 && i != 0) { continue; } else { i = (u8)(j << 1); }
+         }
+         do { i--; } while (i > 0);
+         bool f = i == 0 ? true : false;
+         while (!f) { f = true; }
+         u8 grid[4][8] = {};
+         grid[1][2] = 0x1F | 0b101 ^ ~(u8)3;
+         i16 big = (i16)grid[1][2] * -300 / 7 % 5;
+     }",
+    "u8 f(bool c) { u8 x; if (c) { x = 1; } else { x = 2; } return x; }
+     public u8 g() { u8 s[3] = \"ab\\n\"; return s[0] >> 2; }
+     /* block */ // line
+     u8 h(u8* p) { return *p; }",
+];
+
+const INSERTS: &[&str] = &[
+    ";",
+    "{",
+    "}",
+    "(",
+    ")",
+    "[",
+    "]",
+    ",",
+    ".",
+    "=",
+    "+=",
+    "-",
+    "*",
+    "&",
+    "!",
+    "~",
+    "<<",
+    "?",
+    ":",
+    "->",
+    "++",
+    "u8",
+    "void",
+    "x",
+    "Dir",
+    "0",
+    "255",
+    "-128",
+    "0xFFFFFFFFFFFFFFFFFFFFFF",
+    "case",
+    "switch",
+    "default",
+    "return",
+    "break",
+    "const",
+    "public",
+    "import",
+    "\"",
+    "/*",
+    "//",
+    "\n",
+    "\t",
+    "é",
+    "{}",
+    "fix8_8",
+    "fix0_0",
+    "struct",
+    "enum",
+    "if",
+    "else",
+    "while",
+];
+
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+
+    fn below(&mut self, n: usize) -> usize {
+        (self.next() % n.max(1) as u64) as usize
+    }
+}
+
+fn mutate(src: &str, rng: &mut Rng) -> String {
+    let mut chars: Vec<char> = src.chars().collect();
+    for _ in 0..1 + rng.below(4) {
+        let at = rng.below(chars.len() + 1);
+        match rng.below(3) {
+            0 => {
+                let end = (at + 1 + rng.below(12)).min(chars.len());
+                chars.drain(at.min(end)..end);
+            }
+            1 => {
+                let insert = INSERTS[rng.below(INSERTS.len())];
+                chars.splice(at..at, insert.chars());
+            }
+            _ => {
+                let end = (at + rng.below(20)).min(chars.len());
+                let copy: Vec<char> = chars[at.min(end)..end].to_vec();
+                let to = rng.below(chars.len() + 1);
+                chars.splice(to..to, copy);
+            }
+        }
+    }
+    chars.into_iter().collect()
+}
+
+fn check_all(src: &str) {
+    let (root, _) = parser::parse(src);
+    assert_eq!(
+        root.text(src),
+        src,
+        "syntax tree is not lossless for:\n{src}"
+    );
+    let (files, mut diags) =
+        load::load(Path::new("main.spk"), |_| Ok(src.to_string())).expect("in memory");
+    if diags.is_empty() {
+        diags = sema::check(&files).1;
+    }
+    for (file, diag) in &diags {
+        diag.render("main.spk", &files[*file].src);
+    }
+}
+
+#[test]
+fn corpus_is_valid() {
+    for src in CORPUS {
+        let (files, diags) = load::load(Path::new("main.spk"), |_| Ok(src.to_string())).unwrap();
+        assert!(diags.is_empty(), "{diags:?}");
+        let (_, diags) = sema::check(&files);
+        assert!(diags.is_empty(), "{diags:?}");
+    }
+}
+
+#[test]
+fn mutated_programs_never_panic() {
+    for seed in 1..=4000u64 {
+        let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        let base = CORPUS[rng.below(CORPUS.len())];
+        let src = mutate(base, &mut rng);
+        let result = std::panic::catch_unwind(|| check_all(&src));
+        assert!(result.is_ok(), "seed {seed} panicked on:\n{src}");
+    }
+}
