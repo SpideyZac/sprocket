@@ -2504,6 +2504,77 @@ mod tests {
         assert_eq!(a.converted, Some(Ty::I16));
     }
 
+    /// Folds `(T)a op (T)b` and compares with Rust's two's complement arithmetic.
+    #[test]
+    fn constant_folding_matches_wrapping_arithmetic() {
+        let types: [(&str, Ty, fn(i64) -> i64); 4] = [
+            ("u8", Ty::U8, |v| v as u8 as i64),
+            ("i8", Ty::I8, |v| v as i8 as i64),
+            ("u16", Ty::U16, |v| v as u16 as i64),
+            ("i16", Ty::I16, |v| v as i16 as i64),
+        ];
+        let ops = [
+            "+", "-", "*", "/", "%", "&", "|", "^", "<<", ">>", "==", "<", ">=",
+        ];
+        let mut seed = 0x2545_F491_4F6C_DD1Du64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % 140_000) as i64 - 70_000
+        };
+        let mut src = String::new();
+        let mut want = Vec::new();
+        for i in 0..3000 {
+            let (name, ty, wrap) = &types[i % 4];
+            let op = ops[(i / 4) % ops.len()];
+            let (a, mut b) = (wrap(next()), wrap(next()));
+            let bits = ty.bits() as i64;
+            if op == "<<" || op == ">>" {
+                b = b.rem_euclid(bits + 4);
+            }
+            if (op == "/" || op == "%") && b == 0 {
+                b = 1;
+            }
+            let expected = match op {
+                "+" => wrap(a + b),
+                "-" => wrap(a - b),
+                "*" => wrap(a * b),
+                "/" => wrap(a / b),
+                "%" => wrap(a % b),
+                "&" => a & b,
+                "|" => a | b,
+                "^" => a ^ b,
+                "<<" if b >= bits => 0,
+                "<<" => wrap(a << b),
+                ">>" => a >> b.min(63),
+                "==" => i64::from(a == b),
+                "<" => i64::from(a < b),
+                _ => i64::from(a >= b),
+            };
+            let result_ty = if matches!(op, "==" | "<" | ">=") {
+                "bool"
+            } else {
+                name
+            };
+            src += &format!("const {result_ty} C{i} = ({name})({a}) {op} ({name})({b});\n");
+            want.push(expected);
+        }
+        let (files, diags) = load_mem(&[("main.spk", &src)]);
+        assert!(diags.is_empty(), "{diags:?}");
+        let (program, diags) = check(&files);
+        assert!(diags.is_empty(), "{:?}", &diags[..diags.len().min(3)]);
+        assert_eq!(program.globals.len(), want.len());
+        for (i, g) in program.globals.iter().enumerate() {
+            assert_eq!(
+                g.init,
+                Some(Const::Int(want[i])),
+                "{}",
+                src.lines().nth(i).unwrap()
+            );
+        }
+    }
+
     #[test]
     fn recursion_is_rejected() {
         fails("u8 f(u8 n) { return f(n); }", "`f` calls itself");
