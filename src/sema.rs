@@ -357,6 +357,9 @@ struct Checker<'a> {
     continues: Vec<Flow>,
     exprs: Vec<Vec<Option<ExprInfo>>>,
     fn_locals: Vec<Vec<LocalInfo>>,
+    current_fn: usize,
+    /// Per function: each call it makes, with the call's span.
+    calls: Vec<Vec<(usize, Span)>>,
     diags: Vec<FileDiagnostic>,
 }
 
@@ -386,6 +389,8 @@ impl<'a> Checker<'a> {
                 .map(|f| vec![None; f.module.expr_count as usize])
                 .collect(),
             fn_locals: Vec::new(),
+            current_fn: 0,
+            calls: Vec::new(),
             diags: Vec::new(),
         };
         for (file, source) in files.iter().enumerate() {
@@ -489,9 +494,48 @@ impl<'a> Checker<'a> {
         }
         self.check_struct_cycles();
         self.fn_locals = vec![Vec::new(); self.fns.len()];
+        self.calls = vec![Vec::new(); self.fns.len()];
         for i in 0..self.fn_decls.len() {
             self.check_fn(i);
         }
+        let mut state = vec![0; self.fns.len()];
+        for i in 0..self.fns.len() {
+            self.find_recursion(i, &mut state, &mut Vec::new());
+        }
+    }
+
+    /// Reports each call that closes a cycle in the call graph. `state` is 0 for unvisited,
+    /// 1 for on the current `path`, 2 for done.
+    fn find_recursion(&mut self, f: usize, state: &mut [u8], path: &mut Vec<usize>) {
+        if state[f] != 0 {
+            return;
+        }
+        state[f] = 1;
+        path.push(f);
+        for (callee, span) in self.calls[f].clone() {
+            match state[callee] {
+                0 => self.find_recursion(callee, state, path),
+                1 => {
+                    let start = path.iter().position(|&g| g == callee).expect("on the path");
+                    let names: Vec<String> = path[start..]
+                        .iter()
+                        .chain([&callee])
+                        .map(|&g| format!("`{}`", self.fn_decls[g].name.name))
+                        .collect();
+                    let msg = if names.len() == 2 {
+                        format!("{} calls itself", names[0])
+                    } else {
+                        format!("recursive call: {}", names.join(" calls "))
+                    };
+                    let help =
+                        "Sprocket has no recursion; each function's locals live at fixed addresses";
+                    self.in_file_of(Def::Fn(f), |cx| cx.error_help(msg, span, help));
+                }
+                _ => {}
+            }
+        }
+        path.pop();
+        state[f] = 2;
     }
 
     fn program(&mut self) -> Program {
@@ -1004,6 +1048,7 @@ impl<'a> Checker<'a> {
 
     fn check_fn(&mut self, id: usize) {
         self.file = self.file_of(Def::Fn(id));
+        self.current_fn = id;
         let decl = self.fn_decls[id];
         let sig = self.sig(id);
         self.ret = sig.ret;
@@ -1805,6 +1850,7 @@ impl<'a> Checker<'a> {
         }
         let mut v = Val::temp(sig.ret, None, span);
         v.res = Some(Res::Fn(id));
+        self.calls[self.current_fn].push((id, v.span.clone()));
         v
     }
 
@@ -2455,6 +2501,16 @@ mod tests {
             .find(|e| e.res == Some(Res::Local(0)))
             .unwrap();
         assert_eq!(a.converted, Some(Ty::I16));
+    }
+
+    #[test]
+    fn recursion_is_rejected() {
+        fails("u8 f(u8 n) { return f(n); }", "`f` calls itself");
+        fails(
+            "void a() { b(); } void b() { c(); } void c() { a(); }",
+            "recursive call: `a` calls `b` calls `c` calls `a`",
+        );
+        ok("void a() { b(); b(); } void b() { c(); } void c() {}");
     }
 
     #[test]
