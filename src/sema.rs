@@ -2507,7 +2507,8 @@ mod tests {
     /// Folds `(T)a op (T)b` and compares with Rust's two's complement arithmetic.
     #[test]
     fn constant_folding_matches_wrapping_arithmetic() {
-        let types: [(&str, Ty, fn(i64) -> i64); 4] = [
+        type Wrap = fn(i64) -> i64;
+        let types: [(&str, Ty, Wrap); 4] = [
             ("u8", Ty::U8, |v| v as u8 as i64),
             ("i8", Ty::I8, |v| v as i8 as i64),
             ("u16", Ty::U16, |v| v as u16 as i64),
