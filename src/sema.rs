@@ -408,6 +408,7 @@ impl<'a> Checker<'a> {
             fields.push((field.name.name.clone(), ty));
         }
         self.structs[id] = Slot::Done(fields.clone());
+        self.limit_size(Ty::Struct(id), &decl.name.span);
         fields
     }
 
@@ -585,7 +586,10 @@ impl<'a> Checker<'a> {
             TypeKind::Array(el, len) => {
                 let el = self.value_ty(el);
                 match self.const_int(len) {
-                    Some(n @ 1..=65535) => Ty::Array(Box::new(el), n as u16),
+                    Some(n @ 1..=65535) => {
+                        let arr = Ty::Array(Box::new(el), n as u16);
+                        self.limit_size(arr, &ty.span)
+                    }
                     Some(n) => {
                         let msg = format!("array length must be between 1 and 65535, found {n}");
                         self.error(msg, len.span.clone());
@@ -1599,6 +1603,19 @@ impl<'a> Checker<'a> {
     }
 
     fn init_list(&mut self, items: &[Expr], expected: Option<&Ty>, span: Span) -> Val {
+        if let (true, Some(ty @ (Ty::Array(..) | Ty::Struct(_)))) = (items.is_empty(), expected) {
+            return match self.zero(ty) {
+                Some(value) => Val::temp(ty.clone(), Some(value), span),
+                None => {
+                    let msg = format!(
+                        "`{{}}` cannot zero-fill `{}` because it contains a pointer",
+                        self.show(ty)
+                    );
+                    self.error(msg, span.clone());
+                    Val::error(span)
+                }
+            };
+        }
         let tys: Vec<Ty> = match expected {
             Some(Ty::Array(el, n)) => {
                 if items.len() != usize::from(*n) {
@@ -1642,12 +1659,75 @@ impl<'a> Checker<'a> {
             }
         }
         match expected {
-            Some(ty @ (Ty::Array(..) | Ty::Struct(_))) if values.len() == items.len() => {
+            Some(Ty::Array(_, n)) if items.len() != usize::from(*n) => Val::error(span),
+            Some(ty @ (Ty::Array(..) | Ty::Struct(_)))
+                if values.len() == items.len() && tys.len() == items.len() =>
+            {
                 let value = values.into_iter().collect::<Option<Vec<_>>>();
                 Val::temp(ty.clone(), value.map(Const::List), span)
             }
             _ => Val::error(span),
         }
+    }
+}
+
+impl Checker<'_> {
+    /// Size in bytes, saturating. A struct still being resolved counts as 0 bytes; it is either
+    /// complete before anything needs its real size, or contains itself, which is reported elsewhere.
+    fn size_of(&mut self, ty: &Ty, outer: &mut Vec<usize>) -> u32 {
+        match ty {
+            Ty::U8 | Ty::I8 | Ty::Bool | Ty::Enum(_) => 1,
+            Ty::Fix(..) => ty.bits() / 8,
+            Ty::U16 | Ty::I16 | Ty::Ptr(_) => 2,
+            Ty::Array(el, n) => self.size_of(el, outer).saturating_mul(u32::from(*n)),
+            Ty::Struct(id) if outer.contains(id) || matches!(self.structs[*id], Slot::Busy) => 0,
+            Ty::Struct(id) => {
+                outer.push(*id);
+                let size = self.struct_fields(*id).iter().fold(0u32, |sum, (_, ty)| {
+                    sum.saturating_add(self.size_of(ty, outer))
+                });
+                outer.pop();
+                size
+            }
+            Ty::Void | Ty::IntLit | Ty::Error => 0,
+        }
+    }
+
+    /// Rejects types too large for the Game Boy's 64 KiB address space.
+    fn limit_size(&mut self, ty: Ty, span: &Span) -> Ty {
+        let size = self.size_of(&ty, &mut Vec::new());
+        if size <= 0xFFFF {
+            return ty;
+        }
+        let msg = format!("`{}` is too large: {size} bytes", self.show(&ty));
+        self.error_help(msg, span.clone(), "types must fit in 65535 bytes");
+        Ty::Error
+    }
+
+    /// The all-zero value of `ty`, or `None` if it contains a pointer, which has no zero.
+    fn zero(&mut self, ty: &Ty) -> Option<Const> {
+        self.zero_in(ty, &mut Vec::new())
+    }
+
+    /// `outer` holds the structs being zeroed, so a struct that contains itself (an error reported
+    /// elsewhere) cannot recurse forever.
+    fn zero_in(&mut self, ty: &Ty, outer: &mut Vec<usize>) -> Option<Const> {
+        Some(match ty {
+            Ty::Array(el, n) => Const::List(vec![self.zero_in(el, outer)?; usize::from(*n)]),
+            Ty::Struct(id) if outer.contains(id) => Const::List(Vec::new()),
+            Ty::Struct(id) => {
+                outer.push(*id);
+                let fields = self.struct_fields(*id);
+                let zeros: Option<Vec<Const>> = fields
+                    .iter()
+                    .map(|(_, ty)| self.zero_in(ty, outer))
+                    .collect();
+                outer.pop();
+                Const::List(zeros?)
+            }
+            Ty::Ptr(_) => return None,
+            _ => Const::Int(0),
+        })
     }
 }
 
@@ -1883,6 +1963,25 @@ mod tests {
             "u8 f(bool c) { u8 x; while (c) { if (c) { break; } x = 1; } return x; }",
             used,
         );
+    }
+
+    #[test]
+    fn empty_braces_zero_fill() {
+        ok("struct P { u8 x; i8 v[2]; } P ps[3] = {}; void f() { u8 buf[16] = {}; buf[0] = 1; }");
+        fails(
+            "struct N { N* next; } void f() { N n = {}; }",
+            "`{}` cannot zero-fill `N` because it contains a pointer",
+        );
+        fails(
+            "void f() { u8 x = {}; }",
+            "an initializer list needs an array or struct type here",
+        );
+        fails("u16 big[40000];", "`u16[40000]` is too large: 80000 bytes");
+        fails(
+            "struct S { u8 a[40000]; u8 b[40000]; }",
+            "`S` is too large: 80000 bytes",
+        );
+        fails("struct S { u8 x; S s[2]; }", "struct `S` contains itself");
     }
 
     #[test]

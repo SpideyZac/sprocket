@@ -38,6 +38,7 @@ Sprocket: a C-style language and Rust toolchain (`sprk`) that compiles to origin
 - Arithmetic happens in the operands' common type, or in the expected type (initializer, assignment target, argument, return) when operands widen to it. It wraps.
 - Global initializers must be constant.
 - Locals must be definitely assigned before use. Writing an element or field of an unassigned local counts as a use.
+- `= {}` zero-fills an array or struct (not one containing pointers). Otherwise initializer lists give every element or field.
 
 ## Layout
 
