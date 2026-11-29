@@ -1392,6 +1392,9 @@ impl<'a> Checker<'a> {
                     return Val::error(span);
                 };
                 let ty = contextual(&ty, expected);
+                let Some(ty) = self.infer_lit(ty, c.is_some(), expected, &span) else {
+                    return Val::error(span);
+                };
                 let a = self.coerce(&a, &ty);
                 let b = self.coerce(&b, &ty);
                 let value = match c {
@@ -1502,11 +1505,7 @@ impl<'a> Checker<'a> {
                     }
                     return Val::error(span);
                 }
-                let n = if v.ty == Ty::IntLit && ty != Ty::IntLit {
-                    self.coerce(&v, &ty).and_then(|c| c.int())
-                } else {
-                    v.int()
-                };
+                let n = self.convert(&v, &ty);
                 let value = n.and_then(|n| match (&ty, neg) {
                     (Ty::IntLit, _) => n.checked_neg(),
                     (_, true) => Some(ty.wrap(-n)),
@@ -1609,6 +1608,9 @@ impl<'a> Checker<'a> {
                 let ty = match &l.ty {
                     Ty::IntLit => Ty::IntLit,
                     t => contextual(t, expected),
+                };
+                let Some(ty) = self.infer_lit(ty, r.int().is_some(), expected, &span) else {
+                    return Val::error(span);
                 };
                 if !ty.int_or_lit() {
                     let msg = format!("cannot shift {}", self.describe(&ty));
@@ -1716,6 +1718,25 @@ impl<'a> Checker<'a> {
                     }))
                 };
                 Val::temp(ty, value.map(Const::Int), span)
+            }
+        }
+    }
+
+    /// An untyped literal result whose value is not known at compile time takes its type from
+    /// context; without one, it is an error.
+    fn infer_lit(&mut self, ty: Ty, known: bool, expected: Option<&Ty>, span: &Span) -> Option<Ty> {
+        if ty != Ty::IntLit || known {
+            return Some(ty);
+        }
+        match expected {
+            Some(t) if t.is_numeric() => Some(t.clone()),
+            _ => {
+                self.error_help(
+                    "cannot infer the type of this expression",
+                    span.clone(),
+                    "cast a literal in it, e.g. `(u8)1`",
+                );
+                None
             }
         }
     }
@@ -2388,6 +2409,51 @@ mod tests {
                 .iter()
                 .any(|e| e.res == Some(Res::Fn(0)) && e.ty == Ty::U16)
         );
+    }
+
+    /// Every expression the IR will evaluate at run time must end up with a concrete type.
+    fn assert_all_typed(src: &str) {
+        let (files, _) = load_mem(&[("main.spk", src)]);
+        let (program, diags) = check(&files);
+        assert!(diags.is_empty(), "{diags:?}");
+        for info in program.exprs[0].iter().flatten() {
+            assert!(
+                info.value.is_some() || info.converted.is_some() || info.ty != Ty::IntLit,
+                "untyped run-time literal in {src}: {info:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn literals_get_a_type_when_their_value_is_not_constant() {
+        assert_all_typed("u8 f(bool c, u8 n) { u8 x = c ? 1 : 2; u8 m = 1 << n; return x + m; }");
+        assert_all_typed("u16 f(bool c) { return c ? 1 : 300; }");
+        fails(
+            "bool f(bool c, u8 x) { return (c ? 1 : 2) == x; }",
+            "cannot infer the type of this expression",
+        );
+        fails(
+            "bool f(u8 n, u8 x) { return (x & (1 << n)) != 0; }",
+            "cannot infer the type of this expression",
+        );
+        ok("bool f(u8 n, u8 x) { return (x & ((u8)1 << n)) != 0; }");
+        fails(
+            "u8 f(bool c) { return c ? 1 : 300; }",
+            "300 does not fit in `u8`",
+        );
+    }
+
+    #[test]
+    fn widened_operands_are_recorded() {
+        let (files, _) = load_mem(&[("main.spk", "i16 f(u8 a) { return -a; }")]);
+        let (program, diags) = check(&files);
+        assert!(diags.is_empty(), "{diags:?}");
+        let a = program.exprs[0]
+            .iter()
+            .flatten()
+            .find(|e| e.res == Some(Res::Local(0)))
+            .unwrap();
+        assert_eq!(a.converted, Some(Ty::I16));
     }
 
     #[test]
