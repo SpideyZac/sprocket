@@ -1,5 +1,7 @@
 use std::ops::Range;
 
+use crate::diag::Diagnostic;
+
 pub type Span = Range<usize>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -79,6 +81,8 @@ pub enum TokenKind {
     CaretEq,
     ShlEq,
     ShrEq,
+    /// `->`, only lexed so the parser can explain that Sprocket uses `.` through pointers.
+    Arrow,
 
     /// A character or sequence the lexer could not make sense of; paired with a `LexError`.
     Error,
@@ -112,6 +116,23 @@ pub enum LexErrorKind {
 pub struct LexError {
     pub kind: LexErrorKind,
     pub span: Span,
+}
+
+impl From<LexError> for Diagnostic {
+    fn from(err: LexError) -> Self {
+        let message = match err.kind {
+            LexErrorKind::UnexpectedChar(c) => format!("unexpected character `{c}`"),
+            LexErrorKind::UnterminatedString => "unterminated string literal".into(),
+            LexErrorKind::UnterminatedBlockComment => "unterminated block comment".into(),
+            LexErrorKind::BadEscape(c) => format!("unknown escape `\\{c}`"),
+            LexErrorKind::MalformedNumber => "malformed integer literal".into(),
+        };
+        let diag = Diagnostic::error(message, err.span);
+        match err.kind {
+            LexErrorKind::BadEscape(_) => diag.with_help(r#"valid escapes: \n \t \r \0 \\ \""#),
+            _ => diag,
+        }
+    }
 }
 
 /// Lexes `src` losslessly: concatenating every token's text reproduces the input exactly.
@@ -284,6 +305,7 @@ impl Lexer<'_> {
             (">>", Shr),
             ("++", PlusPlus),
             ("--", MinusMinus),
+            ("->", Arrow),
             ("+=", PlusEq),
             ("-=", MinusEq),
             ("*=", StarEq),
@@ -400,6 +422,10 @@ mod tests {
             [
                 Ident, ShlEq, Ident, Shr, Ident, AmpAmp, Ident, BangEq, Ident, PlusPlus
             ]
+        );
+        assert_eq!(
+            kinds("p->x - -y"),
+            [Ident, Arrow, Ident, Minus, Minus, Ident]
         );
     }
 

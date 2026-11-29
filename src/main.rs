@@ -1,7 +1,5 @@
 use std::process::ExitCode;
 
-use sprk::lexer::{self, LexError};
-
 const USAGE: &str = "usage: sprk check <file.spk>";
 
 fn main() -> ExitCode {
@@ -23,20 +21,13 @@ fn check(path: &str) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let (_, errors) = lexer::lex(&src);
-    for err in &errors {
-        report(path, &src, err);
+    let (_, diags) = sprk::parser::parse(&src);
+    for diag in &diags {
+        eprint!("{}", diag.render(path, &src));
     }
-    if errors.is_empty() {
+    if diags.is_empty() {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE
     }
-}
-
-fn report(path: &str, src: &str, err: &LexError) {
-    let before = &src[..err.span.start];
-    let line = before.matches('\n').count() + 1;
-    let col = before.len() - before.rfind('\n').map_or(0, |i| i + 1) + 1;
-    eprintln!("{path}:{line}:{col}: error: {:?}", err.kind);
 }

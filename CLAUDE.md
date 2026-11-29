@@ -21,10 +21,20 @@ Sprocket: a C-style language and Rust toolchain (`sprk`) that compiles to origin
 - Keep dependencies minimal and pinned.
 - Current milestone: 1 (core compiler: lexer, parser, type checker, mid-level IR, codegen for hello world and arithmetic, checked in an external emulator).
 
+## Syntax decisions (not in PROJECT.md)
+
+- Assignment, compound assignment, and `x++`/`x--` are statements, not expressions. No prefix `++`.
+- `.` reaches through pointers; `->` is a parse error with a hint.
+- C-style casts `(T)x` only for built-in scalar types (`u8 i8 u16 i16 bool fixI_F`).
+- A statement starting `T x` or `T* x` is a declaration.
+- Arrays use C declarators: `u8 grid[4][8];`. Initializer lists `{1, 2}` only after `=`.
+- `switch` cases: `case A, B:` and `default:`; no fallthrough.
+- `struct`/`enum` closing `}` takes an optional `;`.
+
 ## Layout
 
 - `src/main.rs`: `sprk` CLI entry.
-- `src/lib.rs`: compiler library; one module per pipeline stage (`lexer`, `parser`, ...).
+- `src/lib.rs`: compiler library; one module per pipeline stage (`lexer`, `parser`, ...), plus `ast` and `diag` (shared diagnostics).
 - `scripts/install-tools.sh`: installs `tools/rgbds` (reference assembler for encoder cross-checks) and `tools/mgba` (external emulator: `mgba-sdl.exe`/`mGBA.exe` on Windows, `mGBA.app` on macOS, `mgba.AppImage` on Linux).
 
 ## Commands
