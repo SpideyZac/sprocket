@@ -110,6 +110,7 @@ pub enum LexErrorKind {
     UnterminatedBlockComment,
     BadEscape(char),
     MalformedNumber,
+    LeadingZero,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -126,10 +127,14 @@ impl From<LexError> for Diagnostic {
             LexErrorKind::UnterminatedBlockComment => "unterminated block comment".into(),
             LexErrorKind::BadEscape(c) => format!("unknown escape `\\{c}`"),
             LexErrorKind::MalformedNumber => "malformed integer literal".into(),
+            LexErrorKind::LeadingZero => "decimal literals cannot start with `0`".into(),
         };
         let diag = Diagnostic::error(message, err.span);
         match err.kind {
             LexErrorKind::BadEscape(_) => diag.with_help(r#"valid escapes: \n \t \r \0 \\ \""#),
+            LexErrorKind::LeadingZero => {
+                diag.with_help("C would read this as octal; Sprocket has no octal literals")
+            }
             _ => diag,
         }
     }
@@ -254,6 +259,13 @@ impl Lexer<'_> {
         }
         if !has_digit || trailing_junk {
             self.error(LexErrorKind::MalformedNumber, start..self.pos);
+            return TokenKind::Error;
+        }
+        let decimal = self.bytes[start..self.pos]
+            .iter()
+            .all(|b| b.is_ascii_digit() || *b == b'_');
+        if decimal && self.bytes[start] == b'0' && self.pos - start > 1 {
+            self.error(LexErrorKind::LeadingZero, start..self.pos);
             return TokenKind::Error;
         }
         TokenKind::Int
@@ -436,6 +448,11 @@ mod tests {
             let (_, errors) = lex(bad);
             assert_eq!(errors[0].kind, LexErrorKind::MalformedNumber, "{bad}");
         }
+        for octal_looking in ["08", "010", "0_1"] {
+            let (_, errors) = lex(octal_looking);
+            assert_eq!(errors[0].kind, LexErrorKind::LeadingZero, "{octal_looking}");
+        }
+        assert_eq!(kinds("0 0x0 0b0"), [Int, Int, Int]);
     }
 
     #[test]

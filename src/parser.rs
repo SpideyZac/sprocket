@@ -232,9 +232,17 @@ impl Parser<'_> {
 
     fn item(&mut self) {
         let cp = self.checkpoint();
+        let public = self.cur;
         self.eat(T::KwPublic);
         match self.peek() {
             Some(T::KwImport) => {
+                if self.cur != public {
+                    let span = self.tokens[self.sig[public]].span.clone();
+                    self.report(
+                        Diagnostic::error("`public` cannot apply to an `import`", span)
+                            .with_help("imports are never re-exported"),
+                    );
+                }
                 self.start_at(cp, N::Import);
                 self.bump();
                 self.expect(T::Str, "a file path string");

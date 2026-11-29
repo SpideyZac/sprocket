@@ -639,6 +639,13 @@ mod tests {
     }
 
     #[test]
+    fn public_import_is_an_error() {
+        let diag = first_error("public import \"a.spk\";");
+        assert_eq!(diag.message, "`public` cannot apply to an `import`");
+        assert_eq!(diag.span, 0..6);
+    }
+
+    #[test]
     fn arrow_explained_and_recovered_as_field() {
         let (module, diags) = parse_checked("void f() { p->x = 1; }");
         assert_eq!(diags[0].message, "`->` is not Sprocket syntax");
