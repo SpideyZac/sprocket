@@ -740,7 +740,7 @@ impl<'a> Checker<'a> {
             value = self.zero(&ty);
             if value.is_none() {
                 let msg = format!("global `{}` needs an initializer", decl.name.name);
-                let help = "globals start zeroed, and a pointer has no zero value";
+                let help = "globals start zeroed, and pointers and enums without a 0 variant have no zero value";
                 self.error_help(msg, decl.name.span.clone(), help);
             }
         }
@@ -1940,7 +1940,7 @@ impl<'a> Checker<'a> {
                 Some(value) => Val::temp(ty.clone(), Some(value), span),
                 None => {
                     let msg = format!(
-                        "`{{}}` cannot zero-fill `{}` because it contains a pointer",
+                        "`{{}}` cannot zero-fill `{}`: it contains a pointer or an enum without a 0 variant",
                         self.show(ty)
                     );
                     self.error(msg, span.clone());
@@ -2036,7 +2036,7 @@ impl Checker<'_> {
         Ty::Error
     }
 
-    /// The all-zero value of `ty`, or `None` if it contains a pointer, which has no zero.
+    /// The all-zero value of `ty`, or `None` if it contains a pointer or an enum with no 0 variant.
     fn zero(&mut self, ty: &Ty) -> Option<Const> {
         self.zero_in(ty, &mut Vec::new())
     }
@@ -2058,6 +2058,7 @@ impl Checker<'_> {
                 Const::List(zeros?)
             }
             Ty::Ptr(_) => return None,
+            Ty::Enum(id) if !self.enum_values(*id).contains(&0) => return None,
             _ => Const::Int(0),
         })
     }
@@ -2459,6 +2460,12 @@ mod tests {
     #[test]
     fn pointer_globals_need_an_initializer() {
         fails("u8* p;", "global `p` needs an initializer");
+        fails("enum E { A = 1 } E e;", "global `e` needs an initializer");
+        fails(
+            "enum E { A = 1 } struct S { E e; } void f() { S s = {}; }",
+            "`{}` cannot zero-fill `S`: it contains a pointer or an enum without a 0 variant",
+        );
+        ok("enum E { A, B } struct S { E e; } S g; void f() { S s = {}; }");
     }
 
     #[test]
@@ -2466,7 +2473,7 @@ mod tests {
         ok("struct P { u8 x; i8 v[2]; } P ps[3] = {}; void f() { u8 buf[16] = {}; buf[0] = 1; }");
         fails(
             "struct N { N* next; } void f() { N n = {}; }",
-            "`{}` cannot zero-fill `N` because it contains a pointer",
+            "`{}` cannot zero-fill `N`: it contains a pointer or an enum without a 0 variant",
         );
         fails(
             "void f() { u8 x = {}; }",
