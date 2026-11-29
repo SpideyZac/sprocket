@@ -1002,6 +1002,9 @@ impl<'a> Checker<'a> {
         if v.ty.is_numeric() && to.is_numeric() {
             let help = format!("narrowing needs an explicit cast: `({})`", self.show(to));
             self.error_help(msg, v.span.clone(), help);
+        } else if matches!(v.ty, Ty::Bool | Ty::Enum(_)) && to.is_int() {
+            let help = format!("convert with a cast: `({})`", self.show(to));
+            self.error_help(msg, v.span.clone(), help);
         } else {
             self.error(msg, v.span.clone());
         }
