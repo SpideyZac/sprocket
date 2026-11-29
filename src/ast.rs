@@ -3,7 +3,13 @@ use crate::lexer::Span;
 #[derive(Debug, Clone, PartialEq)]
 pub struct Module {
     pub items: Vec<Item>,
+    /// Every `ExprId` in this module is below this.
+    pub expr_count: u32,
 }
+
+/// Identifies an expression within its module, so later stages can look up what sema found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ExprId(pub u32);
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Ident {
@@ -148,6 +154,7 @@ pub struct Case {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Expr {
+    pub id: ExprId,
     pub kind: ExprKind,
     pub span: Span,
 }

@@ -36,7 +36,7 @@ Sprocket: a C-style language and Rust toolchain (`sprk`) that compiles to origin
 - Conditions must be `bool`. Integer literals are untyped and must fit the type they meet.
 - Implicit conversions only widen: `u8`→`u16`/`i16`, `i8`→`i16`. Mixed `u8`/`i8` operands meet at `i16`.
 - Arithmetic happens in the operands' common type, or in the expected type (initializer, assignment target, argument, return) when operands widen to it. It wraps.
-- Global initializers must be constant.
+- Global initializers must be constant. Globals without one start zeroed, so pointer globals need one.
 - Locals must be definitely assigned before use. Writing an element or field of an unassigned local counts as a use.
 - `= {}` zero-fills an array or struct (not one containing pointers). Otherwise initializer lists give every element or field.
 

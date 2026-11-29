@@ -1,8 +1,10 @@
 //! Lowers the lossless syntax tree to the AST. Total: missing pieces become `Error` nodes or empty names.
 
+use std::cell::Cell;
+
 use crate::ast::*;
 use crate::diag::Diagnostic;
-use crate::lexer::{Token, TokenKind as T};
+use crate::lexer::{Span, Token, TokenKind as T};
 use crate::parser;
 use crate::syntax::{NodeKind as N, SyntaxNode};
 
@@ -13,14 +15,20 @@ pub fn parse_module(src: &str) -> (Module, Vec<Diagnostic>) {
 }
 
 pub fn lower(src: &str, root: &SyntaxNode) -> Module {
-    let cx = Cx { src };
+    let cx = Cx {
+        src,
+        next_expr: Cell::new(0),
+    };
+    let items = root.nodes().filter_map(|n| cx.item(n)).collect();
     Module {
-        items: root.nodes().filter_map(|n| cx.item(n)).collect(),
+        items,
+        expr_count: cx.next_expr.get(),
     }
 }
 
 struct Cx<'a> {
     src: &'a str,
+    next_expr: Cell<u32>,
 }
 
 impl Cx<'_> {
@@ -278,12 +286,15 @@ impl Cx<'_> {
             Some(n) => self.expr(n),
             None => {
                 let end = node.span().end;
-                Expr {
-                    kind: ExprKind::Error,
-                    span: end..end,
-                }
+                self.new_expr(ExprKind::Error, end..end)
             }
         }
+    }
+
+    fn new_expr(&self, kind: ExprKind, span: Span) -> Expr {
+        let id = ExprId(self.next_expr.get());
+        self.next_expr.set(id.0 + 1);
+        Expr { id, kind, span }
     }
 
     fn expr(&self, node: &SyntaxNode) -> Expr {
@@ -339,7 +350,7 @@ impl Cx<'_> {
             ),
             _ => ExprKind::Error,
         };
-        Expr { kind, span }
+        self.new_expr(kind, span)
     }
 }
 

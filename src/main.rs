@@ -24,7 +24,7 @@ fn check(path: &str) -> ExitCode {
         }
     };
     if diags.is_empty() {
-        diags = sprk::sema::check(&files);
+        diags = sprk::sema::check(&files).1;
     }
     for (file, diag) in &diags {
         let file = &files[*file];

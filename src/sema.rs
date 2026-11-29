@@ -7,14 +7,88 @@ use crate::diag::Diagnostic;
 use crate::lexer::Span;
 use crate::load::{FileDiagnostic, SourceFile};
 
-pub fn check(files: &[SourceFile]) -> Vec<FileDiagnostic> {
+/// Checks a loaded program. The `Program` is complete only if there are no diagnostics.
+pub fn check(files: &[SourceFile]) -> (Program, Vec<FileDiagnostic>) {
     let mut cx = Checker::new(files);
     cx.run();
-    cx.diags
+    let program = cx.program();
+    (program, cx.diags)
+}
+
+/// What sema learned, for the stages after it. Item ids index these vectors.
+#[derive(Debug)]
+pub struct Program {
+    pub structs: Vec<StructInfo>,
+    pub enums: Vec<EnumInfo>,
+    pub globals: Vec<GlobalInfo>,
+    pub fns: Vec<FnInfo>,
+    /// Per file, indexed by `ExprId`. `None` for expressions sema never evaluated, such as the
+    /// enum name in `Dir.Up`.
+    pub exprs: Vec<Vec<Option<ExprInfo>>>,
+}
+
+#[derive(Debug)]
+pub struct StructInfo {
+    pub name: String,
+    pub file: usize,
+    pub fields: Vec<(String, Ty)>,
+}
+
+#[derive(Debug)]
+pub struct EnumInfo {
+    pub name: String,
+    pub file: usize,
+    pub variants: Vec<(String, i64)>,
+}
+
+#[derive(Debug)]
+pub struct GlobalInfo {
+    pub name: String,
+    pub file: usize,
+    pub ty: Ty,
+    pub is_const: bool,
+    /// The initial value; globals without an initializer start zeroed.
+    pub init: Option<Const>,
+}
+
+#[derive(Debug)]
+pub struct FnInfo {
+    pub name: String,
+    pub file: usize,
+    pub params: Vec<Ty>,
+    pub ret: Ty,
+    /// Parameters first, then each local declaration in source order.
+    pub locals: Vec<LocalInfo>,
+}
+
+#[derive(Debug, Clone)]
+pub struct LocalInfo {
+    pub name: String,
+    pub ty: Ty,
+}
+
+#[derive(Debug, Clone)]
+pub struct ExprInfo {
+    /// The expression's own type. Untyped literals have `Ty::IntLit`.
+    pub ty: Ty,
+    /// The type its value implicitly converts to where it is used, if different from `ty`.
+    pub converted: Option<Ty>,
+    /// The compile-time value, in the representation of `converted` if set, else of `ty`.
+    pub value: Option<Const>,
+    /// What a name refers to, or the function a call calls.
+    pub res: Option<Res>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Res {
+    /// Index into the enclosing function's `FnInfo::locals`.
+    Local(usize),
+    Global(usize),
+    Fn(usize),
 }
 
 #[derive(Debug, Clone, PartialEq)]
-enum Ty {
+pub enum Ty {
     U8,
     I8,
     U16,
@@ -121,8 +195,9 @@ fn contextual(ty: &Ty, expected: Option<&Ty>) -> Ty {
     }
 }
 
+/// A compile-time value. Fixed-point values are raw; aggregates list elements or fields in order.
 #[derive(Debug, Clone, PartialEq)]
-enum Const {
+pub enum Const {
     Int(i64),
     List(Vec<Const>),
 }
@@ -150,16 +225,25 @@ struct Val {
     value: Option<Const>,
     place: Place,
     span: Span,
+    res: Option<Res>,
+    /// The expression this came from, if any.
+    id: Option<ExprId>,
 }
 
 impl Val {
-    fn temp(ty: Ty, value: Option<Const>, span: Span) -> Val {
+    fn at(ty: Ty, value: Option<Const>, place: Place, span: Span) -> Val {
         Val {
             ty,
             value,
-            place: Place::Temp,
+            place,
             span,
+            res: None,
+            id: None,
         }
+    }
+
+    fn temp(ty: Ty, value: Option<Const>, span: Span) -> Val {
+        Val::at(ty, value, Place::Temp, span)
     }
 
     fn error(span: Span) -> Val {
@@ -242,6 +326,7 @@ impl Flow {
 }
 
 struct Local {
+    name: String,
     ty: Ty,
     is_const: bool,
     value: Option<Const>,
@@ -270,6 +355,8 @@ struct Checker<'a> {
     /// Joined flow at the `break`s of each enclosing loop or switch, innermost last.
     breaks: Vec<Flow>,
     continues: Vec<Flow>,
+    exprs: Vec<Vec<Option<ExprInfo>>>,
+    fn_locals: Vec<Vec<LocalInfo>>,
     diags: Vec<FileDiagnostic>,
 }
 
@@ -294,6 +381,11 @@ impl<'a> Checker<'a> {
             flow: Flow::start(),
             breaks: Vec::new(),
             continues: Vec::new(),
+            exprs: files
+                .iter()
+                .map(|f| vec![None; f.module.expr_count as usize])
+                .collect(),
+            fn_locals: Vec::new(),
             diags: Vec::new(),
         };
         for (file, source) in files.iter().enumerate() {
@@ -396,8 +488,65 @@ impl<'a> Checker<'a> {
             self.sig(i);
         }
         self.check_struct_cycles();
+        self.fn_locals = vec![Vec::new(); self.fns.len()];
         for i in 0..self.fn_decls.len() {
             self.check_fn(i);
+        }
+    }
+
+    fn program(&mut self) -> Program {
+        let structs = (0..self.structs.len())
+            .map(|id| StructInfo {
+                name: self.struct_decls[id].name.name.clone(),
+                file: self.file_of(Def::Struct(id)),
+                fields: self.struct_fields(id),
+            })
+            .collect();
+        let enums = (0..self.enums.len())
+            .map(|id| {
+                let decl = self.enum_decls[id];
+                EnumInfo {
+                    name: decl.name.name.clone(),
+                    file: self.file_of(Def::Enum(id)),
+                    variants: decl
+                        .variants
+                        .iter()
+                        .map(|v| v.name.name.clone())
+                        .zip(self.enum_values(id))
+                        .collect(),
+                }
+            })
+            .collect();
+        let globals = (0..self.globals.len())
+            .map(|id| {
+                let g = self.global(id);
+                GlobalInfo {
+                    name: self.global_decls[id].name.name.clone(),
+                    file: self.file_of(Def::Global(id)),
+                    ty: g.ty,
+                    is_const: g.is_const,
+                    init: g.value,
+                }
+            })
+            .collect();
+        let fns = (0..self.fns.len())
+            .map(|id| {
+                let sig = self.sig(id);
+                FnInfo {
+                    name: self.fn_decls[id].name.name.clone(),
+                    file: self.file_of(Def::Fn(id)),
+                    params: sig.params,
+                    ret: sig.ret,
+                    locals: std::mem::take(&mut self.fn_locals[id]),
+                }
+            })
+            .collect();
+        Program {
+            structs,
+            enums,
+            globals,
+            fns,
+            exprs: std::mem::take(&mut self.exprs),
         }
     }
 
@@ -586,11 +735,19 @@ impl<'a> Checker<'a> {
         }
         self.globals[id] = Slot::Busy;
         let ty = self.value_ty(&decl.ty);
-        let value = self.var_init(decl, &ty, "global initializers must be constant");
+        let mut value = self.var_init(decl, &ty, "global initializers must be constant");
+        if decl.init.is_none() && !decl.is_const && ty != Ty::Error {
+            value = self.zero(&ty);
+            if value.is_none() {
+                let msg = format!("global `{}` needs an initializer", decl.name.name);
+                let help = "globals start zeroed, and a pointer has no zero value";
+                self.error_help(msg, decl.name.span.clone(), help);
+            }
+        }
         let g = Global {
             ty,
             is_const: decl.is_const,
-            value: if decl.is_const { value } else { None },
+            value,
         };
         self.globals[id] = Slot::Done(g.clone());
         g
@@ -762,6 +919,15 @@ impl<'a> Checker<'a> {
 
     /// Implicitly converts `v` to `to`, reporting an error if that is not allowed.
     /// Returns the converted constant value, if known.
+    fn note_conversion(&mut self, v: &Val, to: &Ty, value: &Option<Const>) {
+        if let Some(id) = v.id
+            && let Some(info) = &mut self.exprs[self.file][id.0 as usize]
+        {
+            info.converted = Some(to.clone());
+            info.value = value.clone();
+        }
+    }
+
     fn coerce(&mut self, v: &Val, to: &Ty) -> Option<Const> {
         if v.ty == Ty::Error || *to == Ty::Error {
             return None;
@@ -769,13 +935,18 @@ impl<'a> Checker<'a> {
         if v.ty == Ty::IntLit && to.is_numeric() {
             let n = v.int()?;
             if let Some(raw) = lit_to(n, to) {
-                return Some(Const::Int(raw));
+                let value = Some(Const::Int(raw));
+                self.note_conversion(v, to, &value);
+                return value;
             }
             let msg = format!("{n} does not fit in `{}`", self.show(to));
             self.error(msg, v.span.clone());
             return None;
         }
         if widens(&v.ty, to) {
+            if v.ty != *to {
+                self.note_conversion(v, to, &v.value);
+            }
             return v.value.clone();
         }
         let msg = format!(
@@ -815,6 +986,7 @@ impl<'a> Checker<'a> {
         }
         scope.insert(name.name.clone(), self.locals.len());
         self.locals.push(Local {
+            name: name.name.clone(),
             ty,
             is_const,
             value,
@@ -852,6 +1024,14 @@ impl<'a> Checker<'a> {
             let help = format!("add `return` with a `{}` value", self.show(&self.ret));
             self.error_help(msg, decl.name.span.clone(), help);
         }
+        self.fn_locals[id] = self
+            .locals
+            .iter()
+            .map(|l| LocalInfo {
+                name: l.name.clone(),
+                ty: l.ty.clone(),
+            })
+            .collect();
     }
 
     fn scoped(&mut self, stmt: &Stmt) {
@@ -901,16 +1081,14 @@ impl<'a> Checker<'a> {
                     unreachable!()
                 };
                 let i = self.lookup_local(name).expect("checked by the guard");
-                let t = Val {
-                    ty: self.locals[i].ty.clone(),
-                    value: None,
-                    place: if self.locals[i].is_const {
-                        Place::Const
-                    } else {
-                        Place::Mut
-                    },
-                    span: target.span.clone(),
+                let place = if self.locals[i].is_const {
+                    Place::Const
+                } else {
+                    Place::Mut
                 };
+                let mut t = Val::at(self.locals[i].ty.clone(), None, place, target.span.clone());
+                t.res = Some(Res::Local(i));
+                self.record(target, &mut t);
                 self.require_mut(&t);
                 let v = self.check_expr(value, Some(&t.ty));
                 self.coerce(&v, &t.ty);
@@ -1155,6 +1333,23 @@ impl<'a> Checker<'a> {
     }
 
     fn check_expr(&mut self, e: &Expr, expected: Option<&Ty>) -> Val {
+        let mut v = self.expr_kind(e, expected);
+        self.record(e, &mut v);
+        v
+    }
+
+    /// Saves what was found about `e` for later stages and ties `v` to it.
+    fn record(&mut self, e: &Expr, v: &mut Val) {
+        v.id = Some(e.id);
+        self.exprs[self.file][e.id.0 as usize] = Some(ExprInfo {
+            ty: v.ty.clone(),
+            converted: None,
+            value: v.value.clone(),
+            res: v.res,
+        });
+    }
+
+    fn expr_kind(&mut self, e: &Expr, expected: Option<&Ty>) -> Val {
         let span = e.span.clone();
         match &e.kind {
             ExprKind::Int(n) => match i64::try_from(*n) {
@@ -1224,16 +1419,14 @@ impl<'a> Checker<'a> {
                 self.mark_assigned(i);
             }
             let local = &self.locals[i];
-            return Val {
-                ty: local.ty.clone(),
-                value: local.value.clone(),
-                place: if local.is_const {
-                    Place::Const
-                } else {
-                    Place::Mut
-                },
-                span,
+            let place = if local.is_const {
+                Place::Const
+            } else {
+                Place::Mut
             };
+            let mut v = Val::at(local.ty.clone(), local.value.clone(), place, span);
+            v.res = Some(Res::Local(i));
+            return v;
         }
         let Ok(def) = self.lookup_item(name, &span) else {
             return Val::error(span);
@@ -1241,12 +1434,14 @@ impl<'a> Checker<'a> {
         match def {
             Some(Def::Global(id)) => {
                 let g = self.global(id);
-                Val {
-                    ty: g.ty,
-                    value: g.value,
-                    place: if g.is_const { Place::Const } else { Place::Mut },
-                    span,
-                }
+                let (value, place) = if g.is_const {
+                    (g.value, Place::Const)
+                } else {
+                    (None, Place::Mut)
+                };
+                let mut v = Val::at(g.ty, value, place, span);
+                v.res = Some(Res::Global(id));
+                v
             }
             Some(Def::Fn(_)) => {
                 let msg = format!("function `{name}` must be called");
@@ -1337,12 +1532,7 @@ impl<'a> Checker<'a> {
             UnaryOp::Deref => {
                 let v = self.check_expr(x, None);
                 match v.ty {
-                    Ty::Ptr(inner) => Val {
-                        ty: *inner,
-                        value: None,
-                        place: Place::Mut,
-                        span,
-                    },
+                    Ty::Ptr(inner) => Val::at(*inner, None, Place::Mut, span),
                     Ty::Error => Val::error(span),
                     t => {
                         let msg = format!("cannot dereference {}", self.describe(&t));
@@ -1543,7 +1733,7 @@ impl<'a> Checker<'a> {
         let sig = match &f.kind {
             ExprKind::Name(name) if self.lookup_local(name).is_none() => {
                 match self.lookup_item(name, &f.span) {
-                    Ok(Some(Def::Fn(id))) => Some((name, self.sig(id))),
+                    Ok(Some(Def::Fn(id))) => Some((name, id, self.sig(id))),
                     Ok(Some(_)) => {
                         self.error(format!("`{name}` is not a function"), f.span.clone());
                         None
@@ -1565,7 +1755,7 @@ impl<'a> Checker<'a> {
                 None
             }
         };
-        let Some((name, sig)) = sig else {
+        let Some((name, id, sig)) = sig else {
             for arg in args {
                 self.check_expr(arg, None);
             }
@@ -1592,7 +1782,9 @@ impl<'a> Checker<'a> {
                 }
             }
         }
-        Val::temp(sig.ret, None, span)
+        let mut v = Val::temp(sig.ret, None, span);
+        v.res = Some(Res::Fn(id));
+        v
     }
 
     fn index(&mut self, base: &Expr, index: &Expr, span: Span) -> Val {
@@ -1630,12 +1822,7 @@ impl<'a> Checker<'a> {
             (Some(Const::List(items)), Some(k)) => items.get(k as usize).cloned(),
             _ => None,
         };
-        Val {
-            ty: el,
-            value,
-            place,
-            span,
-        }
+        Val::at(el, value, place, span)
     }
 
     fn cannot_index(&mut self, ty: &Ty, span: Span) -> Val {
@@ -1689,12 +1876,7 @@ impl<'a> Checker<'a> {
             Some(Const::List(items)) => items.get(i).cloned(),
             _ => None,
         };
-        Val {
-            ty: fields[i].1.clone(),
-            value,
-            place,
-            span,
-        }
+        Val::at(fields[i].1.clone(), value, place, span)
     }
 
     fn cast(&mut self, ty: &Type, x: &Expr, span: Span) -> Val {
@@ -1910,6 +2092,7 @@ mod tests {
         let (loaded, diags) = load_mem(files);
         assert!(diags.is_empty(), "load errors: {diags:#?}");
         check(&loaded)
+            .1
             .into_iter()
             .map(|(f, d)| (loaded[f].path.display().to_string(), d.message))
             .collect()
@@ -2165,6 +2348,51 @@ mod tests {
             errs,
             [("lib.spk".into(), "300 does not fit in `u8`".into())]
         );
+    }
+
+    #[test]
+    fn program_records_types_conversions_and_names() {
+        let (files, diags) = load_mem(&[(
+            "main.spk",
+            "struct P { u8 x; } P g; u16 f(u8 a) { u16 b = a + 1000; return b; } void h() { u16 r = f(2); }",
+        )]);
+        assert!(diags.is_empty());
+        let (program, diags) = check(&files);
+        assert!(diags.is_empty(), "{diags:?}");
+        assert_eq!(
+            program.globals[0].init,
+            Some(Const::List(vec![Const::Int(0)]))
+        );
+        let f = &program.fns[0];
+        let names: Vec<_> = f.locals.iter().map(|l| l.name.as_str()).collect();
+        assert_eq!(names, ["a", "b"]);
+        let exprs: Vec<&ExprInfo> = program.exprs[0].iter().flatten().collect();
+        let widened_a = exprs.iter().find(|e| e.res == Some(Res::Local(0))).unwrap();
+        assert_eq!(widened_a.ty, Ty::U8);
+        assert_eq!(widened_a.converted, Some(Ty::U16));
+        let lit = exprs
+            .iter()
+            .find(|e| e.value == Some(Const::Int(1000)))
+            .unwrap();
+        assert_eq!(
+            (lit.ty.clone(), lit.converted.clone()),
+            (Ty::IntLit, Some(Ty::U16))
+        );
+        let two = exprs
+            .iter()
+            .find(|e| e.value == Some(Const::Int(2)))
+            .unwrap();
+        assert_eq!(two.converted, Some(Ty::U8));
+        assert!(
+            exprs
+                .iter()
+                .any(|e| e.res == Some(Res::Fn(0)) && e.ty == Ty::U16)
+        );
+    }
+
+    #[test]
+    fn pointer_globals_need_an_initializer() {
+        fails("u8* p;", "global `p` needs an initializer");
     }
 
     #[test]
