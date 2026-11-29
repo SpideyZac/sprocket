@@ -11,6 +11,7 @@ Sprocket: a C-style language and Rust toolchain (`sprk`) that compiles to origin
 - Keep docs small. No large README or `docs/` folders.
 - External tools (assemblers, emulators, etc.) install into `tools/`, which is gitignored. Add them via `scripts/install-tools.sh` (pinned versions and SHA-256), never system-wide.
 - Everything must work on Windows, macOS, and Linux: code, scripts, and tests. Scripts are bash (Git Bash on Windows). CI (`.github/workflows/ci.yml`) runs all three.
+- Search code with CodeGraph first (`codegraph_explore` MCP tool, or `codegraph explore "<query>"`); fall back to grep/Read only when it misses.
 
 ## Project specs
 
