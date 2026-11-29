@@ -14,5 +14,9 @@ cargo test
 ## Dev tools
 
 ```sh
-bash scripts/install-tools.sh   # RGBDS + SameBoy into tools/
+bash scripts/install-tools.sh   # RGBDS + mGBA into tools/ (Windows via Git Bash, macOS, Linux x86_64)
 ```
+
+## License
+
+Apache-2.0. See `LICENSE`.
