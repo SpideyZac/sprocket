@@ -198,6 +198,39 @@ enum Def {
     Fn(usize),
 }
 
+/// Definite-assignment state at one point in a function body.
+#[derive(Clone, Default)]
+struct Flow {
+    live: bool,
+    /// Indexed like `Checker::locals`: whether that local is assigned on every path here.
+    assigned: Vec<bool>,
+}
+
+impl Flow {
+    fn start() -> Flow {
+        Flow {
+            live: true,
+            assigned: Vec::new(),
+        }
+    }
+
+    fn join(self, other: Flow) -> Flow {
+        match (self.live, other.live) {
+            (false, _) => other,
+            (_, false) => self,
+            _ => Flow {
+                live: true,
+                assigned: self
+                    .assigned
+                    .iter()
+                    .zip(&other.assigned)
+                    .map(|(a, b)| *a && *b)
+                    .collect(),
+            },
+        }
+    }
+}
+
 struct Local {
     ty: Ty,
     is_const: bool,
@@ -217,8 +250,10 @@ struct Checker<'a> {
     locals: Vec<Local>,
     scopes: Vec<HashMap<String, usize>>,
     ret: Ty,
-    loops: u32,
-    breakables: u32,
+    flow: Flow,
+    /// Joined flow at the `break`s of each enclosing loop or switch, innermost last.
+    breaks: Vec<Flow>,
+    continues: Vec<Flow>,
     diags: Vec<Diagnostic>,
 }
 
@@ -237,8 +272,9 @@ impl<'a> Checker<'a> {
             locals: Vec::new(),
             scopes: Vec::new(),
             ret: Ty::Void,
-            loops: 0,
-            breakables: 0,
+            flow: Flow::start(),
+            breaks: Vec::new(),
+            continues: Vec::new(),
             diags: Vec::new(),
         };
         for item in &module.items {
@@ -632,7 +668,14 @@ impl<'a> Checker<'a> {
         self.scopes.iter().rev().find_map(|s| s.get(name).copied())
     }
 
-    fn declare(&mut self, name: &Ident, ty: Ty, is_const: bool, value: Option<Const>) {
+    fn declare(
+        &mut self,
+        name: &Ident,
+        ty: Ty,
+        is_const: bool,
+        value: Option<Const>,
+        assigned: bool,
+    ) {
         if name.name.is_empty() {
             return;
         }
@@ -648,6 +691,15 @@ impl<'a> Checker<'a> {
             is_const,
             value,
         });
+        let i = self.locals.len() - 1;
+        self.flow.assigned.resize(i, false);
+        self.flow.assigned.push(assigned);
+    }
+
+    fn mark_assigned(&mut self, local: usize) {
+        if let Some(a) = self.flow.assigned.get_mut(local) {
+            *a = true;
+        }
     }
 
     fn check_fn(&mut self, id: usize) {
@@ -656,11 +708,20 @@ impl<'a> Checker<'a> {
         self.ret = sig.ret;
         self.locals.clear();
         self.scopes = vec![HashMap::new()];
+        self.flow = Flow::start();
         for (param, ty) in decl.params.iter().zip(sig.params) {
-            self.declare(&param.name, ty, false, None);
+            self.declare(&param.name, ty, false, None, true);
         }
         for stmt in &decl.body.stmts {
             self.stmt(stmt);
+        }
+        if self.flow.live && !matches!(self.ret, Ty::Void | Ty::Error) {
+            let msg = format!(
+                "`{}` can reach its end without returning a value",
+                decl.name.name
+            );
+            let help = format!("add `return` with a `{}` value", self.show(&self.ret));
+            self.error_help(msg, decl.name.span.clone(), help);
         }
     }
 
@@ -670,12 +731,22 @@ impl<'a> Checker<'a> {
         self.scopes.pop();
     }
 
-    fn loop_body(&mut self, body: &Stmt) {
-        self.loops += 1;
-        self.breakables += 1;
+    /// Checks a loop body; returns the joined flows at its `break`s and `continue`s.
+    fn loop_body(&mut self, body: &Stmt) -> (Flow, Flow) {
+        self.breaks.push(Flow::default());
+        self.continues.push(Flow::default());
         self.scoped(body);
-        self.loops -= 1;
-        self.breakables -= 1;
+        let continues = self.continues.pop().expect("pushed above");
+        (self.breaks.pop().expect("pushed above"), continues)
+    }
+
+    /// Flow after a loop: through its condition turning false (unless that never happens) or a `break`.
+    fn after_loop(exit: Flow, cond: Option<i64>, breaks: Flow) -> Flow {
+        if cond == Some(1) {
+            breaks
+        } else {
+            exit.join(breaks)
+        }
     }
 
     fn stmt(&mut self, stmt: &Stmt) {
@@ -689,7 +760,32 @@ impl<'a> Checker<'a> {
                 };
                 let value = self.var_init(decl, &ty, must_be_const);
                 let value = if decl.is_const { value } else { None };
-                self.declare(&decl.name, ty, decl.is_const, value);
+                let assigned = decl.init.is_some();
+                self.declare(&decl.name, ty, decl.is_const, value, assigned);
+            }
+            StmtKind::Assign {
+                target,
+                op: None,
+                value,
+            } if matches!(&target.kind, ExprKind::Name(n) if self.lookup_local(n).is_some()) => {
+                let ExprKind::Name(name) = &target.kind else {
+                    unreachable!()
+                };
+                let i = self.lookup_local(name).expect("checked by the guard");
+                let t = Val {
+                    ty: self.locals[i].ty.clone(),
+                    value: None,
+                    place: if self.locals[i].is_const {
+                        Place::Const
+                    } else {
+                        Place::Mut
+                    },
+                    span: target.span.clone(),
+                };
+                self.require_mut(&t);
+                let v = self.check_expr(value, Some(&t.ty));
+                self.coerce(&v, &t.ty);
+                self.mark_assigned(i);
             }
             StmtKind::Expr(e) => {
                 if !matches!(e.kind, ExprKind::Call(..) | ExprKind::Error) {
@@ -726,19 +822,32 @@ impl<'a> Checker<'a> {
                 }
             }
             StmtKind::If { cond, then, els } => {
-                self.cond(cond);
+                let c = self.cond(cond);
+                let before = self.flow.clone();
+                if c == Some(0) {
+                    self.flow.live = false;
+                }
                 self.scoped(then);
+                let after_then = std::mem::replace(&mut self.flow, before);
+                if c == Some(1) {
+                    self.flow.live = false;
+                }
                 if let Some(els) = els {
                     self.scoped(els);
                 }
+                self.flow = after_then.join(std::mem::take(&mut self.flow));
             }
             StmtKind::While { cond, body } => {
-                self.cond(cond);
-                self.loop_body(body);
+                let c = self.cond(cond);
+                let exit = self.flow.clone();
+                let (breaks, _) = self.loop_body(body);
+                self.flow = Self::after_loop(exit, c, breaks);
             }
             StmtKind::DoWhile { body, cond } => {
-                self.loop_body(body);
-                self.cond(cond);
+                let (breaks, continues) = self.loop_body(body);
+                self.flow = std::mem::take(&mut self.flow).join(continues);
+                let c = self.cond(cond);
+                self.flow = Self::after_loop(self.flow.clone(), c, breaks);
             }
             StmtKind::For {
                 init,
@@ -750,27 +859,38 @@ impl<'a> Checker<'a> {
                 if let Some(init) = init {
                     self.stmt(init);
                 }
-                if let Some(cond) = cond {
-                    self.cond(cond);
-                }
+                let c = match cond {
+                    Some(cond) => self.cond(cond),
+                    None => Some(1),
+                };
+                let exit = self.flow.clone();
+                let (breaks, continues) = self.loop_body(body);
                 if let Some(step) = step {
+                    self.flow = std::mem::take(&mut self.flow).join(continues);
                     self.stmt(step);
                 }
-                self.loop_body(body);
+                self.flow = Self::after_loop(exit, c, breaks);
                 self.scopes.pop();
             }
             StmtKind::Switch { scrutinee, cases } => self.switch(scrutinee, cases),
             StmtKind::Break => {
-                if self.breakables == 0 {
-                    self.error("`break` outside of a loop or switch", stmt.span.clone());
+                let flow = std::mem::take(&mut self.flow);
+                match self.breaks.last_mut() {
+                    Some(b) => *b = std::mem::take(b).join(flow),
+                    None => self.error("`break` outside of a loop or switch", stmt.span.clone()),
                 }
             }
             StmtKind::Continue => {
-                if self.loops == 0 {
-                    self.error("`continue` outside of a loop", stmt.span.clone());
+                let flow = std::mem::take(&mut self.flow);
+                match self.continues.last_mut() {
+                    Some(c) => *c = std::mem::take(c).join(flow),
+                    None => self.error("`continue` outside of a loop", stmt.span.clone()),
                 }
             }
-            StmtKind::Return(value) => self.ret(value.as_ref(), stmt.span.clone()),
+            StmtKind::Return(value) => {
+                self.ret(value.as_ref(), stmt.span.clone());
+                self.flow.live = false;
+            }
             StmtKind::Block(block) => {
                 self.scopes.push(HashMap::new());
                 for stmt in &block.stmts {
@@ -798,13 +918,15 @@ impl<'a> Checker<'a> {
         }
     }
 
-    fn cond(&mut self, e: &Expr) {
+    /// Checks a condition and returns its value if it is constant.
+    fn cond(&mut self, e: &Expr) -> Option<i64> {
         let v = self.check_expr(e, Some(&Ty::Bool));
         if v.ty.int_or_lit() || v.ty.is_numeric() {
             let msg = format!("condition must be `bool`, found {}", self.describe(&v.ty));
             self.error_help(msg, e.span.clone(), "compare explicitly, e.g. `x != 0`");
+            None
         } else {
-            self.coerce(&v, &Ty::Bool);
+            self.coerce(&v, &Ty::Bool).and_then(|c| c.int())
         }
     }
 
@@ -840,6 +962,9 @@ impl<'a> Checker<'a> {
         };
         let mut seen = Vec::new();
         let mut has_default = false;
+        let start = self.flow.clone();
+        let mut ends = Flow::default();
+        self.breaks.push(Flow::default());
         for case in cases {
             if case.patterns.is_empty() {
                 if has_default {
@@ -863,14 +988,17 @@ impl<'a> Checker<'a> {
                     seen.push(n);
                 }
             }
-            self.breakables += 1;
+            self.flow = start.clone();
             self.scopes.push(HashMap::new());
             for stmt in &case.body {
                 self.stmt(stmt);
             }
             self.scopes.pop();
-            self.breakables -= 1;
+            ends = ends.join(std::mem::take(&mut self.flow));
         }
+        let breaks = self.breaks.pop().expect("pushed above");
+        self.flow = ends.join(breaks);
+        let mut exhaustive = has_default || (ty == Ty::Bool && seen.len() == 2);
         if let Ty::Enum(id) = ty
             && !has_default
         {
@@ -890,6 +1018,10 @@ impl<'a> Checker<'a> {
                     "add the missing cases or a `default:`",
                 );
             }
+            exhaustive = true;
+        }
+        if !exhaustive {
+            self.flow = std::mem::take(&mut self.flow).join(start);
         }
     }
 
@@ -956,6 +1088,12 @@ impl<'a> Checker<'a> {
 
     fn name(&mut self, name: &str, span: Span) -> Val {
         if let Some(i) = self.lookup_local(name) {
+            if self.flow.live && self.flow.assigned.get(i) == Some(&false) {
+                let msg = format!("`{name}` is used before it is assigned");
+                let help = "give it a value where it is declared";
+                self.error_help(msg, span.clone(), help);
+                self.mark_assigned(i);
+            }
             let local = &self.locals[i];
             return Val {
                 ty: local.ty.clone(),
@@ -1714,6 +1852,49 @@ mod tests {
             "void f() { u8* p = &5; }",
             "cannot take the address of a temporary value",
         );
+    }
+
+    #[test]
+    fn variables_are_assigned_before_use() {
+        let used = "`x` is used before it is assigned";
+        fails("u8 f() { u8 x; return x; }", used);
+        fails("u8 f(bool c) { u8 x; if (c) { x = 1; } return x; }", used);
+        fails(
+            "u8 f(bool c) { u8 x; while (c) { x = 1; } return x; }",
+            used,
+        );
+        fails("void f() { u8 x; x += 1; }", used);
+        fails(
+            "void f() { u8 a[2]; a[0] = 1; }",
+            "`a` is used before it is assigned",
+        );
+        ok("u8 f(bool c) { u8 x; if (c) { x = 1; } else { x = 2; } return x; }");
+        ok("u8 f(bool c) { u8 x; do { x = 1; } while (c); return x; }");
+        ok("u8 f(bool c) { u8 x; while (true) { if (c) { x = 1; break; } } return x; }");
+        ok("u8 f(bool c) { u8 x; if (c) { return 0; } else { x = 1; } return x; }");
+        ok(
+            "enum E { A, B } u8 f(E e) { u8 x; switch (e) { case E.A: x = 1; case E.B: x = 2; } return x; }",
+        );
+        fails(
+            "u8 f(u8 n) { u8 x; switch (n) { case 0: x = 1; } return x; }",
+            used,
+        );
+        fails(
+            "u8 f(bool c) { u8 x; while (c) { if (c) { break; } x = 1; } return x; }",
+            used,
+        );
+    }
+
+    #[test]
+    fn functions_return_on_every_path() {
+        let msg = "`f` can reach its end without returning a value";
+        fails("u8 f(bool c) { if (c) { return 1; } }", msg);
+        fails("u8 f(bool c) { while (c) { return 1; } }", msg);
+        ok("u8 f(bool c) { if (c) { return 1; } else { return 2; } }");
+        ok("u8 f() { while (true) {} }");
+        ok("u8 f() { for (;;) {} }");
+        fails("u8 f(bool c) { while (true) { if (c) { break; } } }", msg);
+        ok("enum E { A, B } u8 f(E e) { switch (e) { case E.A: return 1; case E.B: return 2; } }");
     }
 
     #[test]
