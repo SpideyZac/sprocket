@@ -66,6 +66,8 @@ pub struct FnInfo {
 pub struct LocalInfo {
     pub name: String,
     pub ty: Ty,
+    /// Its address is taken before it is assigned, so it starts zeroed at its declaration.
+    pub zeroed: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -201,13 +203,18 @@ fn contextual(ty: &Ty, expected: Option<&Ty>) -> Ty {
 pub enum Const {
     Int(i64),
     List(Vec<Const>),
+    /// The address of a global plus a byte offset into it.
+    Addr {
+        global: usize,
+        offset: u16,
+    },
 }
 
 impl Const {
     fn int(&self) -> Option<i64> {
         match self {
             Const::Int(v) => Some(*v),
-            Const::List(_) => None,
+            Const::List(_) | Const::Addr { .. } => None,
         }
     }
 }
@@ -331,6 +338,7 @@ struct Local {
     ty: Ty,
     is_const: bool,
     value: Option<Const>,
+    zeroed: bool,
 }
 
 struct Checker<'a> {
@@ -345,6 +353,8 @@ struct Checker<'a> {
     structs: Vec<Slot<Vec<(String, Ty)>>>,
     enum_decls: Vec<&'a EnumDecl>,
     enums: Vec<Slot<Vec<i64>>>,
+    /// Values of the variants defined so far in each enum being resolved.
+    enum_partial: HashMap<usize, Vec<i64>>,
     global_decls: Vec<&'a VarDecl>,
     globals: Vec<Slot<Global>>,
     fn_decls: Vec<&'a FnDecl>,
@@ -375,6 +385,7 @@ impl<'a> Checker<'a> {
             structs: Vec::new(),
             enum_decls: Vec::new(),
             enums: Vec::new(),
+            enum_partial: HashMap::new(),
             global_decls: Vec::new(),
             globals: Vec::new(),
             fn_decls: Vec::new(),
@@ -731,7 +742,7 @@ impl<'a> Checker<'a> {
             Slot::Todo => {}
         }
         self.enums[id] = Slot::Busy;
-        let mut values = Vec::new();
+        self.enum_partial.insert(id, Vec::new());
         let mut next = 0;
         for (i, variant) in decl.variants.iter().enumerate() {
             if decl.variants[..i]
@@ -753,9 +764,10 @@ impl<'a> Checker<'a> {
                 let msg = format!("enum value {value} does not fit in `u8`");
                 self.error(msg, span.clone());
             }
-            values.push(value);
+            self.enum_partial.entry(id).or_default().push(value);
             next = value + 1;
         }
+        let values = self.enum_partial.remove(&id).unwrap_or_default();
         self.enums[id] = Slot::Done(values.clone());
         values
     }
@@ -1038,6 +1050,7 @@ impl<'a> Checker<'a> {
             ty,
             is_const,
             value,
+            zeroed: false,
         });
         let i = self.locals.len() - 1;
         self.flow.assigned.resize(i, false);
@@ -1079,6 +1092,7 @@ impl<'a> Checker<'a> {
             .map(|l| LocalInfo {
                 name: l.name.clone(),
                 ty: l.ty.clone(),
+                zeroed: l.zeroed,
             })
             .collect();
     }
@@ -1563,10 +1577,19 @@ impl<'a> Checker<'a> {
                 Val::temp(ty, value.map(Const::Int), span)
             }
             UnaryOp::AddrOf => {
+                self.zero_if_unassigned(x);
                 let v = self.check_expr(x, None);
                 match v.place {
                     _ if v.ty == Ty::Error => Val::error(span),
-                    Place::Mut => Val::temp(Ty::Ptr(Box::new(v.ty)), None, span),
+                    Place::Mut => {
+                        let value = self
+                            .const_addr(x)
+                            .and_then(|(global, offset)| {
+                                Some((global, u16::try_from(offset).ok()?))
+                            })
+                            .map(|(global, offset)| Const::Addr { global, offset });
+                        Val::temp(Ty::Ptr(Box::new(v.ty)), value, span)
+                    }
                     Place::Const => {
                         self.error("cannot take the address of a constant", span.clone());
                         Val::error(span)
@@ -1908,9 +1931,23 @@ impl<'a> Checker<'a> {
             && let Some(Def::Enum(id)) = self.peek_item(name)
         {
             let decl = self.enum_decls[id];
-            let values = self.enum_values(id);
+            let values = match self.enum_partial.get(&id) {
+                Some(partial) => partial.clone(),
+                None => self.enum_values(id),
+            };
             return match decl.variants.iter().position(|v| v.name.name == field.name) {
-                Some(i) => Val::temp(Ty::Enum(id), Some(Const::Int(values[i])), span),
+                Some(i) if i < values.len() => {
+                    Val::temp(Ty::Enum(id), Some(Const::Int(values[i])), span)
+                }
+                Some(_) => {
+                    let msg = format!(
+                        "`{name}.{}` is used before its value is defined",
+                        field.name
+                    );
+                    let help = "an enum value can only refer to the variants above it";
+                    self.error_help(msg, span.clone(), help);
+                    Val::error(span)
+                }
                 None => {
                     let msg = format!("`{name}` has no variant `{}`", field.name);
                     self.error(msg, field.span.clone());
@@ -2072,6 +2109,87 @@ impl Checker<'_> {
                 size
             }
             Ty::Void | Ty::IntLit | Ty::Error => 0,
+        }
+    }
+
+    /// The local that `&e` points into, with the type of `e`, if `e` is the local itself or
+    /// a field or element of it (not reached through a pointer).
+    fn addr_root(&mut self, e: &Expr) -> Option<(usize, Ty)> {
+        match &e.kind {
+            ExprKind::Name(name) => {
+                let i = self.lookup_local(name)?;
+                Some((i, self.locals[i].ty.clone()))
+            }
+            ExprKind::Field(base, field) => {
+                let (i, Ty::Struct(id)) = self.addr_root(base)? else {
+                    return None;
+                };
+                let fields = self.struct_fields(id);
+                let (_, ty) = fields.into_iter().find(|(n, _)| *n == field.name)?;
+                Some((i, ty))
+            }
+            ExprKind::Index(base, _) => match self.addr_root(base)? {
+                (i, Ty::Array(el, _)) => Some((i, *el)),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// `&x` on a local that may be unassigned zeroes it at its declaration, so whatever reads
+    /// through the pointer sees a defined value.
+    fn zero_if_unassigned(&mut self, e: &Expr) {
+        let Some((i, _)) = self.addr_root(e) else {
+            return;
+        };
+        if self.flow.live && self.flow.assigned.get(i) == Some(&false) {
+            let ty = self.locals[i].ty.clone();
+            if self.zero(&ty).is_some() {
+                self.locals[i].zeroed = true;
+                self.mark_assigned(i);
+            }
+        }
+    }
+
+    /// The address of an already checked place as a global and byte offset, if it is constant.
+    fn const_addr(&mut self, e: &Expr) -> Option<(usize, u32)> {
+        let ty_of = |cx: &Self, e: &Expr| {
+            cx.exprs[cx.file][e.id.0 as usize]
+                .as_ref()
+                .map(|i| i.ty.clone())
+        };
+        match &e.kind {
+            ExprKind::Name(_) => match self.exprs[self.file][e.id.0 as usize].as_ref()?.res? {
+                Res::Global(g) => Some((g, 0)),
+                _ => None,
+            },
+            ExprKind::Field(base, field) => {
+                let Some(Ty::Struct(id)) = ty_of(self, base) else {
+                    return None;
+                };
+                let (g, mut offset) = self.const_addr(base)?;
+                for (name, ty) in self.struct_fields(id) {
+                    if name == field.name {
+                        return Some((g, offset));
+                    }
+                    offset += self.size_of(&ty, &mut Vec::new());
+                }
+                None
+            }
+            ExprKind::Index(base, index) => {
+                let Some(Ty::Array(el, _)) = ty_of(self, base) else {
+                    return None;
+                };
+                let k = self.exprs[self.file][index.id.0 as usize]
+                    .as_ref()?
+                    .value
+                    .as_ref()?
+                    .int()?;
+                let (g, offset) = self.const_addr(base)?;
+                let k = u32::try_from(k).ok()?;
+                Some((g, offset + k * self.size_of(&el, &mut Vec::new())))
+            }
+            _ => None,
         }
     }
 
@@ -2598,6 +2716,80 @@ mod tests {
             "`{}` cannot zero-fill `S`: it contains a pointer or an enum without a 0 variant",
         );
         ok("enum E { A, B } struct S { E e; } S g; void f() { S s = {}; }");
+    }
+
+    fn global_init(src: &str, name: &str) -> Option<Const> {
+        let (loaded, _) = load_mem(&[("main.spk", src)]);
+        let (program, diags) = check(&loaded);
+        assert!(diags.is_empty(), "{diags:#?}");
+        let g = program
+            .globals
+            .iter()
+            .find(|g| g.name == name)
+            .expect("global");
+        g.init.clone()
+    }
+
+    #[test]
+    fn global_addresses_are_constant() {
+        let addr = |global, offset| Some(Const::Addr { global, offset });
+        let src = "struct P { u8 x; u16 y; u8 z[4]; }
+            P ps[3] = {};
+            u8 n;
+            u8* pn = &n;
+            u16* py = &ps[2].y;
+            u8* pz = &ps[1].z[3];
+            P* two[2] = {&ps[0], &ps[1]};";
+        assert_eq!(global_init(src, "pn"), addr(1, 0));
+        assert_eq!(global_init(src, "py"), addr(0, 2 * 7 + 1));
+        assert_eq!(global_init(src, "pz"), addr(0, 7 + 3 + 3));
+        assert_eq!(
+            global_init(src, "two"),
+            Some(Const::List(vec![addr(0, 0).unwrap(), addr(0, 7).unwrap()]))
+        );
+        fails(
+            "u8 a[4]; u8 i; u8* q = &a[i];",
+            "global initializers must be constant",
+        );
+        fails(
+            "const u8 C = 1; u8* p = &C;",
+            "cannot take the address of a constant",
+        );
+    }
+
+    #[test]
+    fn enum_values_use_earlier_variants() {
+        ok("enum E { A = 4, B = E.A, C = (u8)E.B + 2 } u8 f() { return (u8)E.C; }");
+        ok("enum F { X = (u8)G.Q } enum G { P, Q = 3 }");
+        fails(
+            "enum E { A = E.B, B }",
+            "`E.B` is used before its value is defined",
+        );
+        fails(
+            "enum E { A = E.A }",
+            "`E.A` is used before its value is defined",
+        );
+    }
+
+    #[test]
+    fn address_of_unassigned_local_zeroes_it() {
+        let src = "struct S { u8 a; u8 b[2]; }
+            void fill(u8* p) { *p = 1; }
+            u8 f() { u8 x; fill(&x); S s; fill(&s.b[1]); return x + s.a; }";
+        ok(src);
+        let (loaded, _) = load_mem(&[("main.spk", src)]);
+        let (program, _) = check(&loaded);
+        let f = program.fns.iter().find(|f| f.name == "f").unwrap();
+        assert!(f.locals.iter().all(|l| l.zeroed));
+        fails(
+            "u8 f() { u8* q; u8** p = &q; return 0; }",
+            "`q` is used before it is assigned",
+        );
+        fails(
+            "struct S { u8 a; } void f() { S* p; u8* q = &p.a; }",
+            "`p` is used before it is assigned",
+        );
+        ok("void g(u8* p) {} void f() { u8 x = 1; g(&x); }");
     }
 
     #[test]
