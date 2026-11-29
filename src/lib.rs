@@ -1,4 +1,6 @@
 pub mod ast;
 pub mod diag;
 pub mod lexer;
+pub mod lower;
 pub mod parser;
+pub mod syntax;

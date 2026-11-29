@@ -34,7 +34,8 @@ Sprocket: a C-style language and Rust toolchain (`sprk`) that compiles to origin
 ## Layout
 
 - `src/main.rs`: `sprk` CLI entry.
-- `src/lib.rs`: compiler library; one module per pipeline stage (`lexer`, `parser`, ...), plus `ast` and `diag` (shared diagnostics).
+- `src/lib.rs`: compiler library; one module per pipeline stage, plus `diag` (shared diagnostics).
+- Front end: `lexer` → `parser` builds the lossless `syntax` tree (all tokens and trivia; formatter and LSP use it) → `lower` turns it into the `ast` for sema. There is one parser; grammar changes touch `parser` and `lower`. The tree must always round-trip to the exact source, even for broken input.
 - `scripts/install-tools.sh`: installs `tools/rgbds` (reference assembler for encoder cross-checks) and `tools/mgba` (external emulator: `mgba-sdl.exe`/`mGBA.exe` on Windows, `mGBA.app` on macOS, `mgba.AppImage` on Linux).
 
 ## Commands

@@ -21,7 +21,7 @@ fn check(path: &str) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let (_, diags) = sprk::parser::parse(&src);
+    let (_, diags) = sprk::lower::parse_module(&src);
     for diag in &diags {
         eprint!("{}", diag.render(path, &src));
     }

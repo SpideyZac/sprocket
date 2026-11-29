@@ -79,6 +79,7 @@ pub enum TypeKind {
     Named(String),
     Pointer(Box<Type>),
     Array(Box<Type>, Box<Expr>),
+    Error,
 }
 
 #[derive(Debug, Clone, PartialEq)]
