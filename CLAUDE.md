@@ -9,7 +9,8 @@ Sprocket: a C-style language and Rust toolchain (`sprk`) that compiles to origin
 - Commit frequently, after every change big or small.
 - Comments only where code isn't self-explanatory. No obvious comments, no section banners (`// ---- vars ----`).
 - Keep docs small. No large README or `docs/` folders.
-- External tools (assemblers, emulators, etc.) install into `tools/`, which is gitignored. Add them via `scripts/install-tools.sh` (pinned versions), never system-wide.
+- External tools (assemblers, emulators, etc.) install into `tools/`, which is gitignored. Add them via `scripts/install-tools.sh` (pinned versions and SHA-256), never system-wide.
+- Everything must work on Windows, macOS, and Linux: code, scripts, and tests. Scripts are bash (Git Bash on Windows). CI (`.github/workflows/ci.yml`) runs all three.
 
 ## Project specs
 
@@ -24,7 +25,7 @@ Sprocket: a C-style language and Rust toolchain (`sprk`) that compiles to origin
 
 - `src/main.rs`: `sprk` CLI entry.
 - `src/lib.rs`: compiler library; one module per pipeline stage (`lexer`, `parser`, ...).
-- `scripts/install-tools.sh`: installs `tools/rgbds` (reference assembler for encoder cross-checks) and `tools/sameboy` (external emulator).
+- `scripts/install-tools.sh`: installs `tools/rgbds` (reference assembler for encoder cross-checks) and `tools/mgba` (external emulator: `mgba-sdl.exe`/`mGBA.exe` on Windows, `mGBA.app` on macOS, `mgba.AppImage` on Linux).
 
 ## Commands
 
