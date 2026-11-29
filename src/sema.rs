@@ -12,6 +12,7 @@ pub fn check(files: &[SourceFile]) -> (Program, Vec<FileDiagnostic>) {
     let mut cx = Checker::new(files);
     cx.run();
     let program = cx.program();
+    cx.diags.sort_by_key(|(file, d)| (*file, d.span.start));
     (program, cx.diags)
 }
 

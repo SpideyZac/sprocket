@@ -45,7 +45,10 @@ impl Diagnostic {
         let _ = writeln!(
             out,
             "{gutter} | {}{}",
-            " ".repeat(col - 1),
+            src[line_start..start]
+                .chars()
+                .map(|c| if c == '\t' { '\t' } else { ' ' })
+                .collect::<String>(),
             "^".repeat(underline_len)
         );
         if let Some(help) = &self.help {
@@ -69,5 +72,13 @@ mod tests {
             diag.render("t.spk", src),
             "t.spk:2:10: error: malformed number\n  |\n2 |   u8 x = 0x1G;\n  |          ^^^^\n  = help: hex digits are 0-9, a-f\n"
         );
+    }
+
+    #[test]
+    fn caret_follows_tabs() {
+        let src = "\tu8 é = 1;";
+        let start = src.find('=').unwrap();
+        let out = Diagnostic::error("x", start..start + 1).render("t.spk", src);
+        assert!(out.contains("1 | \tu8 é = 1;\n  | \t     ^\n"), "{out}");
     }
 }
