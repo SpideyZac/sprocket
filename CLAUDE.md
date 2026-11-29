@@ -38,7 +38,10 @@ Sprocket: a C-style language and Rust toolchain (`sprk`) that compiles to origin
 - Arithmetic happens in the operands' common type, or in the expected type (initializer, assignment target, argument, return) when operands widen to it. It wraps.
 - Global initializers must be constant. Globals without one start zeroed, so pointer globals need one.
 - Locals must be definitely assigned before use. Writing an element or field of an unassigned local counts as a use.
-- `= {}` zero-fills an array or struct (not one containing pointers). Otherwise initializer lists give every element or field.
+- Decimal literals cannot have leading zeros (`010` is an error, not octal).
+- Nesting deeper than 128 levels (statements, expressions, operator chains, types) is an error, so no input can overflow the compiler's stack.
+- An untyped literal whose value is not constant (`c ? 1 : 2`, `1 << n`) takes the expected type, or is an error without one.
+- `= {}` zero-fills an array or struct (not one containing pointers or enums without a 0 variant). Otherwise initializer lists give every element or field.
 
 ## Layout
 
