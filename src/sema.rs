@@ -1,0 +1,1739 @@
+//! Semantic analysis: name resolution, type checking, constant evaluation, and switch exhaustiveness.
+
+use std::collections::HashMap;
+
+use crate::ast::*;
+use crate::diag::Diagnostic;
+use crate::lexer::Span;
+
+pub fn check(module: &Module) -> Vec<Diagnostic> {
+    let mut cx = Checker::new(module);
+    cx.run();
+    cx.diags
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum Ty {
+    U8,
+    I8,
+    U16,
+    I16,
+    Bool,
+    /// Signed fixed point: integer bits (including sign) and fraction bits.
+    Fix(u8, u8),
+    Void,
+    Ptr(Box<Ty>),
+    Array(Box<Ty>, u16),
+    Struct(usize),
+    /// Enums are stored as `u8`.
+    Enum(usize),
+    /// An untyped integer constant; takes the type its context needs.
+    IntLit,
+    Error,
+}
+
+impl Ty {
+    fn is_int(&self) -> bool {
+        matches!(self, Ty::U8 | Ty::I8 | Ty::U16 | Ty::I16)
+    }
+
+    fn is_numeric(&self) -> bool {
+        self.is_int() || matches!(self, Ty::Fix(..))
+    }
+
+    fn int_or_lit(&self) -> bool {
+        self.is_int() || *self == Ty::IntLit
+    }
+
+    /// Value range; fixed-point values are in raw units.
+    fn range(&self) -> Option<(i64, i64)> {
+        Some(match *self {
+            Ty::U8 | Ty::Enum(_) => (0, 255),
+            Ty::I8 => (-128, 127),
+            Ty::U16 => (0, 65535),
+            Ty::I16 => (-32768, 32767),
+            Ty::Bool => (0, 1),
+            Ty::Fix(i, f) => {
+                let half = 1i64 << (i + f - 1);
+                (-half, half - 1)
+            }
+            _ => return None,
+        })
+    }
+
+    fn bits(&self) -> u32 {
+        match self {
+            Ty::U8 | Ty::I8 => 8,
+            Ty::Fix(i, f) => u32::from(i + f),
+            _ => 16,
+        }
+    }
+
+    /// Two's complement wraparound into this type's range.
+    fn wrap(&self, v: i64) -> i64 {
+        match self {
+            Ty::U8 => v as u8 as i64,
+            Ty::I8 => v as i8 as i64,
+            Ty::U16 => v as u16 as i64,
+            Ty::I16 => v as i16 as i64,
+            Ty::Bool => (v != 0) as i64,
+            Ty::Fix(..) if self.bits() == 8 => v as i8 as i64,
+            Ty::Fix(..) => v as i16 as i64,
+            _ => v,
+        }
+    }
+}
+
+/// Lossless implicit conversions.
+fn widens(from: &Ty, to: &Ty) -> bool {
+    from == to || matches!((from, to), (Ty::U8, Ty::U16 | Ty::I16) | (Ty::I8, Ty::I16))
+}
+
+fn common(a: &Ty, b: &Ty) -> Option<Ty> {
+    if widens(a, b) {
+        Some(b.clone())
+    } else if widens(b, a) {
+        Some(a.clone())
+    } else if matches!((a, b), (Ty::U8, Ty::I8) | (Ty::I8, Ty::U8)) {
+        Some(Ty::I16)
+    } else {
+        None
+    }
+}
+
+/// Converts an untyped literal into `ty`'s representation, if it fits.
+fn lit_to(v: i64, ty: &Ty) -> Option<i64> {
+    let raw = match ty {
+        Ty::Fix(_, f) => v.checked_mul(1 << f)?,
+        t if t.is_int() => v,
+        _ => return None,
+    };
+    let (lo, hi) = ty.range()?;
+    (lo..=hi).contains(&raw).then_some(raw)
+}
+
+/// Arithmetic happens in the expected type when the operands widen to it.
+fn contextual(ty: &Ty, expected: Option<&Ty>) -> Ty {
+    match expected {
+        Some(e) if widens(ty, e) => e.clone(),
+        _ => ty.clone(),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum Const {
+    Int(i64),
+    List(Vec<Const>),
+}
+
+impl Const {
+    fn int(&self) -> Option<i64> {
+        match self {
+            Const::Int(v) => Some(*v),
+            Const::List(_) => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Place {
+    Temp,
+    Mut,
+    Const,
+}
+
+#[derive(Debug, Clone)]
+struct Val {
+    ty: Ty,
+    /// Known at compile time.
+    value: Option<Const>,
+    place: Place,
+    span: Span,
+}
+
+impl Val {
+    fn temp(ty: Ty, value: Option<Const>, span: Span) -> Val {
+        Val {
+            ty,
+            value,
+            place: Place::Temp,
+            span,
+        }
+    }
+
+    fn error(span: Span) -> Val {
+        Val::temp(Ty::Error, None, span)
+    }
+
+    fn int(&self) -> Option<i64> {
+        self.value.as_ref().and_then(Const::int)
+    }
+}
+
+/// Item resolution is lazy so items can refer to each other in any order.
+enum Slot<T> {
+    Todo,
+    Busy,
+    Done(T),
+}
+
+#[derive(Clone)]
+struct Global {
+    ty: Ty,
+    is_const: bool,
+    value: Option<Const>,
+}
+
+#[derive(Clone)]
+struct Sig {
+    params: Vec<Ty>,
+    ret: Ty,
+}
+
+#[derive(Clone, Copy)]
+enum Def {
+    Struct(usize),
+    Enum(usize),
+    Global(usize),
+    Fn(usize),
+}
+
+struct Local {
+    ty: Ty,
+    is_const: bool,
+    value: Option<Const>,
+}
+
+struct Checker<'a> {
+    names: HashMap<&'a str, Def>,
+    struct_decls: Vec<&'a StructDecl>,
+    structs: Vec<Slot<Vec<(String, Ty)>>>,
+    enum_decls: Vec<&'a EnumDecl>,
+    enums: Vec<Slot<Vec<i64>>>,
+    global_decls: Vec<&'a VarDecl>,
+    globals: Vec<Slot<Global>>,
+    fn_decls: Vec<&'a FnDecl>,
+    fns: Vec<Slot<Sig>>,
+    locals: Vec<Local>,
+    scopes: Vec<HashMap<String, usize>>,
+    ret: Ty,
+    loops: u32,
+    breakables: u32,
+    diags: Vec<Diagnostic>,
+}
+
+impl<'a> Checker<'a> {
+    fn new(module: &'a Module) -> Self {
+        let mut cx = Checker {
+            names: HashMap::new(),
+            struct_decls: Vec::new(),
+            structs: Vec::new(),
+            enum_decls: Vec::new(),
+            enums: Vec::new(),
+            global_decls: Vec::new(),
+            globals: Vec::new(),
+            fn_decls: Vec::new(),
+            fns: Vec::new(),
+            locals: Vec::new(),
+            scopes: Vec::new(),
+            ret: Ty::Void,
+            loops: 0,
+            breakables: 0,
+            diags: Vec::new(),
+        };
+        for item in &module.items {
+            let (name, def) = match &item.kind {
+                ItemKind::Import(_) => {
+                    cx.error("imports are not supported yet", item.span.clone());
+                    continue;
+                }
+                ItemKind::Struct(s) => {
+                    cx.struct_decls.push(s);
+                    cx.structs.push(Slot::Todo);
+                    (&s.name, Def::Struct(cx.structs.len() - 1))
+                }
+                ItemKind::Enum(e) => {
+                    cx.enum_decls.push(e);
+                    cx.enums.push(Slot::Todo);
+                    (&e.name, Def::Enum(cx.enums.len() - 1))
+                }
+                ItemKind::Global(g) => {
+                    cx.global_decls.push(g);
+                    cx.globals.push(Slot::Todo);
+                    (&g.name, Def::Global(cx.globals.len() - 1))
+                }
+                ItemKind::Fn(f) => {
+                    cx.fn_decls.push(f);
+                    cx.fns.push(Slot::Todo);
+                    (&f.name, Def::Fn(cx.fns.len() - 1))
+                }
+            };
+            if name.name.is_empty() {
+                continue;
+            }
+            if is_builtin_type(&name.name) {
+                let msg = format!("`{}` is a built-in type name", name.name);
+                cx.error(msg, name.span.clone());
+            } else if cx.names.contains_key(name.name.as_str()) {
+                let msg = format!("`{}` is already defined", name.name);
+                cx.error(msg, name.span.clone());
+            } else {
+                cx.names.insert(&name.name, def);
+            }
+        }
+        cx
+    }
+
+    fn run(&mut self) {
+        for i in 0..self.structs.len() {
+            self.struct_fields(i);
+        }
+        for i in 0..self.enums.len() {
+            self.enum_values(i);
+        }
+        for i in 0..self.globals.len() {
+            self.global(i);
+        }
+        for i in 0..self.fns.len() {
+            self.sig(i);
+        }
+        self.check_struct_cycles();
+        for i in 0..self.fn_decls.len() {
+            self.check_fn(i);
+        }
+    }
+
+    fn error(&mut self, msg: impl Into<String>, span: Span) {
+        self.diags.push(Diagnostic::error(msg, span));
+    }
+
+    fn error_help(&mut self, msg: impl Into<String>, span: Span, help: impl Into<String>) {
+        self.diags
+            .push(Diagnostic::error(msg, span).with_help(help));
+    }
+
+    fn cycle_error(&mut self, name: &Ident) {
+        let msg = format!("`{}` is defined in terms of itself", name.name);
+        self.error(msg, name.span.clone());
+    }
+
+    fn show(&self, ty: &Ty) -> String {
+        match ty {
+            Ty::U8 => "u8".into(),
+            Ty::I8 => "i8".into(),
+            Ty::U16 => "u16".into(),
+            Ty::I16 => "i16".into(),
+            Ty::Bool => "bool".into(),
+            Ty::Fix(i, f) => format!("fix{i}_{f}"),
+            Ty::Void => "void".into(),
+            Ty::Ptr(t) => format!("{}*", self.show(t)),
+            Ty::Array(..) => {
+                let mut dims = String::new();
+                let mut t = ty;
+                while let Ty::Array(el, n) = t {
+                    dims += &format!("[{n}]");
+                    t = el;
+                }
+                self.show(t) + &dims
+            }
+            Ty::Struct(id) => self.struct_decls[*id].name.name.clone(),
+            Ty::Enum(id) => self.enum_decls[*id].name.name.clone(),
+            Ty::IntLit => "integer literal".into(),
+            Ty::Error => "{error}".into(),
+        }
+    }
+
+    /// The type as it reads after "found".
+    fn describe(&self, ty: &Ty) -> String {
+        match ty {
+            Ty::IntLit => "an integer literal".into(),
+            _ => format!("`{}`", self.show(ty)),
+        }
+    }
+
+    fn struct_fields(&mut self, id: usize) -> Vec<(String, Ty)> {
+        let decl = self.struct_decls[id];
+        match &self.structs[id] {
+            Slot::Done(fields) => return fields.clone(),
+            Slot::Busy => {
+                self.cycle_error(&decl.name);
+                return Vec::new();
+            }
+            Slot::Todo => {}
+        }
+        self.structs[id] = Slot::Busy;
+        let mut fields: Vec<(String, Ty)> = Vec::new();
+        for field in &decl.fields {
+            let ty = self.value_ty(&field.ty);
+            if fields.iter().any(|(n, _)| *n == field.name.name) {
+                let msg = format!("duplicate field `{}`", field.name.name);
+                self.error(msg, field.name.span.clone());
+            }
+            fields.push((field.name.name.clone(), ty));
+        }
+        self.structs[id] = Slot::Done(fields.clone());
+        fields
+    }
+
+    fn enum_values(&mut self, id: usize) -> Vec<i64> {
+        let decl = self.enum_decls[id];
+        match &self.enums[id] {
+            Slot::Done(values) => return values.clone(),
+            Slot::Busy => {
+                self.cycle_error(&decl.name);
+                return vec![0; decl.variants.len()];
+            }
+            Slot::Todo => {}
+        }
+        self.enums[id] = Slot::Busy;
+        let mut values = Vec::new();
+        let mut next = 0;
+        for (i, variant) in decl.variants.iter().enumerate() {
+            if decl.variants[..i]
+                .iter()
+                .any(|v| v.name.name == variant.name.name)
+            {
+                let msg = format!("duplicate variant `{}`", variant.name.name);
+                self.error(msg, variant.name.span.clone());
+            }
+            let value = match &variant.value {
+                Some(e) => self.const_int(e).unwrap_or(next),
+                None => next,
+            };
+            if !(0..=255).contains(&value) {
+                let span = variant
+                    .value
+                    .as_ref()
+                    .map_or(&variant.name.span, |e| &e.span);
+                let msg = format!("enum value {value} does not fit in `u8`");
+                self.error(msg, span.clone());
+            }
+            values.push(value);
+            next = value + 1;
+        }
+        self.enums[id] = Slot::Done(values.clone());
+        values
+    }
+
+    fn global(&mut self, id: usize) -> Global {
+        let decl = self.global_decls[id];
+        match &self.globals[id] {
+            Slot::Done(g) => return g.clone(),
+            Slot::Busy => {
+                self.cycle_error(&decl.name);
+                return Global {
+                    ty: Ty::Error,
+                    is_const: decl.is_const,
+                    value: None,
+                };
+            }
+            Slot::Todo => {}
+        }
+        self.globals[id] = Slot::Busy;
+        let ty = self.value_ty(&decl.ty);
+        let value = self.var_init(decl, &ty, "global initializers must be constant");
+        let g = Global {
+            ty,
+            is_const: decl.is_const,
+            value: if decl.is_const { value } else { None },
+        };
+        self.globals[id] = Slot::Done(g.clone());
+        g
+    }
+
+    /// Checks a variable's initializer against its type, returning its constant value if known.
+    /// `must_be_const` is the error when a constant value is required but the initializer is not one.
+    fn var_init(&mut self, decl: &VarDecl, ty: &Ty, must_be_const: &str) -> Option<Const> {
+        let Some(init) = &decl.init else {
+            if decl.is_const {
+                let msg = format!("constant `{}` needs a value", decl.name.name);
+                self.error(msg, decl.name.span.clone());
+            }
+            return None;
+        };
+        let v = self.check_expr(init, Some(ty));
+        if v.value.is_none() && v.ty != Ty::Error && *ty != Ty::Error && !must_be_const.is_empty() {
+            self.error(must_be_const, init.span.clone());
+            return None;
+        }
+        self.coerce(&v, ty)
+    }
+
+    fn sig(&mut self, id: usize) -> Sig {
+        let decl = self.fn_decls[id];
+        match &self.fns[id] {
+            Slot::Done(sig) => return sig.clone(),
+            Slot::Busy => {
+                self.cycle_error(&decl.name);
+                return Sig {
+                    params: vec![Ty::Error; decl.params.len()],
+                    ret: Ty::Error,
+                };
+            }
+            Slot::Todo => {}
+        }
+        self.fns[id] = Slot::Busy;
+        let sig = Sig {
+            params: decl.params.iter().map(|p| self.value_ty(&p.ty)).collect(),
+            ret: self.resolve_ty(&decl.ret),
+        };
+        self.fns[id] = Slot::Done(sig.clone());
+        sig
+    }
+
+    fn check_struct_cycles(&mut self) {
+        let mut state = vec![0u8; self.structs.len()];
+        for id in 0..self.structs.len() {
+            self.visit_struct(id, &mut state);
+        }
+    }
+
+    fn visit_struct(&mut self, id: usize, state: &mut [u8]) {
+        match state[id] {
+            1 => {
+                let name = &self.struct_decls[id].name;
+                let msg = format!("struct `{}` contains itself", name.name);
+                let help = format!("refer to another `{}` through a pointer", name.name);
+                self.error_help(msg, name.span.clone(), help);
+                return;
+            }
+            2 => return,
+            _ => {}
+        }
+        state[id] = 1;
+        for (_, mut ty) in self.struct_fields(id) {
+            while let Ty::Array(el, _) = ty {
+                ty = *el;
+            }
+            if let Ty::Struct(inner) = ty {
+                self.visit_struct(inner, state);
+            }
+        }
+        state[id] = 2;
+    }
+
+    fn resolve_ty(&mut self, ty: &Type) -> Ty {
+        match &ty.kind {
+            TypeKind::Void => Ty::Void,
+            TypeKind::Named(name) => match name.as_str() {
+                "u8" => Ty::U8,
+                "i8" => Ty::I8,
+                "u16" => Ty::U16,
+                "i16" => Ty::I16,
+                "bool" => Ty::Bool,
+                _ => {
+                    if let Some((i, f)) = fixed_point_parts(name) {
+                        if i >= 1 && matches!(i + f, 8 | 16) {
+                            return Ty::Fix(i, f);
+                        }
+                        let msg = format!("`{name}` is not a valid fixed-point type");
+                        let help = "integer and fraction bits must add up to 8 or 16, with at least 1 integer bit";
+                        self.error_help(msg, ty.span.clone(), help);
+                        return Ty::Error;
+                    }
+                    match self.names.get(name.as_str()) {
+                        Some(Def::Struct(id)) => Ty::Struct(*id),
+                        Some(Def::Enum(id)) => Ty::Enum(*id),
+                        Some(_) => {
+                            self.error(format!("`{name}` is not a type"), ty.span.clone());
+                            Ty::Error
+                        }
+                        None => {
+                            self.error(format!("unknown type `{name}`"), ty.span.clone());
+                            Ty::Error
+                        }
+                    }
+                }
+            },
+            TypeKind::Pointer(inner) => Ty::Ptr(Box::new(self.value_ty(inner))),
+            TypeKind::Array(el, len) => {
+                let el = self.value_ty(el);
+                match self.const_int(len) {
+                    Some(n @ 1..=65535) => Ty::Array(Box::new(el), n as u16),
+                    Some(n) => {
+                        let msg = format!("array length must be between 1 and 65535, found {n}");
+                        self.error(msg, len.span.clone());
+                        Ty::Error
+                    }
+                    None => Ty::Error,
+                }
+            }
+            TypeKind::Error => Ty::Error,
+        }
+    }
+
+    /// A type that values can have, so not `void`.
+    fn value_ty(&mut self, ty: &Type) -> Ty {
+        match self.resolve_ty(ty) {
+            Ty::Void => {
+                self.error(
+                    "`void` is only allowed as a function return type",
+                    ty.span.clone(),
+                );
+                Ty::Error
+            }
+            t => t,
+        }
+    }
+
+    /// Evaluates an integer constant expression, such as an array length or enum value.
+    fn const_int(&mut self, e: &Expr) -> Option<i64> {
+        let v = self.check_expr(e, None);
+        match v.ty {
+            Ty::Error => None,
+            ref t if t.int_or_lit() || matches!(t, Ty::Enum(_)) => {
+                let n = v.int();
+                if n.is_none() {
+                    self.error("expected a constant expression", e.span.clone());
+                }
+                n
+            }
+            ref t => {
+                let msg = format!("expected an integer, found {}", self.describe(t));
+                self.error(msg, e.span.clone());
+                None
+            }
+        }
+    }
+
+    /// Implicitly converts `v` to `to`, reporting an error if that is not allowed.
+    /// Returns the converted constant value, if known.
+    fn coerce(&mut self, v: &Val, to: &Ty) -> Option<Const> {
+        if v.ty == Ty::Error || *to == Ty::Error {
+            return None;
+        }
+        if v.ty == Ty::IntLit && to.is_numeric() {
+            let n = v.int()?;
+            if let Some(raw) = lit_to(n, to) {
+                return Some(Const::Int(raw));
+            }
+            let msg = format!("{n} does not fit in `{}`", self.show(to));
+            self.error(msg, v.span.clone());
+            return None;
+        }
+        if widens(&v.ty, to) {
+            return v.value.clone();
+        }
+        let msg = format!(
+            "expected `{}`, found {}",
+            self.show(to),
+            self.describe(&v.ty)
+        );
+        if v.ty.is_numeric() && to.is_numeric() {
+            let help = format!("narrowing needs an explicit cast: `({})`", self.show(to));
+            self.error_help(msg, v.span.clone(), help);
+        } else {
+            self.error(msg, v.span.clone());
+        }
+        None
+    }
+
+    fn lookup_local(&self, name: &str) -> Option<usize> {
+        self.scopes.iter().rev().find_map(|s| s.get(name).copied())
+    }
+
+    fn declare(&mut self, name: &Ident, ty: Ty, is_const: bool, value: Option<Const>) {
+        if name.name.is_empty() {
+            return;
+        }
+        let scope = self.scopes.last_mut().expect("inside a function");
+        if scope.contains_key(&name.name) {
+            let msg = format!("`{}` is already declared in this scope", name.name);
+            self.error(msg, name.span.clone());
+            return;
+        }
+        scope.insert(name.name.clone(), self.locals.len());
+        self.locals.push(Local {
+            ty,
+            is_const,
+            value,
+        });
+    }
+
+    fn check_fn(&mut self, id: usize) {
+        let decl = self.fn_decls[id];
+        let sig = self.sig(id);
+        self.ret = sig.ret;
+        self.locals.clear();
+        self.scopes = vec![HashMap::new()];
+        for (param, ty) in decl.params.iter().zip(sig.params) {
+            self.declare(&param.name, ty, false, None);
+        }
+        for stmt in &decl.body.stmts {
+            self.stmt(stmt);
+        }
+    }
+
+    fn scoped(&mut self, stmt: &Stmt) {
+        self.scopes.push(HashMap::new());
+        self.stmt(stmt);
+        self.scopes.pop();
+    }
+
+    fn loop_body(&mut self, body: &Stmt) {
+        self.loops += 1;
+        self.breakables += 1;
+        self.scoped(body);
+        self.loops -= 1;
+        self.breakables -= 1;
+    }
+
+    fn stmt(&mut self, stmt: &Stmt) {
+        match &stmt.kind {
+            StmtKind::Var(decl) => {
+                let ty = self.value_ty(&decl.ty);
+                let must_be_const = if decl.is_const {
+                    "a constant needs a constant value"
+                } else {
+                    ""
+                };
+                let value = self.var_init(decl, &ty, must_be_const);
+                let value = if decl.is_const { value } else { None };
+                self.declare(&decl.name, ty, decl.is_const, value);
+            }
+            StmtKind::Expr(e) => {
+                if !matches!(e.kind, ExprKind::Call(..) | ExprKind::Error) {
+                    self.error_help(
+                        "this expression does nothing",
+                        e.span.clone(),
+                        "only function calls can be used as statements",
+                    );
+                }
+                self.check_expr(e, None);
+            }
+            StmtKind::Assign { target, op, value } => {
+                let t = self.check_expr(target, None);
+                self.require_mut(&t);
+                let v = match op {
+                    None => self.check_expr(value, Some(&t.ty)),
+                    Some(op) => {
+                        let r = self.check_expr(value, operand_expected(*op, Some(&t.ty)));
+                        let l = Val {
+                            value: None,
+                            ..t.clone()
+                        };
+                        self.binary(*op, l, r, Some(&t.ty), value.span.clone())
+                    }
+                };
+                self.coerce(&v, &t.ty);
+            }
+            StmtKind::IncDec { target, inc } => {
+                let t = self.check_expr(target, None);
+                if self.require_mut(&t) && !t.ty.is_numeric() {
+                    let op = if *inc { "++" } else { "--" };
+                    let msg = format!("cannot apply `{op}` to `{}`", self.show(&t.ty));
+                    self.error(msg, target.span.clone());
+                }
+            }
+            StmtKind::If { cond, then, els } => {
+                self.cond(cond);
+                self.scoped(then);
+                if let Some(els) = els {
+                    self.scoped(els);
+                }
+            }
+            StmtKind::While { cond, body } => {
+                self.cond(cond);
+                self.loop_body(body);
+            }
+            StmtKind::DoWhile { body, cond } => {
+                self.loop_body(body);
+                self.cond(cond);
+            }
+            StmtKind::For {
+                init,
+                cond,
+                step,
+                body,
+            } => {
+                self.scopes.push(HashMap::new());
+                if let Some(init) = init {
+                    self.stmt(init);
+                }
+                if let Some(cond) = cond {
+                    self.cond(cond);
+                }
+                if let Some(step) = step {
+                    self.stmt(step);
+                }
+                self.loop_body(body);
+                self.scopes.pop();
+            }
+            StmtKind::Switch { scrutinee, cases } => self.switch(scrutinee, cases),
+            StmtKind::Break => {
+                if self.breakables == 0 {
+                    self.error("`break` outside of a loop or switch", stmt.span.clone());
+                }
+            }
+            StmtKind::Continue => {
+                if self.loops == 0 {
+                    self.error("`continue` outside of a loop", stmt.span.clone());
+                }
+            }
+            StmtKind::Return(value) => self.ret(value.as_ref(), stmt.span.clone()),
+            StmtKind::Block(block) => {
+                self.scopes.push(HashMap::new());
+                for stmt in &block.stmts {
+                    self.stmt(stmt);
+                }
+                self.scopes.pop();
+            }
+            StmtKind::Error => {}
+        }
+    }
+
+    /// Reports an error unless `v` can be assigned to.
+    fn require_mut(&mut self, v: &Val) -> bool {
+        match v.place {
+            _ if v.ty == Ty::Error => false,
+            Place::Mut => true,
+            Place::Const => {
+                self.error("cannot assign to a constant", v.span.clone());
+                false
+            }
+            Place::Temp => {
+                self.error("cannot assign to this expression", v.span.clone());
+                false
+            }
+        }
+    }
+
+    fn cond(&mut self, e: &Expr) {
+        let v = self.check_expr(e, Some(&Ty::Bool));
+        if v.ty.int_or_lit() || v.ty.is_numeric() {
+            let msg = format!("condition must be `bool`, found {}", self.describe(&v.ty));
+            self.error_help(msg, e.span.clone(), "compare explicitly, e.g. `x != 0`");
+        } else {
+            self.coerce(&v, &Ty::Bool);
+        }
+    }
+
+    fn ret(&mut self, value: Option<&Expr>, span: Span) {
+        let ret = self.ret.clone();
+        match (value, &ret) {
+            (None, Ty::Void | Ty::Error) => {}
+            (None, _) => {
+                let help = format!("this function returns `{}`", self.show(&ret));
+                self.error_help("missing return value", span, help);
+            }
+            (Some(e), Ty::Void) => {
+                self.check_expr(e, None);
+                self.error("a `void` function cannot return a value", e.span.clone());
+            }
+            (Some(e), _) => {
+                let v = self.check_expr(e, Some(&ret));
+                self.coerce(&v, &ret);
+            }
+        }
+    }
+
+    fn switch(&mut self, scrutinee: &Expr, cases: &[Case]) {
+        let s = self.check_expr(scrutinee, None);
+        let ty = match &s.ty {
+            t if t.is_int() || matches!(t, Ty::Bool | Ty::Enum(_)) => s.ty.clone(),
+            Ty::Error => Ty::Error,
+            t => {
+                let msg = format!("cannot switch on {}", self.describe(t));
+                self.error(msg, scrutinee.span.clone());
+                Ty::Error
+            }
+        };
+        let mut seen = Vec::new();
+        let mut has_default = false;
+        for case in cases {
+            if case.patterns.is_empty() {
+                if has_default {
+                    self.error("duplicate `default` case", case.span.clone());
+                }
+                has_default = true;
+            }
+            for pattern in &case.patterns {
+                let v = self.check_expr(pattern, Some(&ty));
+                if v.ty == Ty::Error || ty == Ty::Error {
+                    continue;
+                }
+                if v.value.is_none() {
+                    self.error("case value must be a constant", pattern.span.clone());
+                    continue;
+                }
+                if let Some(Const::Int(n)) = self.coerce(&v, &ty) {
+                    if seen.contains(&n) {
+                        self.error("duplicate case value", pattern.span.clone());
+                    }
+                    seen.push(n);
+                }
+            }
+            self.breakables += 1;
+            self.scopes.push(HashMap::new());
+            for stmt in &case.body {
+                self.stmt(stmt);
+            }
+            self.scopes.pop();
+            self.breakables -= 1;
+        }
+        if let Ty::Enum(id) = ty
+            && !has_default
+        {
+            let decl = self.enum_decls[id];
+            let missing: Vec<String> = decl
+                .variants
+                .iter()
+                .zip(self.enum_values(id))
+                .filter(|(_, value)| !seen.contains(value))
+                .map(|(v, _)| format!("`{}.{}`", decl.name.name, v.name.name))
+                .collect();
+            if !missing.is_empty() {
+                let msg = format!("switch does not handle {}", missing.join(", "));
+                self.error_help(
+                    msg,
+                    scrutinee.span.clone(),
+                    "add the missing cases or a `default:`",
+                );
+            }
+        }
+    }
+
+    fn check_expr(&mut self, e: &Expr, expected: Option<&Ty>) -> Val {
+        let span = e.span.clone();
+        match &e.kind {
+            ExprKind::Int(n) => match i64::try_from(*n) {
+                Ok(n) => Val::temp(Ty::IntLit, Some(Const::Int(n)), span),
+                Err(_) => {
+                    self.error("integer literal is too large", span.clone());
+                    Val::error(span)
+                }
+            },
+            ExprKind::Bool(b) => Val::temp(Ty::Bool, Some(Const::Int(i64::from(*b))), span),
+            ExprKind::Str(s) => {
+                let bytes = s.as_bytes();
+                if bytes.is_empty() || bytes.len() > 65535 {
+                    self.error("string literal must be 1 to 65535 bytes long", span.clone());
+                    return Val::error(span);
+                }
+                let value = bytes.iter().map(|&b| Const::Int(i64::from(b))).collect();
+                let ty = Ty::Array(Box::new(Ty::U8), bytes.len() as u16);
+                Val::temp(ty, Some(Const::List(value)), span)
+            }
+            ExprKind::Name(name) => self.name(name, span),
+            ExprKind::Unary(op, x) => self.unary(*op, x, expected, span),
+            ExprKind::Binary(op, l, r) => {
+                let exp = operand_expected(*op, expected);
+                let l = self.check_expr(l, exp);
+                let r_exp = if matches!(op, BinOp::Shl | BinOp::Shr) {
+                    None
+                } else {
+                    exp
+                };
+                let r = self.check_expr(r, r_exp);
+                self.binary(*op, l, r, expected, span)
+            }
+            ExprKind::Ternary(c, a, b) => {
+                let c = self.check_expr(c, Some(&Ty::Bool));
+                let c = self.coerce(&c, &Ty::Bool).and_then(|c| c.int());
+                let a = self.check_expr(a, expected);
+                let b = self.check_expr(b, expected);
+                let Some(ty) = self.operand_ty(&a, &b, &span) else {
+                    return Val::error(span);
+                };
+                let ty = contextual(&ty, expected);
+                let a = self.coerce(&a, &ty);
+                let b = self.coerce(&b, &ty);
+                let value = match c {
+                    Some(0) => b,
+                    Some(_) => a,
+                    None => None,
+                };
+                Val::temp(ty, value, span)
+            }
+            ExprKind::Call(f, args) => self.call(f, args, span),
+            ExprKind::Index(base, index) => self.index(base, index, span),
+            ExprKind::Field(base, field) => self.field(base, field, span),
+            ExprKind::Cast(ty, x) => self.cast(ty, x, span),
+            ExprKind::InitList(items) => self.init_list(items, expected, span),
+            ExprKind::Error => Val::error(span),
+        }
+    }
+
+    fn name(&mut self, name: &str, span: Span) -> Val {
+        if let Some(i) = self.lookup_local(name) {
+            let local = &self.locals[i];
+            return Val {
+                ty: local.ty.clone(),
+                value: local.value.clone(),
+                place: if local.is_const {
+                    Place::Const
+                } else {
+                    Place::Mut
+                },
+                span,
+            };
+        }
+        match self.names.get(name).copied() {
+            Some(Def::Global(id)) => {
+                let g = self.global(id);
+                Val {
+                    ty: g.ty,
+                    value: g.value,
+                    place: if g.is_const { Place::Const } else { Place::Mut },
+                    span,
+                }
+            }
+            Some(Def::Fn(_)) => {
+                let msg = format!("function `{name}` must be called");
+                self.error_help(msg, span.clone(), format!("call it: `{name}(...)`"));
+                Val::error(span)
+            }
+            Some(Def::Struct(_) | Def::Enum(_)) => {
+                self.error(format!("`{name}` is a type, not a value"), span.clone());
+                Val::error(span)
+            }
+            None => {
+                self.error(format!("cannot find `{name}` in this scope"), span.clone());
+                Val::error(span)
+            }
+        }
+    }
+
+    fn unary(&mut self, op: UnaryOp, x: &Expr, expected: Option<&Ty>, span: Span) -> Val {
+        match op {
+            UnaryOp::Not => {
+                let v = self.check_expr(x, Some(&Ty::Bool));
+                let value = self.coerce(&v, &Ty::Bool).and_then(|c| c.int());
+                Val::temp(Ty::Bool, value.map(|b| Const::Int(1 - b)), span)
+            }
+            UnaryOp::Neg | UnaryOp::BitNot => {
+                let v = self.check_expr(x, expected);
+                if v.ty == Ty::Error {
+                    return Val::error(span);
+                }
+                let neg = op == UnaryOp::Neg;
+                let sym = if neg { "-" } else { "~" };
+                let ty = match &v.ty {
+                    Ty::IntLit if neg => Ty::IntLit,
+                    Ty::IntLit => match expected {
+                        Some(t) if t.is_int() => t.clone(),
+                        _ => {
+                            self.error_help(
+                                "cannot infer the type of `~` applied to a literal",
+                                span.clone(),
+                                "cast the literal, e.g. `~(u8)0x0F`",
+                            );
+                            return Val::error(span);
+                        }
+                    },
+                    t => contextual(t, expected),
+                };
+                let ok = match &ty {
+                    Ty::IntLit | Ty::I8 | Ty::I16 | Ty::Fix(..) => neg,
+                    t => !neg && t.is_int(),
+                };
+                if !ok {
+                    let msg = format!("cannot apply `{sym}` to `{}`", self.show(&ty));
+                    if neg && ty.is_int() {
+                        let help = "cast to a signed type first, e.g. `-(i16)x`";
+                        self.error_help(msg, span.clone(), help);
+                    } else {
+                        self.error(msg, span.clone());
+                    }
+                    return Val::error(span);
+                }
+                let n = if v.ty == Ty::IntLit && ty != Ty::IntLit {
+                    self.coerce(&v, &ty).and_then(|c| c.int())
+                } else {
+                    v.int()
+                };
+                let value = n.and_then(|n| match (&ty, neg) {
+                    (Ty::IntLit, _) => n.checked_neg(),
+                    (_, true) => Some(ty.wrap(-n)),
+                    (_, false) => Some(ty.wrap(!n)),
+                });
+                Val::temp(ty, value.map(Const::Int), span)
+            }
+            UnaryOp::AddrOf => {
+                let v = self.check_expr(x, None);
+                match v.place {
+                    _ if v.ty == Ty::Error => Val::error(span),
+                    Place::Mut => Val::temp(Ty::Ptr(Box::new(v.ty)), None, span),
+                    Place::Const => {
+                        self.error("cannot take the address of a constant", span.clone());
+                        Val::error(span)
+                    }
+                    Place::Temp => {
+                        self.error("cannot take the address of a temporary value", span.clone());
+                        Val::error(span)
+                    }
+                }
+            }
+            UnaryOp::Deref => {
+                let v = self.check_expr(x, None);
+                match v.ty {
+                    Ty::Ptr(inner) => Val {
+                        ty: *inner,
+                        value: None,
+                        place: Place::Mut,
+                        span,
+                    },
+                    Ty::Error => Val::error(span),
+                    t => {
+                        let msg = format!("cannot dereference {}", self.describe(&t));
+                        self.error(msg, span.clone());
+                        Val::error(span)
+                    }
+                }
+            }
+        }
+    }
+
+    /// The type both operands convert to, before any contextual widening.
+    fn operand_ty(&mut self, l: &Val, r: &Val, span: &Span) -> Option<Ty> {
+        match (&l.ty, &r.ty) {
+            (Ty::Error, _) | (_, Ty::Error) => None,
+            (Ty::IntLit, t) | (t, Ty::IntLit) => Some(t.clone()),
+            (a, b) if a == b => Some(a.clone()),
+            (a, b) => common(a, b).or_else(|| {
+                let msg = format!("mismatched types `{}` and `{}`", self.show(a), self.show(b));
+                if a.is_numeric() && b.is_numeric() {
+                    let help = "cast one side so both have the same type";
+                    self.error_help(msg, span.clone(), help);
+                } else {
+                    self.error(msg, span.clone());
+                }
+                None
+            }),
+        }
+    }
+
+    fn binary(&mut self, op: BinOp, l: Val, r: Val, expected: Option<&Ty>, span: Span) -> Val {
+        use BinOp::*;
+        if l.ty == Ty::Error || r.ty == Ty::Error {
+            return Val::error(span);
+        }
+        match op {
+            And | Or => {
+                let a = self.coerce(&l, &Ty::Bool).and_then(|c| c.int());
+                let b = self.coerce(&r, &Ty::Bool).and_then(|c| c.int());
+                let value = match (op, a, b) {
+                    (And, Some(0), _) | (Or, Some(1), _) => a,
+                    (_, Some(_), b) => b,
+                    _ => None,
+                };
+                Val::temp(Ty::Bool, value.map(Const::Int), span)
+            }
+            Eq | Ne | Lt | Gt | Le | Ge => {
+                let Some(ty) = self.operand_ty(&l, &r, &span) else {
+                    return Val::error(span);
+                };
+                let ok = if matches!(op, Eq | Ne) {
+                    !matches!(ty, Ty::Array(..) | Ty::Struct(_) | Ty::Void)
+                } else {
+                    ty.is_numeric() || ty == Ty::IntLit
+                };
+                if !ok {
+                    let msg = format!("cannot compare `{}` with `{}`", self.show(&ty), op_str(op));
+                    self.error(msg, span.clone());
+                    return Val::error(span);
+                }
+                let a = self.convert(&l, &ty);
+                let b = self.convert(&r, &ty);
+                let value = a.zip(b).map(|(a, b)| match op {
+                    Eq => a == b,
+                    Ne => a != b,
+                    Lt => a < b,
+                    Gt => a > b,
+                    Le => a <= b,
+                    _ => a >= b,
+                });
+                Val::temp(Ty::Bool, value.map(|b| Const::Int(i64::from(b))), span)
+            }
+            Shl | Shr => {
+                let ty = match &l.ty {
+                    Ty::IntLit => Ty::IntLit,
+                    t => contextual(t, expected),
+                };
+                if !ty.int_or_lit() {
+                    let msg = format!("cannot shift {}", self.describe(&ty));
+                    self.error(msg, l.span.clone());
+                    return Val::error(span);
+                }
+                if !r.ty.int_or_lit() {
+                    let msg = format!(
+                        "shift amount must be an integer, found {}",
+                        self.describe(&r.ty)
+                    );
+                    self.error(msg, r.span.clone());
+                    return Val::error(span);
+                }
+                let amount = r.int();
+                if amount.is_some_and(|n| n < 0) {
+                    self.error("shift amount cannot be negative", r.span.clone());
+                    return Val::error(span);
+                }
+                let a = self.convert(&l, &ty);
+                let value = match (a, amount) {
+                    (Some(a), Some(n)) if ty == Ty::IntLit => {
+                        let shifted = if op == Shl {
+                            (n < 63).then(|| a << n).filter(|s| s >> n == a)
+                        } else {
+                            Some(a >> n.min(63))
+                        };
+                        if shifted.is_none() {
+                            self.error("constant expression overflows", span.clone());
+                        }
+                        shifted
+                    }
+                    (Some(a), Some(n)) if op == Shl => Some(if n >= i64::from(ty.bits()) {
+                        0
+                    } else {
+                        ty.wrap(a << n)
+                    }),
+                    (Some(a), Some(n)) => Some(a >> n.min(63)),
+                    _ => None,
+                };
+                Val::temp(ty, value.map(Const::Int), span)
+            }
+            Add | Sub | Mul | Div | Rem | BitAnd | BitOr | BitXor => {
+                let Some(ty) = self.operand_ty(&l, &r, &span) else {
+                    return Val::error(span);
+                };
+                let ty = contextual(&ty, expected);
+                let ok = match op {
+                    Add | Sub | Mul | Div => ty.is_numeric(),
+                    _ => ty.is_int(),
+                } || ty == Ty::IntLit;
+                if !ok {
+                    let msg = format!("cannot apply `{}` to `{}`", op_str(op), self.show(&ty));
+                    if matches!(ty, Ty::Ptr(_)) {
+                        self.error_help(
+                            "pointer arithmetic is not allowed",
+                            span.clone(),
+                            "index an array instead",
+                        );
+                    } else {
+                        self.error(msg, span.clone());
+                    }
+                    return Val::error(span);
+                }
+                let a = self.convert(&l, &ty);
+                let b = self.convert(&r, &ty);
+                if matches!(op, Div | Rem) && b == Some(0) {
+                    self.error("division by zero", r.span.clone());
+                    return Val::error(span);
+                }
+                let (Some(a), Some(b)) = (a, b) else {
+                    return Val::temp(ty, None, span);
+                };
+                let value = if ty == Ty::IntLit {
+                    let v = match op {
+                        Add => a.checked_add(b),
+                        Sub => a.checked_sub(b),
+                        Mul => a.checked_mul(b),
+                        Div => a.checked_div(b),
+                        Rem => a.checked_rem(b),
+                        BitAnd => Some(a & b),
+                        BitOr => Some(a | b),
+                        _ => Some(a ^ b),
+                    };
+                    if v.is_none() {
+                        self.error("constant expression overflows", span.clone());
+                    }
+                    v
+                } else if matches!(ty, Ty::Fix(..)) {
+                    match op {
+                        Add => Some(ty.wrap(a + b)),
+                        Sub => Some(ty.wrap(a - b)),
+                        _ => None,
+                    }
+                } else {
+                    Some(ty.wrap(match op {
+                        Add => a + b,
+                        Sub => a - b,
+                        Mul => a * b,
+                        Div => a / b,
+                        Rem => a % b,
+                        BitAnd => a & b,
+                        BitOr => a | b,
+                        _ => a ^ b,
+                    }))
+                };
+                Val::temp(ty, value.map(Const::Int), span)
+            }
+        }
+    }
+
+    /// Converts an operand to the operation's type and returns its constant value.
+    fn convert(&mut self, v: &Val, ty: &Ty) -> Option<i64> {
+        if *ty == Ty::IntLit {
+            v.int()
+        } else {
+            self.coerce(v, ty).and_then(|c| c.int())
+        }
+    }
+
+    fn call(&mut self, f: &Expr, args: &[Expr], span: Span) -> Val {
+        let sig = match &f.kind {
+            ExprKind::Name(name) if self.lookup_local(name).is_none() => {
+                match self.names.get(name.as_str()).copied() {
+                    Some(Def::Fn(id)) => Some((name, self.sig(id))),
+                    Some(_) => {
+                        self.error(format!("`{name}` is not a function"), f.span.clone());
+                        None
+                    }
+                    None => {
+                        let msg = format!("cannot find function `{name}`");
+                        self.error(msg, f.span.clone());
+                        None
+                    }
+                }
+            }
+            ExprKind::Name(name) => {
+                self.error(format!("`{name}` is not a function"), f.span.clone());
+                None
+            }
+            _ => {
+                self.error("only named functions can be called", f.span.clone());
+                None
+            }
+        };
+        let Some((name, sig)) = sig else {
+            for arg in args {
+                self.check_expr(arg, None);
+            }
+            return Val::error(span);
+        };
+        if args.len() != sig.params.len() {
+            let msg = format!(
+                "`{name}` takes {} argument{}, but {} {} given",
+                sig.params.len(),
+                if sig.params.len() == 1 { "" } else { "s" },
+                args.len(),
+                if args.len() == 1 { "was" } else { "were" },
+            );
+            self.error(msg, span.clone());
+        }
+        for (i, arg) in args.iter().enumerate() {
+            match sig.params.get(i) {
+                Some(ty) => {
+                    let v = self.check_expr(arg, Some(ty));
+                    self.coerce(&v, ty);
+                }
+                None => {
+                    self.check_expr(arg, None);
+                }
+            }
+        }
+        Val::temp(sig.ret, None, span)
+    }
+
+    fn index(&mut self, base: &Expr, index: &Expr, span: Span) -> Val {
+        let b = self.check_expr(base, None);
+        let i = self.check_expr(index, None);
+        let (el, len, place) = match &b.ty {
+            Ty::Array(el, n) => ((**el).clone(), *n, b.place),
+            Ty::Ptr(inner) => match &**inner {
+                Ty::Array(el, n) => ((**el).clone(), *n, Place::Mut),
+                _ => return self.cannot_index(&b.ty, span),
+            },
+            Ty::Error => return Val::error(span),
+            t => return self.cannot_index(&t.clone(), span),
+        };
+        if i.ty == Ty::Error {
+            return Val::error(span);
+        }
+        if !i.ty.int_or_lit() {
+            let msg = format!(
+                "array index must be an integer, found {}",
+                self.describe(&i.ty)
+            );
+            self.error(msg, index.span.clone());
+            return Val::error(span);
+        }
+        let k = i.int();
+        if let Some(k) = k
+            && !(0..i64::from(len)).contains(&k)
+        {
+            let msg = format!("index {k} is out of bounds for `{}`", self.show(&b.ty));
+            self.error(msg, index.span.clone());
+            return Val::error(span);
+        }
+        let value = match (&b.value, k) {
+            (Some(Const::List(items)), Some(k)) => items.get(k as usize).cloned(),
+            _ => None,
+        };
+        Val {
+            ty: el,
+            value,
+            place,
+            span,
+        }
+    }
+
+    fn cannot_index(&mut self, ty: &Ty, span: Span) -> Val {
+        let msg = format!("cannot index into {}", self.describe(ty));
+        self.error(msg, span.clone());
+        Val::error(span)
+    }
+
+    fn field(&mut self, base: &Expr, field: &Ident, span: Span) -> Val {
+        if let ExprKind::Name(name) = &base.kind
+            && self.lookup_local(name).is_none()
+            && let Some(Def::Enum(id)) = self.names.get(name.as_str()).copied()
+        {
+            let decl = self.enum_decls[id];
+            let values = self.enum_values(id);
+            return match decl.variants.iter().position(|v| v.name.name == field.name) {
+                Some(i) => Val::temp(Ty::Enum(id), Some(Const::Int(values[i])), span),
+                None => {
+                    let msg = format!("`{name}` has no variant `{}`", field.name);
+                    self.error(msg, field.span.clone());
+                    Val::error(span)
+                }
+            };
+        }
+        let b = self.check_expr(base, None);
+        let (id, place) = match &b.ty {
+            Ty::Struct(id) => (*id, b.place),
+            Ty::Ptr(inner) if matches!(**inner, Ty::Struct(_)) => {
+                let Ty::Struct(id) = **inner else {
+                    unreachable!()
+                };
+                (id, Place::Mut)
+            }
+            Ty::Error => return Val::error(span),
+            t => {
+                let msg = format!("{} has no fields", self.describe(t));
+                self.error(msg, field.span.clone());
+                return Val::error(span);
+            }
+        };
+        let fields = self.struct_fields(id);
+        let Some(i) = fields.iter().position(|(n, _)| *n == field.name) else {
+            let msg = format!(
+                "`{}` has no field `{}`",
+                self.struct_decls[id].name.name, field.name
+            );
+            self.error(msg, field.span.clone());
+            return Val::error(span);
+        };
+        let value = match &b.value {
+            Some(Const::List(items)) => items.get(i).cloned(),
+            _ => None,
+        };
+        Val {
+            ty: fields[i].1.clone(),
+            value,
+            place,
+            span,
+        }
+    }
+
+    fn cast(&mut self, ty: &Type, x: &Expr, span: Span) -> Val {
+        let to = self.resolve_ty(ty);
+        let v = self.check_expr(x, None);
+        if to == Ty::Error || v.ty == Ty::Error {
+            return Val::error(span);
+        }
+        let scalar = v.ty.is_numeric() || matches!(v.ty, Ty::Bool | Ty::Enum(_) | Ty::IntLit);
+        if !scalar {
+            let msg = format!(
+                "cannot cast {} to `{}`",
+                self.describe(&v.ty),
+                self.show(&to)
+            );
+            self.error(msg, span.clone());
+            return Val::error(span);
+        }
+        let value = v.int().map(|n| {
+            let (from_frac, to_frac) = match (&v.ty, &to) {
+                (Ty::Fix(_, a), Ty::Fix(_, b)) => (*a, *b),
+                (Ty::Fix(_, a), Ty::Bool) => (*a, *a),
+                (Ty::Fix(_, a), _) => (*a, 0),
+                (_, Ty::Fix(_, b)) => (0, *b),
+                _ => (0, 0),
+            };
+            let n = if to_frac >= from_frac {
+                n.wrapping_shl(u32::from(to_frac - from_frac))
+            } else {
+                n >> (from_frac - to_frac)
+            };
+            Const::Int(to.wrap(n))
+        });
+        Val::temp(to, value, span)
+    }
+
+    fn init_list(&mut self, items: &[Expr], expected: Option<&Ty>, span: Span) -> Val {
+        let tys: Vec<Ty> = match expected {
+            Some(Ty::Array(el, n)) => {
+                if items.len() != usize::from(*n) {
+                    let msg = format!("expected {n} elements, found {}", items.len());
+                    self.error(msg, span.clone());
+                }
+                vec![(**el).clone(); items.len()]
+            }
+            Some(Ty::Struct(id)) => {
+                let fields = self.struct_fields(*id);
+                if items.len() != fields.len() {
+                    let msg = format!(
+                        "`{}` has {} fields, but {} values were given",
+                        self.struct_decls[*id].name.name,
+                        fields.len(),
+                        items.len()
+                    );
+                    self.error(msg, span.clone());
+                }
+                fields.into_iter().map(|(_, ty)| ty).collect()
+            }
+            Some(Ty::Error) => Vec::new(),
+            _ => {
+                self.error(
+                    "an initializer list needs an array or struct type here",
+                    span.clone(),
+                );
+                Vec::new()
+            }
+        };
+        let mut values = Vec::new();
+        for (i, item) in items.iter().enumerate() {
+            match tys.get(i) {
+                Some(ty) => {
+                    let v = self.check_expr(item, Some(ty));
+                    values.push(self.coerce(&v, ty));
+                }
+                None => {
+                    self.check_expr(item, None);
+                }
+            }
+        }
+        match expected {
+            Some(ty @ (Ty::Array(..) | Ty::Struct(_))) if values.len() == items.len() => {
+                let value = values.into_iter().collect::<Option<Vec<_>>>();
+                Val::temp(ty.clone(), value.map(Const::List), span)
+            }
+            _ => Val::error(span),
+        }
+    }
+}
+
+/// Arithmetic operands are checked against the expected result type; comparisons are not.
+fn operand_expected(op: BinOp, expected: Option<&Ty>) -> Option<&Ty> {
+    use BinOp::*;
+    match op {
+        Add | Sub | Mul | Div | Rem | BitAnd | BitOr | BitXor | Shl | Shr => expected,
+        _ => None,
+    }
+}
+
+fn op_str(op: BinOp) -> &'static str {
+    use BinOp::*;
+    match op {
+        Add => "+",
+        Sub => "-",
+        Mul => "*",
+        Div => "/",
+        Rem => "%",
+        BitAnd => "&",
+        BitOr => "|",
+        BitXor => "^",
+        Shl => "<<",
+        Shr => ">>",
+        Eq => "==",
+        Ne => "!=",
+        Lt => "<",
+        Gt => ">",
+        Le => "<=",
+        Ge => ">=",
+        And => "&&",
+        Or => "||",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lower::parse_module;
+
+    fn errors(src: &str) -> Vec<String> {
+        let (module, diags) = parse_module(src);
+        assert!(diags.is_empty(), "parse errors: {diags:#?}");
+        check(&module).into_iter().map(|d| d.message).collect()
+    }
+
+    fn ok(src: &str) {
+        assert_eq!(errors(src), Vec::<String>::new());
+    }
+
+    fn fails(src: &str, expected: &str) {
+        let errs = errors(src);
+        assert!(
+            errs.iter().any(|e| e == expected),
+            "expected error {expected:?}, got {errs:?}"
+        );
+    }
+
+    #[test]
+    fn well_typed_program() {
+        ok("struct Player { u8 x; u8 y; i8 vx; fix8_8 speed; }
+            enum Dir { Up, Down, Left, Right }
+            const u8 MAX = 4;
+            const u8 TABLE[MAX] = {1, 2, 3, 4};
+            u16 score = 0;
+            Player players[MAX * 2];
+            u16 add(u16 a, u8 b) { return a + b; }
+            void step(Player* p, Dir d) {
+                p.x += 1;
+                p.speed = p.speed + 1;
+                switch (d) {
+                    case Dir.Up, Dir.Down: p.y--;
+                    case Dir.Left: p.vx = -1;
+                    case Dir.Right: break;
+                }
+            }
+            void main() {
+                u8 i = TABLE[2];
+                for (u8 j = 0; j < MAX; j++) {
+                    if (j == 2 && i != 0) { continue; }
+                    score = add(score, j);
+                }
+                Player* p = &players[0];
+                step(p, Dir.Left);
+                i16 big = (i16)i * -300;
+                u8 low = (u8)(score >> 8);
+                bool flag = !(low > 3) || big < 0;
+                while (flag) { flag = false; }
+            }");
+    }
+
+    #[test]
+    fn narrowing_needs_cast() {
+        fails(
+            "u16 a = 1; u8 b = a;",
+            "global initializers must be constant",
+        );
+        fails("void f(u16 a) { u8 b = a; }", "expected `u8`, found `u16`");
+        ok("void f(u16 a) { u8 b = (u8)a; }");
+        fails("void f(u8 a) { a += 300; }", "300 does not fit in `u8`");
+    }
+
+    #[test]
+    fn literals_must_fit() {
+        fails("u8 x = 256;", "256 does not fit in `u8`");
+        fails("i8 x = -129;", "-129 does not fit in `i8`");
+        fails("fix8_8 x = 128;", "128 does not fit in `fix8_8`");
+        ok("i8 x = -128; u16 y = 65535; fix8_8 z = -128;");
+    }
+
+    #[test]
+    fn arithmetic_widens_to_context() {
+        ok("void f(u8 a, i8 b) { u16 c = a + 1000; i16 d = a + b; i16 e = -a; }");
+        fails("void f(u8 a) { u8 b = -a; }", "cannot apply `-` to `u8`");
+        fails(
+            "void f(u16 a, i16 b) { i16 c = a + b; }",
+            "mismatched types `u16` and `i16`",
+        );
+    }
+
+    #[test]
+    fn constants_fold() {
+        ok("const u8 N = 2 + 3; u8 a[N * 2]; u8 b[(u8)300]; const u8 M = ~0xF0; u8 c[M];");
+        fails(
+            "u8 a[0];",
+            "array length must be between 1 and 65535, found 0",
+        );
+        fails("u8 a[1 / 0];", "division by zero");
+        fails("u8 a[1 << 70];", "constant expression overflows");
+        fails(
+            "void f(u8 n) { u8 a[n]; }",
+            "expected a constant expression",
+        );
+        fails(
+            "const u8 A = B; const u8 B = A;",
+            "`A` is defined in terms of itself",
+        );
+    }
+
+    #[test]
+    fn names_and_types_resolve() {
+        fails("void f() { g(); }", "cannot find function `g`");
+        fails("void f() { u8 x = y; }", "cannot find `y` in this scope");
+        fails("Foo x;", "unknown type `Foo`");
+        fails("fix4_2 x;", "`fix4_2` is not a valid fixed-point type");
+        fails(
+            "void x; ",
+            "`void` is only allowed as a function return type",
+        );
+        fails("u8 a; u16 a;", "`a` is already defined");
+        fails(
+            "void f() { u8 a = 1; u8 a = 2; }",
+            "`a` is already declared in this scope",
+        );
+        ok("void f() { u8 a = 1; { u8 a = 2; } }");
+        fails(
+            "struct A { B b; } struct B { A a; }",
+            "struct `A` contains itself",
+        );
+        ok("struct Node { u8 v; Node* next; }");
+    }
+
+    #[test]
+    fn statements_are_checked() {
+        fails("void f() { break; }", "`break` outside of a loop or switch");
+        fails(
+            "void f(u8 x) { switch (x) { case 1: continue; } }",
+            "`continue` outside of a loop",
+        );
+        fails(
+            "void f(u8 x) { if (x) {} }",
+            "condition must be `bool`, found `u8`",
+        );
+        fails(
+            "const u8 C = 1; void f() { C = 2; }",
+            "cannot assign to a constant",
+        );
+        fails("void f(u8 x) { x + 1; }", "this expression does nothing");
+        fails("u8 f() { return; }", "missing return value");
+        fails(
+            "void f() { return 1; }",
+            "a `void` function cannot return a value",
+        );
+        fails(
+            "void f(u8 x) {} void g() { f(1, 2); }",
+            "`f` takes 1 argument, but 2 were given",
+        );
+        fails(
+            "void f() { u8 a[2] = {1, 2, 3}; }",
+            "expected 2 elements, found 3",
+        );
+        fails(
+            "void f() { u8 a[2] = {1, 2}; a[2] = 0; }",
+            "index 2 is out of bounds for `u8[2]`",
+        );
+        fails(
+            "void f(u8* p) { u8* q = p + 1; }",
+            "pointer arithmetic is not allowed",
+        );
+        fails(
+            "void f() { u8* p = &5; }",
+            "cannot take the address of a temporary value",
+        );
+    }
+
+    #[test]
+    fn switch_is_exhaustive_over_enums() {
+        fails(
+            "enum Dir { Up, Down, Left } void f(Dir d) { switch (d) { case Dir.Up: break; } }",
+            "switch does not handle `Dir.Down`, `Dir.Left`",
+        );
+        ok("enum Dir { Up, Down } void f(Dir d) { switch (d) { case Dir.Up: default: } }");
+        fails(
+            "void f(u8 x) { switch (x) { case 1, 2: case 1: } }",
+            "duplicate case value",
+        );
+        fails(
+            "enum E { A, B } void f() { E e = E.C; }",
+            "`E` has no variant `C`",
+        );
+        fails(
+            "enum E { A = 255, B }",
+            "enum value 256 does not fit in `u8`",
+        );
+    }
+}

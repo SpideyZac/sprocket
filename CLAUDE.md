@@ -31,6 +31,12 @@ Sprocket: a C-style language and Rust toolchain (`sprk`) that compiles to origin
 - Arrays use C declarators: `u8 grid[4][8];`. Initializer lists `{1, 2}` only after `=`.
 - `switch` cases: `case A, B:` and `default:`; no fallthrough.
 - `struct`/`enum` closing `}` takes an optional `;`.
+- Enum variants are written `Dir.Up`. Enums are stored as `u8`; values must fit.
+- `fixI_F` is signed; `I` counts the sign bit, `I + F` is 8 or 16.
+- Conditions must be `bool`. Integer literals are untyped and must fit the type they meet.
+- Implicit conversions only widen: `u8`→`u16`/`i16`, `i8`→`i16`. Mixed `u8`/`i8` operands meet at `i16`.
+- Arithmetic happens in the operands' common type, or in the expected type (initializer, assignment target, argument, return) when operands widen to it. It wraps.
+- Global initializers must be constant.
 
 ## Layout
 
