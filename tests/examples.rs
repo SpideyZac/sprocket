@@ -30,9 +30,9 @@ fn rom(name: &str, opt: OptLevel) -> Vec<u8> {
     .bytes
 }
 
-/// Runs an example at both optimization levels, calling `play` with each machine.
+/// Runs an example at every optimization level, calling `play` with each machine.
 fn play(name: &str, mut play: impl FnMut(&mut Gameboy, OptLevel)) {
-    for opt in [OptLevel::O0, OptLevel::O1] {
+    for opt in OptLevel::ALL {
         let mut gb = Gameboy::new(rom(name, opt)).unwrap();
         play(&mut gb, opt);
         if let Ok(dir) = std::env::var("SPRK_SHOTS") {
@@ -125,7 +125,7 @@ fn site_programs_compile() {
             let msgs: Vec<_> = diags.iter().map(|(_, d)| &d.message).collect();
             assert!(msgs.is_empty(), "{}:\n{src}\n{msgs:#?}", path.display());
             let module = build::build(&files, &program);
-            for opt in [OptLevel::O0, OptLevel::O1] {
+            for opt in OptLevel::ALL {
                 let options = Options {
                     opt,
                     ..Options::default()

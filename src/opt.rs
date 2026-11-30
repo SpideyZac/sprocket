@@ -9,7 +9,52 @@
 use crate::interp;
 use crate::ir::*;
 
-pub fn optimize(m: &mut Module) {
+/// How hard to optimize, and for what.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum OptLevel {
+    /// None: every register its own bytes in memory.
+    #[default]
+    O0,
+    /// IR folding and dead code removal, register allocation, and peephole rewrites.
+    O1,
+    /// The full pipeline, for speed.
+    O2,
+    /// The full pipeline, preferring smaller code where size and speed conflict.
+    Os,
+    /// Smallest code, accepting slower code.
+    Oz,
+    /// Fastest code, spending ROM and RAM on it.
+    Ocycles,
+}
+
+impl OptLevel {
+    pub const ALL: [OptLevel; 6] = [
+        OptLevel::O0,
+        OptLevel::O1,
+        OptLevel::O2,
+        OptLevel::Os,
+        OptLevel::Oz,
+        OptLevel::Ocycles,
+    ];
+
+    /// The command-line flag, such as `-O2`.
+    pub fn flag(self) -> &'static str {
+        match self {
+            OptLevel::O0 => "-O0",
+            OptLevel::O1 => "-O1",
+            OptLevel::O2 => "-O2",
+            OptLevel::Os => "-Os",
+            OptLevel::Oz => "-Oz",
+            OptLevel::Ocycles => "-Ocycles",
+        }
+    }
+
+    pub fn from_flag(flag: &str) -> Option<OptLevel> {
+        OptLevel::ALL.into_iter().find(|l| l.flag() == flag)
+    }
+}
+
+pub fn optimize(m: &mut Module, _level: OptLevel) {
     for f in &mut m.fns {
         while fold(f) | simplify_cfg(f) | remove_dead(f) {}
     }
@@ -430,7 +475,7 @@ mod tests {
     fn same(src: &str, args: &[&[u16]]) -> Module {
         let m = compile(src);
         let mut o = m.clone();
-        optimize(&mut o);
+        optimize(&mut o, OptLevel::O1);
         o.verify().unwrap();
         let main = m.fn_named("main").unwrap();
         for a in args {

@@ -8,8 +8,8 @@ use sprk::codegen::{OptLevel, Options};
 use sprk::load::SourceFile;
 
 const USAGE: &str = "usage: sprk check <file.spk>
-       sprk build <file.spk> [-o <out.gb>] [-O0 | -O1] [--test-dump]
-       sprk run <file.spk | file.gb> [-O0 | -O1]";
+       sprk build <file.spk> [-o <out.gb>] [-O0 | -O1 | -O2 | -Os | -Oz | -Ocycles] [--test-dump]
+       sprk run <file.spk | file.gb> [-O0 | -O1 | -O2 | -Os | -Oz | -Ocycles]";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -71,10 +71,9 @@ fn compile(path: &str, opts: &Options) -> Option<Vec<u8>> {
 }
 
 fn opt_flag(arg: &str, opts: &mut Options) -> bool {
-    match arg {
-        "-O0" => opts.opt = OptLevel::O0,
-        "-O1" => opts.opt = OptLevel::O1,
-        _ => return false,
+    match OptLevel::from_flag(arg) {
+        Some(level) => opts.opt = level,
+        None => return false,
     }
     true
 }

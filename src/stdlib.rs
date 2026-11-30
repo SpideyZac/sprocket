@@ -44,7 +44,7 @@ mod tests {
             assert!(msgs.is_empty(), "{msgs:#?}");
             let module = crate::build::build(&files, &program);
             module.verify().unwrap();
-            for opt in [OptLevel::O0, OptLevel::O1] {
+            for opt in OptLevel::ALL {
                 let opts = Options {
                     opt,
                     ..Options::default()

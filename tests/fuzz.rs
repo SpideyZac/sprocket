@@ -198,12 +198,12 @@ fn check_all(src: &str) {
 fn run_all(module: &sprk::ir::Module) {
     module.verify().unwrap_or_else(|e| panic!("{e}\n{module}"));
     let mut optimized = module.clone();
-    opt::optimize(&mut optimized);
+    opt::optimize(&mut optimized, OptLevel::O2);
     optimized
         .verify()
         .unwrap_or_else(|e| panic!("optimized: {e}\n{optimized}"));
     for test_dump in [false, true] {
-        for opt in [OptLevel::O0, OptLevel::O1] {
+        for opt in OptLevel::ALL {
             let _ = sprk::codegen::compile(module, &sprk::codegen::Options { test_dump, opt });
         }
     }

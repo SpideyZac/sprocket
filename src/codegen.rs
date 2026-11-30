@@ -15,15 +15,7 @@ use crate::ir::{
 use crate::regalloc::{self, Home};
 use crate::sm83::{self, Alu, Cond, Ind, Label, Op, R8, R16, Rot, Stk, Word};
 
-/// How hard to optimize.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
-pub enum OptLevel {
-    /// None: every register its own bytes in memory.
-    #[default]
-    O0,
-    /// IR folding and dead code removal, register allocation, and peephole rewrites.
-    O1,
-}
+pub use crate::opt::OptLevel;
 
 #[derive(Debug, Clone, Default)]
 pub struct Options {
@@ -132,7 +124,7 @@ struct Gen<'m> {
     rt: Runtime,
     /// The function being generated.
     cur: usize,
-    /// `-O1`: comparisons feeding only a branch jump on their flags, jumps are relaxed, and
+    /// Above `-O0`: comparisons feeding only a branch jump on their flags, jumps are relaxed, and
     /// the peephole pass runs.
     optimize: bool,
     /// The code each interrupt vector jumps to, if the interrupt has a handler.
@@ -225,9 +217,9 @@ pub fn compile(m: &ir::Module, opts: &Options) -> Result<Rom, String> {
     let optimized;
     let m = match opts.opt {
         OptLevel::O0 => m,
-        OptLevel::O1 => {
+        level => {
             let mut o = m.clone();
-            crate::opt::optimize(&mut o);
+            crate::opt::optimize(&mut o, level);
             optimized = o;
             &optimized
         }
@@ -286,14 +278,14 @@ pub fn compile(m: &ir::Module, opts: &Options) -> Result<Rom, String> {
     let globals_end = ram;
     let live = match opts.opt {
         OptLevel::O0 => vec![true; m.fns.len()],
-        OptLevel::O1 => reachable(m, main),
+        _ => reachable(m, main),
     };
     let allocs: Vec<regalloc::Alloc> = m
         .fns
         .iter()
         .map(|f| match opts.opt {
             OptLevel::O0 => regalloc::naive(f),
-            OptLevel::O1 => regalloc::allocate(f, clobbers),
+            _ => regalloc::allocate(f, clobbers),
         })
         .collect();
     let mut homes = Vec::new();
@@ -371,7 +363,7 @@ pub fn compile(m: &ir::Module, opts: &Options) -> Result<Rom, String> {
         ret_at,
         rt,
         cur: 0,
-        optimize: opts.opt == OptLevel::O1,
+        optimize: opts.opt != OptLevel::O0,
         vectors: [None; 5],
         saves_scratch: false,
         in_handler,

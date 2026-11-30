@@ -215,12 +215,18 @@ enum Emulator {
 
 type Run = ((OptLevel, Emulator), codegen::Rom, Dump);
 
-/// Compiles at each optimization level and runs the ROM in mGBA and the built-in emulator.
+/// Compiles at each optimization level and runs the ROM in the built-in emulator, and at `-O0`
+/// and `-O2` in mGBA too.
 fn run_everywhere(module: &Module) -> Vec<Run> {
     std::thread::scope(|s| {
-        let jobs: Vec<_> = [OptLevel::O0, OptLevel::O1]
+        let jobs: Vec<_> = OptLevel::ALL
             .into_iter()
-            .flat_map(|opt| [(opt, Emulator::Mgba), (opt, Emulator::Builtin)])
+            .flat_map(|opt| {
+                let mgba = matches!(opt, OptLevel::O0 | OptLevel::O2);
+                mgba.then_some((opt, Emulator::Mgba))
+                    .into_iter()
+                    .chain([(opt, Emulator::Builtin)])
+            })
             .map(|(opt, emu)| {
                 s.spawn(move || {
                     let rom = codegen::compile(
@@ -1464,15 +1470,18 @@ fn random_programs_optimize_like_unoptimized() {
         let src = Gen::program(seed);
         let result = std::panic::catch_unwind(|| {
             let module = compile(&src);
-            let mut optimized = module.clone();
-            sprk::opt::optimize(&mut optimized);
-            optimized
-                .verify()
-                .unwrap_or_else(|e| panic!("{e}\n{optimized}"));
-            let (before, after) = (interpret(&module), interpret(&optimized));
-            assert_eq!(before.0, after.0, "result\n{module}\n{optimized}");
-            assert_eq!(before.1, after.1, "globals\n{module}\n{optimized}");
-            assert_eq!(before.2, after.2, "hardware\n{module}\n{optimized}");
+            let before = interpret(&module);
+            for level in &OptLevel::ALL[1..] {
+                let mut optimized = module.clone();
+                sprk::opt::optimize(&mut optimized, *level);
+                optimized
+                    .verify()
+                    .unwrap_or_else(|e| panic!("{level:?}: {e}\n{optimized}"));
+                let after = interpret(&optimized);
+                assert_eq!(before.0, after.0, "{level:?}: result\n{module}\n{optimized}");
+                assert_eq!(before.1, after.1, "{level:?}: globals\n{module}\n{optimized}");
+                assert_eq!(before.2, after.2, "{level:?}: hardware\n{module}\n{optimized}");
+            }
         });
         assert!(result.is_ok(), "seed {seed}:\n{src}");
     }
