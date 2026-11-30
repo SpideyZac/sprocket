@@ -69,8 +69,8 @@ sprk build hi.spk -O1    # write hi.gb for any emulator or a flash cartridge</co
 <p>Every example is compiled and played in the built-in emulator by the test suite, so they stay working.</p>
 
 <h2>Status</h2>
-<p>Done: the compiler core, control flow, structs, enums, register allocation, static frame allocation, constant folding, dead code removal, peephole optimization (<code>-O1</code>), and the built-in emulator with <code>sprk run</code>.</p>
-<p>Next: a larger optimizer, then tooling, then bank switching and saves. See <code>PROJECT.md</code> for the full plan.</p>
+<p>Done: the compiler core, control flow, structs, enums, register allocation, static frame allocation, the built-in emulator with <code>sprk run</code>, interrupts, sprites, sound, the asset pipeline, the standard library, and the optimizer: inlining by a cost model, value ranges, loop optimizations, high-RAM placement, the levels <code>-O1</code> to <code>-Ocycles</code>, optimization reports, <code>sprk size</code>, and a benchmark suite checked in CI.</p>
+<p>Next: tooling (formatter, language server, debugger, profiler, cycle budgets), then bank switching and saves. See <code>PROJECT.md</code> for the full plan.</p>
 
 <footer>Sprocket is licensed under Apache-2.0.</footer>
 </main>
