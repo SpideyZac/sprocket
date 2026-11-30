@@ -138,6 +138,15 @@ pub fn optimize(m: &mut Module, level: OptLevel) -> Report {
     local(m);
     if level.full() {
         crate::inline::run(m, level, &mut report);
+        for f in &mut m.fns {
+            let n = expand_multiplies(f, level.aim(f.hints));
+            if n > 0 {
+                report.note(
+                    &f.name,
+                    format!("turned {n} multiplications by constants into shifts and adds"),
+                );
+            }
+        }
         local(m);
         for f in &mut m.fns {
             if crate::range::run(f, &mut report, false) {
@@ -157,6 +166,148 @@ pub fn optimize(m: &mut Module, level: OptLevel) -> Report {
     report
 }
 
+/// Replaces loads of constant data at fixed addresses with the values. That data is in ROM and
+/// never changes. Returns whether anything changed.
+fn constant_loads(globals: &[Global], f: &mut Function) -> bool {
+    let mut changed = false;
+    for inst in f.blocks.iter_mut().flat_map(|b| &mut b.insts) {
+        let Inst::Load {
+            dst,
+            addr:
+                Addr {
+                    base: Base::Global(g),
+                    offset,
+                },
+            volatile: false,
+        } = *inst
+        else {
+            continue;
+        };
+        let global = &globals[g.0];
+        let Some(data) = global.init.as_ref().filter(|_| global.readonly) else {
+            continue;
+        };
+        let n = f.vregs[dst.0 as usize].bytes();
+        let end = offset.checked_add(n).filter(|&e| e <= global.size);
+        let patched = data
+            .relocs
+            .iter()
+            .any(|&(at, _, _)| at < offset.wrapping_add(n) && offset < at + 2);
+        if let (Some(_), false) = (end, patched) {
+            let at = usize::from(offset);
+            let lo = u16::from(data.bytes[at]);
+            let hi = if n == 2 {
+                u16::from(data.bytes[at + 1])
+            } else {
+                0
+            };
+            *inst = Inst::Copy {
+                dst,
+                src: Operand::Imm(lo | hi << 8),
+            };
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// Multiplications by a constant as shifts and adds, when that is cheaper by the function's aim.
+/// Returns how many changed.
+fn expand_multiplies(f: &mut Function, aim: Aim) -> usize {
+    let mut count = 0;
+    for b in 0..f.blocks.len() {
+        let insts = std::mem::take(&mut f.blocks[b].insts);
+        let mut out = Vec::with_capacity(insts.len());
+        for inst in insts {
+            let Inst::Binary {
+                op: BinOp::Mul,
+                dst,
+                a,
+                b: rhs,
+            } = inst
+            else {
+                out.push(inst);
+                continue;
+            };
+            let (x, k) = match (a, rhs) {
+                (Operand::Reg(_), Operand::Imm(k)) => (a, k),
+                (Operand::Imm(k), Operand::Reg(_)) => (rhs, k),
+                _ => {
+                    out.push(inst);
+                    continue;
+                }
+            };
+            let w = f.vregs[dst.0 as usize];
+            let seq = shifts_and_adds(f, dst, x, k & w.mask());
+            let old: crate::cost::Cost = crate::cost::inst(f, &inst);
+            let new: crate::cost::Cost = seq.iter().map(|i| crate::cost::inst(f, i)).sum();
+            let better = match aim {
+                Aim::Speed => new.cycles < old.cycles,
+                Aim::Size => new.bytes <= old.bytes,
+            };
+            if better && !seq.is_empty() {
+                out.extend(seq);
+                count += 1;
+            } else {
+                // The temporaries the sequence made go unused.
+                out.push(inst);
+            }
+        }
+        f.blocks[b].insts = out;
+    }
+    count
+}
+/// `dst = x * k` as shifts and adds, Horner style from the top bit of `k` down; empty when `k`
+/// has fewer than two bits set, which other rewrites handle.
+fn shifts_and_adds(f: &mut Function, dst: VReg, x: Operand, k: u16) -> Vec<Inst> {
+    if k.count_ones() < 2 {
+        return Vec::new();
+    }
+    let w = f.vregs[dst.0 as usize];
+    let mut temp = || {
+        f.vregs.push(w);
+        VReg(f.vregs.len() as u32 - 1)
+    };
+    let mut out = Vec::new();
+    let mut cur = x;
+    let mut shift = 0;
+    let top = 15 - k.leading_zeros();
+    for bit in (0..top).rev() {
+        shift += 1;
+        if k & (1 << bit) != 0 {
+            let t = temp();
+            out.push(Inst::Binary {
+                op: BinOp::Shl,
+                dst: t,
+                a: cur,
+                b: Operand::Imm(shift),
+            });
+            let sum = temp();
+            out.push(Inst::Binary {
+                op: BinOp::Add,
+                dst: sum,
+                a: Operand::Reg(t),
+                b: x,
+            });
+            cur = Operand::Reg(sum);
+            shift = 0;
+        }
+    }
+    if shift > 0 {
+        let t = temp();
+        out.push(Inst::Binary {
+            op: BinOp::Shl,
+            dst: t,
+            a: cur,
+            b: Operand::Imm(shift),
+        });
+    }
+    if let Some(Inst::Binary { dst: last, .. }) = out.last_mut() {
+        *last = dst;
+    }
+    out
+}
+
 /// The `-O1` passes on one function, until nothing changes.
 pub(crate) fn local_one(f: &mut Function) {
     while fold(f) | simplify_cfg(f) | remove_dead(f) {}
@@ -165,6 +316,7 @@ pub(crate) fn local_one(f: &mut Function) {
 /// The `-O1` passes, on each function until nothing changes.
 fn local(m: &mut Module) {
     for f in &mut m.fns {
+        constant_loads(&m.globals, f);
         while fold(f) | simplify_cfg(f) | remove_dead(f) {}
     }
 }
@@ -666,6 +818,46 @@ mod tests {
         for op in ["Mul", "DivU", "RemU"] {
             assert!(!text.contains(op), "{o}");
         }
+    }
+
+    #[test]
+    fn multiplications_by_constants_become_shifts_and_adds() {
+        let consts = [
+            3u16, 5, 6, 7, 10, 12, 40, 100, 255, 320, 1000, 0xFFFF, 0x8001,
+        ];
+        let mut src = String::from("u16 main(u8 a, u16 b) { u16 s = 0;");
+        for k in consts {
+            src += &format!("s ^= (u16)(a * {}) + b * {k} + {k} * b;", k & 0xFF);
+        }
+        src += "return s; }";
+        let m = compile(&src);
+        for level in [OptLevel::O2, OptLevel::Os, OptLevel::Ocycles] {
+            let mut o = m.clone();
+            let report = optimize(&mut o, level).to_string();
+            o.verify().unwrap();
+            let main = m.fn_named("main").unwrap();
+            for args in [[0, 0], [1, 1], [7, 300], [255, 65535], [128, 32768]] {
+                let before = Interp::new(&m, Trace::default()).unwrap().call(main, &args);
+                let after = Interp::new(&o, Trace::default()).unwrap().call(main, &args);
+                assert_eq!(
+                    before, after,
+                    "{level:?} {args:?}
+{o}"
+                );
+            }
+            assert!(report.contains("multiplications by constants"), "{report}");
+        }
+    }
+
+    #[test]
+    fn loads_of_constant_data_fold() {
+        let src = "const u8 t[4] = {9, 8, 7, 6};
+            const u16 w[2] = {1000, 2000};
+            u8 g;
+            const u8* p[1] = {&g};
+            u16 main() { return t[2] + w[1] + (u16)(p[0] == &g); }";
+        let o = same(src, &[&[]]);
+        assert!(!o.to_string().contains("load"), "{o}");
     }
 
     #[test]
