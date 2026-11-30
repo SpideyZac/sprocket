@@ -4,6 +4,8 @@
 import "gb.spk";
 
 // The first tile the font occupies, set by `font_load`. Character `c` is tile `c - 32 + font_base`.
+// For a font of your own, load `tiles("font.png")` (characters 32 to 126 in reading order) into
+// VRAM and set this to its first tile.
 public u8 font_base = 32;
 
 // One-bit glyphs, leftmost pixel in bit 7, for the characters 32 (space) to 126 (`~`).
