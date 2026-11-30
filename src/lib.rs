@@ -7,6 +7,7 @@ pub mod cost;
 pub mod diag;
 pub mod emu;
 pub mod escape;
+pub mod fmt;
 pub mod inline;
 pub mod interp;
 pub mod ir;

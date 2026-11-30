@@ -6,7 +6,7 @@ use std::path::Path;
 use sprk::codegen::OptLevel;
 use sprk::interp::{Access, Error, Interp, Trace};
 use sprk::ir::{FnId, GlobalId, Param};
-use sprk::{build, load, opt, parser, sema};
+use sprk::{build, fmt, load, opt, parser, sema};
 
 const CORPUS: &[&str] = &[
     "struct Player { u8 x; u8 y; i8 vx; fix8_8 speed; u8 trail[4]; }
@@ -121,6 +121,11 @@ const INSERTS: &[&str] = &[
     "/*",
     "//",
     "\n",
+    "\n\n\n",
+    "\r\n",
+    " // note\n",
+    "/* c */",
+    " ",
     "\t",
     "é",
     "{}",
@@ -179,6 +184,17 @@ fn check_all(src: &str) {
         src,
         "syntax tree is not lossless for:\n{src}"
     );
+    match fmt::format(src) {
+        Ok(out) => assert_eq!(
+            fmt::format(&out).as_deref(),
+            Ok(out.as_str()),
+            "formatting is not idempotent for:\n{src}"
+        ),
+        Err(diags) => assert!(
+            !diags[0].message.contains("formatter"),
+            "formatting changed the tokens of:\n{src}"
+        ),
+    }
     let (files, mut diags) =
         load::load(Path::new("main.spk"), |_| Ok(src.as_bytes().to_vec())).expect("in memory");
     if diags.is_empty() {

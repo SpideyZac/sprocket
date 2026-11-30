@@ -51,3 +51,41 @@ fn build_reports_and_size_prints() {
     assert!(err.contains("levels: -O0 (default)"), "{err}");
     let _ = std::fs::remove_dir_all(path.parent().unwrap());
 }
+
+#[test]
+fn fmt_rewrites_and_checks() {
+    let dir = std::env::temp_dir().join(format!("sprk-fmt-{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("sub")).unwrap();
+    let messy = dir.join("sub").join("messy.spk");
+    std::fs::write(&messy, "void main(){u8 x=1;}").unwrap();
+    std::fs::write(dir.join("notes.txt"), "not a program").unwrap();
+    let dir_arg = dir.to_str().unwrap();
+    let (ok, out, _) = sprk(&["fmt", "--check", dir_arg]);
+    assert!(!ok);
+    assert!(out.contains("messy.spk"), "{out}");
+    let (ok, out, err) = sprk(&["fmt", dir_arg]);
+    assert!(ok, "{err}");
+    assert!(out.starts_with("formatted "), "{out}");
+    assert_eq!(
+        std::fs::read_to_string(&messy).unwrap(),
+        "void main() { u8 x = 1; }\n"
+    );
+    let (ok, out, _) = sprk(&["fmt", "--check", dir_arg]);
+    assert!(ok);
+    assert_eq!(out, "");
+    std::fs::write(&messy, "void main( {").unwrap();
+    let (ok, _, err) = sprk(&["fmt", messy.to_str().unwrap()]);
+    assert!(!ok);
+    assert!(err.contains("messy.spk:1:"), "{err}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn repository_sources_are_formatted() {
+    let root = env!("CARGO_MANIFEST_DIR");
+    let dirs = ["std", "examples", "bench"].map(|d| format!("{root}/{d}"));
+    let mut args = vec!["fmt", "--check"];
+    args.extend(dirs.iter().map(String::as_str));
+    let (ok, out, err) = sprk(&args);
+    assert!(ok, "run `sprk fmt` on these:\n{out}{err}");
+}

@@ -27,7 +27,6 @@ const u8 DIGITS[10][8] = {
     {0x3C, 0x66, 0x66, 0x3E, 0x06, 0x0C, 0x38, 0x00},
 };
 
-
 void draw(io u8[32][32]* map) {
     u16 g = generation;
     for (u8 i = 0; i < 4; i++) {

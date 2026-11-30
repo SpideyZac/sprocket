@@ -13,6 +13,7 @@ const USAGE: &str = "usage: sprk check <file.spk>
        sprk run <file.spk | file.gb> [-O<level>]
        sprk size <file.spk> [-O<level>]
        sprk bench [dir] [--check | --save]
+       sprk fmt [--check] <file.spk | dir>...
 levels: -O0 (default), -O1, -O2, -Os, -Oz, -Ocycles";
 
 fn main() -> ExitCode {
@@ -26,6 +27,7 @@ fn main() -> ExitCode {
         [cmd, path, rest @ ..] if cmd == "run" => run(path, rest),
         [cmd, path, rest @ ..] if cmd == "size" => size(path, rest),
         [cmd, rest @ ..] if cmd == "bench" => bench(rest),
+        [cmd, rest @ ..] if cmd == "fmt" => fmt(rest),
         _ => usage(),
     }
 }
@@ -226,4 +228,78 @@ fn run(path: &str, rest: &[String]) -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// Formats `.spk` files in place, or with `--check` lists the ones that are not formatted.
+fn fmt(rest: &[String]) -> ExitCode {
+    let check = rest.iter().any(|a| a == "--check");
+    let paths: Vec<&String> = rest.iter().filter(|a| *a != "--check").collect();
+    if paths.is_empty() || paths.iter().any(|a| a.starts_with('-')) {
+        return usage();
+    }
+    let mut files = Vec::new();
+    for path in paths {
+        if let Err(err) = spk_files(Path::new(path), &mut files) {
+            eprintln!("error: cannot read {path}: {err}");
+            return ExitCode::FAILURE;
+        }
+    }
+    let mut failed = false;
+    for file in files {
+        let name = file.display().to_string();
+        let src = match std::fs::read_to_string(&file) {
+            Ok(src) => src,
+            Err(err) => {
+                eprintln!("error: cannot read {name}: {err}");
+                failed = true;
+                continue;
+            }
+        };
+        let out = match sprk::fmt::format(&src) {
+            Ok(out) => out,
+            Err(diags) => {
+                for d in diags {
+                    eprint!("{}", d.render(&name, &src));
+                }
+                failed = true;
+                continue;
+            }
+        };
+        if out == src {
+            continue;
+        }
+        if check {
+            println!("{name}");
+            failed = true;
+        } else if let Err(err) = std::fs::write(&file, out) {
+            eprintln!("error: cannot write {name}: {err}");
+            failed = true;
+        } else {
+            println!("formatted {name}");
+        }
+    }
+    if failed {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    }
+}
+
+/// Collects `path` if it is a file, or the `.spk` files under it, sorted.
+fn spk_files(path: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
+    if !path.is_dir() {
+        std::fs::metadata(path)?;
+        out.push(path.to_path_buf());
+        return Ok(());
+    }
+    let mut entries: Vec<PathBuf> = std::fs::read_dir(path)?
+        .map(|e| e.map(|e| e.path()))
+        .collect::<Result<_, _>>()?;
+    entries.sort();
+    for entry in entries {
+        if entry.is_dir() || entry.extension().is_some_and(|e| e == "spk") {
+            spk_files(&entry, out)?;
+        }
+    }
+    Ok(())
 }

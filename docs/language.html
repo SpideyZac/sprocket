@@ -138,12 +138,12 @@ Player p = {80, 72, 0};
 State s = State.Idle;
 
 void step(Player* q) {
-    q.x += 1;                 // `.` reaches through pointers; `-&gt;` is an error
+    q.x += 1; // `.` reaches through pointers; `-&gt;` is an error
 }
 
 void main() {
     step(&amp;p);
-    p = {10, 20, -1};         // a whole struct at once
+    p = {10, 20, -1}; // a whole struct at once
     Player copy = p;
 }</code></pre>
 <p>Enum variants are written <code>Type.Variant</code>, are stored as <code>u8</code>, and may use the variants above them. A closing <code>}</code> of a struct or enum takes an optional <code>;</code>.</p>
@@ -179,10 +179,10 @@ void fill(io u8[32][32]* map, u8 t) {
 }
 
 void main() {
-    while (LY != 144) {}      // the LCD may only be turned off in vblank
-    LCDC.lcd_on = false;      // one read and one write of LCDC
+    while (LY != 144) {} // the LCD may only be turned off in vblank
+    LCDC.lcd_on = false; // one read and one write of LCDC
     fill(&amp;MAP, 0);
-    BGP = { .c0 = Shade.White, .c3 = Shade.Black };  // omitted fields are 0
+    BGP = { .c0 = Shade.White, .c3 = Shade.Black }; // omitted fields are 0
     LCDC = { .lcd_on = true, .bg_on = true };
 }</code></pre>
 <ul>
@@ -221,11 +221,11 @@ interrupt(vblank) void on_vblank() {
 }
 
 void main() {
-    IF = {};                  // forget requests made before now
+    IF = {}; // forget requests made before now
     IE = { .vblank = true };
     enable_interrupts();
     while (frames &lt; 60) {
-        halt();               // sleep until the next interrupt
+        halt(); // sleep until the next interrupt
     }
 }</code></pre>
 <ul>
@@ -238,7 +238,7 @@ void main() {
 </ul>
 
 <h2>Optimization attributes</h2>
-<pre><code class="program">fast_ram u8 frames;                  // in high RAM, reached with the shorter ldh
+<pre><code class="program">fast_ram u8 frames; // in high RAM, reached with the shorter ldh
 
 inline u8 clamp8(u8 v) { if (v &gt; 100) { return 100; } return v; }
 noinline void load_level() {}

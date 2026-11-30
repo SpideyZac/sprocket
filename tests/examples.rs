@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use sprk::codegen::{self, OptLevel, Options};
 use sprk::emu::{Gameboy, HEIGHT, WIDTH, button};
-use sprk::{build, load, sema};
+use sprk::{build, fmt, load, sema};
 
 fn examples() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("examples")
@@ -127,6 +127,9 @@ fn site_programs_compile() {
                 .replace("&lt;", "<")
                 .replace("&gt;", ">")
                 .replace("&amp;", "&");
+            let formatted = fmt::format(&src).unwrap_or_else(|d| panic!("{src}\n{d:#?}"));
+            let shown = path.display();
+            assert_eq!(formatted.trim_end(), src.trim(), "{shown}: not formatted");
             let (files, diags) = load::load_mem(&[("main.spk", &src)]);
             assert!(diags.is_empty(), "{}:\n{src}\n{diags:#?}", path.display());
             let (program, diags) = sema::check(&files);
