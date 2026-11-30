@@ -1,0 +1,674 @@
+//! Mid-level IR: per-function control-flow graphs of three-address instructions over 8- and
+//! 16-bit virtual registers. Virtual registers are not SSA; a local may be assigned many times.
+
+use std::fmt;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Width {
+    W8,
+    W16,
+}
+
+impl Width {
+    pub fn bytes(self) -> u16 {
+        match self {
+            Width::W8 => 1,
+            Width::W16 => 2,
+        }
+    }
+
+    pub fn bits(self) -> u32 {
+        u32::from(self.bytes()) * 8
+    }
+
+    pub fn mask(self) -> u16 {
+        match self {
+            Width::W8 => 0xFF,
+            Width::W16 => 0xFFFF,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct VReg(pub u32);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct BlockId(pub u32);
+
+/// A memory slot in a function's static frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct SlotId(pub u32);
+
+/// The first `Program::globals.len()` globals are sema's, in order; the rest are read-only
+/// constant data the builder added.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct GlobalId(pub usize);
+
+/// Same numbering as sema's functions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct FnId(pub usize);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Operand {
+    Reg(VReg),
+    /// Its width comes from where it is used.
+    Imm(u16),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Base {
+    Global(GlobalId),
+    Slot(SlotId),
+    /// A 16-bit register holding an address.
+    Reg(VReg),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Addr {
+    pub base: Base,
+    pub offset: u16,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnOp {
+    Neg,
+    Not,
+}
+
+/// Results wrap to the destination width. Division by zero gives all ones for the quotient
+/// and the dividend for the remainder; signed division truncates toward zero.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BinOp {
+    Add,
+    Sub,
+    Mul,
+    DivU,
+    DivS,
+    RemU,
+    RemS,
+    And,
+    Or,
+    Xor,
+    /// Shift amounts are unsigned and may have either width; at or past the width the result is
+    /// 0, or all sign bits for `ShrS`.
+    Shl,
+    ShrU,
+    ShrS,
+    /// Signed fixed-point multiply with this many fraction bits: `(a * b) >> frac`, rounding down.
+    FixMul(u8),
+    /// Signed fixed-point divide: `(a << frac) / b`, truncating toward zero.
+    FixDiv(u8),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CmpOp {
+    Eq,
+    Ne,
+    LtU,
+    LtS,
+    LeU,
+    LeS,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Conv {
+    /// 8 to 16 bits.
+    Zext,
+    Sext,
+    /// 16 to 8 bits.
+    Trunc,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Arg {
+    Value(Operand),
+    /// An aggregate passed by value: the callee gets a copy of the bytes here.
+    Mem(Addr),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Dest {
+    Reg(VReg),
+    Mem(Addr),
+}
+
+/// Accesses marked `volatile` touch hardware: each one happens exactly once, in order.
+/// Multi-byte volatile accesses go one byte at a time from the lowest address.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Inst {
+    Copy {
+        dst: VReg,
+        src: Operand,
+    },
+    Unary {
+        op: UnOp,
+        dst: VReg,
+        src: Operand,
+    },
+    Binary {
+        op: BinOp,
+        dst: VReg,
+        a: Operand,
+        b: Operand,
+    },
+    /// `dst` is 8 bits and gets 0 or 1.
+    Cmp {
+        op: CmpOp,
+        width: Width,
+        dst: VReg,
+        a: Operand,
+        b: Operand,
+    },
+    Conv {
+        op: Conv,
+        dst: VReg,
+        src: Operand,
+    },
+    AddrOf {
+        dst: VReg,
+        addr: Addr,
+    },
+    Load {
+        dst: VReg,
+        addr: Addr,
+        volatile: bool,
+    },
+    Store {
+        width: Width,
+        addr: Addr,
+        src: Operand,
+        volatile: bool,
+    },
+    /// `dst` and `src` are either the same bytes or do not overlap.
+    MemCopy {
+        dst: Addr,
+        src: Addr,
+        len: u16,
+        volatile: bool,
+    },
+    MemSet {
+        dst: Addr,
+        byte: u8,
+        len: u16,
+        volatile: bool,
+    },
+    Call {
+        func: FnId,
+        args: Vec<Arg>,
+        dst: Option<Dest>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Trap {
+    /// An array index out of bounds.
+    Bounds,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RetVal {
+    Value(Operand),
+    /// An aggregate returned by value, copied out of here.
+    Mem(Addr),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Term {
+    Jump(BlockId),
+    /// Branches on an 8-bit condition being nonzero.
+    Branch {
+        cond: Operand,
+        then: BlockId,
+        els: BlockId,
+    },
+    Switch {
+        width: Width,
+        value: Operand,
+        cases: Vec<(u16, BlockId)>,
+        default: BlockId,
+    },
+    Return(Option<RetVal>),
+    Trap(Trap),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Block {
+    pub insts: Vec<Inst>,
+    pub term: Term,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Param {
+    Reg(VReg),
+    /// A scalar parameter kept in memory, because its address is taken.
+    Scalar(SlotId, Width),
+    /// An aggregate; its slot's size is the aggregate's.
+    Mem(SlotId),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ret {
+    Void,
+    Value(Width),
+    /// An aggregate of this many bytes.
+    Mem(u16),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Function {
+    pub name: String,
+    pub params: Vec<Param>,
+    pub ret: Ret,
+    pub vregs: Vec<Width>,
+    /// Sizes in bytes. The frame is static: no recursion, so each slot has one fixed address.
+    pub slots: Vec<u16>,
+    /// The entry block is the first.
+    pub blocks: Vec<Block>,
+}
+
+/// Initial bytes, plus addresses to patch in once globals are placed.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
+pub struct Data {
+    pub bytes: Vec<u8>,
+    /// Byte offset of a little-endian 16-bit address, and the global and offset it points at.
+    pub relocs: Vec<(u16, GlobalId, u16)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Global {
+    pub name: String,
+    pub size: u16,
+    /// `None` for globals placed at a hardware address.
+    pub init: Option<Data>,
+    /// The hardware address from `at`. Accesses to these globals are volatile.
+    pub addr: Option<u16>,
+    pub readonly: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Module {
+    pub globals: Vec<Global>,
+    pub fns: Vec<Function>,
+}
+
+impl Module {
+    pub fn fn_named(&self, name: &str) -> Option<FnId> {
+        self.fns.iter().position(|f| f.name == name).map(FnId)
+    }
+
+    pub fn global_named(&self, name: &str) -> Option<GlobalId> {
+        self.globals
+            .iter()
+            .position(|g| g.name == name)
+            .map(GlobalId)
+    }
+
+    /// Checks that every operand has the width its instruction needs and every target exists.
+    pub fn verify(&self) -> Result<(), String> {
+        for f in &self.fns {
+            Verifier { m: self, f }
+                .run()
+                .map_err(|e| format!("in `{}`: {e}", f.name))?;
+        }
+        Ok(())
+    }
+}
+
+struct Verifier<'a> {
+    m: &'a Module,
+    f: &'a Function,
+}
+
+impl Verifier<'_> {
+    fn reg(&self, r: VReg) -> Result<Width, String> {
+        self.f
+            .vregs
+            .get(r.0 as usize)
+            .copied()
+            .ok_or_else(|| format!("no register v{}", r.0))
+    }
+
+    fn want(&self, r: VReg, w: Width) -> Result<(), String> {
+        let got = self.reg(r)?;
+        if got == w {
+            Ok(())
+        } else {
+            Err(format!("v{} is {got:?}, expected {w:?}", r.0))
+        }
+    }
+
+    fn op(&self, o: Operand, w: Width) -> Result<(), String> {
+        match o {
+            Operand::Reg(r) => self.want(r, w),
+            Operand::Imm(v) if v & !w.mask() == 0 => Ok(()),
+            Operand::Imm(v) => Err(format!("{v} does not fit {w:?}")),
+        }
+    }
+
+    fn addr(&self, a: &Addr) -> Result<(), String> {
+        match a.base {
+            Base::Global(g) if g.0 < self.m.globals.len() => Ok(()),
+            Base::Global(g) => Err(format!("no global {}", g.0)),
+            Base::Slot(s) if (s.0 as usize) < self.f.slots.len() => Ok(()),
+            Base::Slot(s) => Err(format!("no slot {}", s.0)),
+            Base::Reg(r) => self.want(r, Width::W16),
+        }
+    }
+
+    fn block(&self, b: BlockId) -> Result<(), String> {
+        if (b.0 as usize) < self.f.blocks.len() {
+            Ok(())
+        } else {
+            Err(format!("no block b{}", b.0))
+        }
+    }
+
+    fn run(&self) -> Result<(), String> {
+        for p in &self.f.params {
+            match *p {
+                Param::Reg(r) => {
+                    self.reg(r)?;
+                }
+                Param::Scalar(s, _) | Param::Mem(s) => {
+                    self.addr(&Addr {
+                        base: Base::Slot(s),
+                        offset: 0,
+                    })?;
+                }
+            }
+        }
+        for block in &self.f.blocks {
+            for inst in &block.insts {
+                self.inst(inst)?;
+            }
+            self.term(&block.term)?;
+        }
+        Ok(())
+    }
+
+    fn inst(&self, inst: &Inst) -> Result<(), String> {
+        match inst {
+            Inst::Copy { dst, src } | Inst::Unary { dst, src, .. } => {
+                self.op(*src, self.reg(*dst)?)
+            }
+            Inst::Binary { op, dst, a, b } => {
+                let w = self.reg(*dst)?;
+                self.op(*a, w)?;
+                match (op, b) {
+                    (BinOp::Shl | BinOp::ShrU | BinOp::ShrS, Operand::Reg(r)) => {
+                        self.reg(*r).map(|_| ())
+                    }
+                    (BinOp::Shl | BinOp::ShrU | BinOp::ShrS, Operand::Imm(_)) => Ok(()),
+                    _ => self.op(*b, w),
+                }
+            }
+            Inst::Cmp {
+                width, dst, a, b, ..
+            } => {
+                self.want(*dst, Width::W8)?;
+                self.op(*a, *width)?;
+                self.op(*b, *width)
+            }
+            Inst::Conv { op, dst, src } => {
+                let (from, to) = match op {
+                    Conv::Zext | Conv::Sext => (Width::W8, Width::W16),
+                    Conv::Trunc => (Width::W16, Width::W8),
+                };
+                self.want(*dst, to)?;
+                self.op(*src, from)
+            }
+            Inst::AddrOf { dst, addr } => {
+                self.want(*dst, Width::W16)?;
+                self.addr(addr)
+            }
+            Inst::Load { dst, addr, .. } => {
+                self.reg(*dst)?;
+                self.addr(addr)
+            }
+            Inst::Store {
+                width, addr, src, ..
+            } => {
+                self.op(*src, *width)?;
+                self.addr(addr)
+            }
+            Inst::MemCopy { dst, src, .. } => {
+                self.addr(dst)?;
+                self.addr(src)
+            }
+            Inst::MemSet { dst, .. } => self.addr(dst),
+            Inst::Call { func, args, dst } => {
+                let callee = self
+                    .m
+                    .fns
+                    .get(func.0)
+                    .ok_or_else(|| format!("no function {}", func.0))?;
+                if args.len() != callee.params.len() {
+                    return Err(format!("wrong argument count for `{}`", callee.name));
+                }
+                for (arg, param) in args.iter().zip(&callee.params) {
+                    match (arg, param) {
+                        (Arg::Value(o), Param::Reg(r)) => {
+                            self.op(*o, callee.vregs[r.0 as usize])?
+                        }
+                        (Arg::Value(o), Param::Scalar(_, w)) => self.op(*o, *w)?,
+                        (Arg::Mem(a), Param::Mem(_)) => self.addr(a)?,
+                        _ => return Err(format!("argument kind mismatch for `{}`", callee.name)),
+                    }
+                }
+                match (dst, callee.ret) {
+                    (None, _) => Ok(()),
+                    (Some(Dest::Reg(r)), Ret::Value(w)) => self.want(*r, w),
+                    (Some(Dest::Mem(a)), Ret::Mem(_)) => self.addr(a),
+                    _ => Err(format!("result kind mismatch for `{}`", callee.name)),
+                }
+            }
+        }
+    }
+
+    fn term(&self, term: &Term) -> Result<(), String> {
+        match term {
+            Term::Jump(b) => self.block(*b),
+            Term::Branch { cond, then, els } => {
+                self.op(*cond, Width::W8)?;
+                self.block(*then)?;
+                self.block(*els)
+            }
+            Term::Switch {
+                width,
+                value,
+                cases,
+                default,
+            } => {
+                self.op(*value, *width)?;
+                for (v, b) in cases {
+                    self.op(Operand::Imm(*v), *width)?;
+                    self.block(*b)?;
+                }
+                self.block(*default)
+            }
+            Term::Return(v) => match (v, self.f.ret) {
+                (None, Ret::Void) => Ok(()),
+                (Some(RetVal::Value(o)), Ret::Value(w)) => self.op(*o, w),
+                (Some(RetVal::Mem(a)), Ret::Mem(_)) => self.addr(a),
+                _ => Err("return does not match the function's result".into()),
+            },
+            Term::Trap(_) => Ok(()),
+        }
+    }
+}
+
+impl fmt::Display for Width {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(f, "{}", self.bits())
+    }
+}
+
+impl fmt::Display for Operand {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self {
+            Operand::Reg(r) => write!(f, "v{}", r.0),
+            Operand::Imm(v) => write!(f, "{v}"),
+        }
+    }
+}
+
+impl fmt::Display for Addr {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self.base {
+            Base::Global(g) => write!(f, "[g{}", g.0)?,
+            Base::Slot(s) => write!(f, "[s{}", s.0)?,
+            Base::Reg(r) => write!(f, "[v{}", r.0)?,
+        }
+        if self.offset != 0 {
+            write!(f, "+{}", self.offset)?;
+        }
+        write!(f, "]")
+    }
+}
+
+fn vol(volatile: bool) -> &'static str {
+    if volatile { " volatile" } else { "" }
+}
+
+impl fmt::Display for Inst {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self {
+            Inst::Copy { dst, src } => write!(f, "v{} = {src}", dst.0),
+            Inst::Unary { op, dst, src } => write!(f, "v{} = {op:?} {src}", dst.0),
+            Inst::Binary { op, dst, a, b } => write!(f, "v{} = {op:?} {a}, {b}", dst.0),
+            Inst::Cmp {
+                op,
+                width,
+                dst,
+                a,
+                b,
+            } => write!(f, "v{} = {op:?}.{width} {a}, {b}", dst.0),
+            Inst::Conv { op, dst, src } => write!(f, "v{} = {op:?} {src}", dst.0),
+            Inst::AddrOf { dst, addr } => write!(f, "v{} = &{addr}", dst.0),
+            Inst::Load {
+                dst,
+                addr,
+                volatile,
+            } => {
+                write!(f, "v{} = load{} {addr}", dst.0, vol(*volatile))
+            }
+            Inst::Store {
+                width,
+                addr,
+                src,
+                volatile,
+            } => write!(f, "store.{width}{} {addr}, {src}", vol(*volatile)),
+            Inst::MemCopy {
+                dst,
+                src,
+                len,
+                volatile,
+            } => write!(f, "copy{} {dst}, {src}, {len}", vol(*volatile)),
+            Inst::MemSet {
+                dst,
+                byte,
+                len,
+                volatile,
+            } => write!(f, "fill{} {dst}, {byte}, {len}", vol(*volatile)),
+            Inst::Call { func, args, dst } => {
+                match dst {
+                    Some(Dest::Reg(r)) => write!(f, "v{} = ", r.0)?,
+                    Some(Dest::Mem(a)) => write!(f, "{a} = ")?,
+                    None => {}
+                }
+                write!(f, "call f{}(", func.0)?;
+                for (i, arg) in args.iter().enumerate() {
+                    if i > 0 {
+                        write!(f, ", ")?;
+                    }
+                    match arg {
+                        Arg::Value(o) => write!(f, "{o}")?,
+                        Arg::Mem(a) => write!(f, "{a}")?,
+                    }
+                }
+                write!(f, ")")
+            }
+        }
+    }
+}
+
+impl fmt::Display for Term {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self {
+            Term::Jump(b) => write!(f, "jump b{}", b.0),
+            Term::Branch { cond, then, els } => write!(f, "branch {cond}, b{}, b{}", then.0, els.0),
+            Term::Switch {
+                width,
+                value,
+                cases,
+                default,
+            } => {
+                write!(f, "switch.{width} {value}")?;
+                for (v, b) in cases {
+                    write!(f, ", {v}: b{}", b.0)?;
+                }
+                write!(f, ", default: b{}", default.0)
+            }
+            Term::Return(None) => write!(f, "return"),
+            Term::Return(Some(RetVal::Value(o))) => write!(f, "return {o}"),
+            Term::Return(Some(RetVal::Mem(a))) => write!(f, "return {a}"),
+            Term::Trap(t) => write!(f, "trap {t:?}"),
+        }
+    }
+}
+
+impl fmt::Display for Function {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(f, "fn {}(", self.name)?;
+        for (i, p) in self.params.iter().enumerate() {
+            if i > 0 {
+                write!(f, ", ")?;
+            }
+            match p {
+                Param::Reg(r) => write!(f, "v{}", r.0)?,
+                Param::Scalar(s, w) => write!(f, "[s{}].{w}", s.0)?,
+                Param::Mem(s) => write!(f, "[s{}]", s.0)?,
+            }
+        }
+        write!(f, ")")?;
+        match self.ret {
+            Ret::Void => {}
+            Ret::Value(w) => write!(f, " -> {w}")?,
+            Ret::Mem(n) => write!(f, " -> [{n}]")?,
+        }
+        writeln!(f, " {{")?;
+        for (i, w) in self.vregs.iter().enumerate() {
+            write!(f, "{}v{i}:{w}", if i == 0 { "  regs " } else { " " })?;
+        }
+        if !self.vregs.is_empty() {
+            writeln!(f)?;
+        }
+        for (i, block) in self.blocks.iter().enumerate() {
+            writeln!(f, "b{i}:")?;
+            for inst in &block.insts {
+                writeln!(f, "  {inst}")?;
+            }
+            writeln!(f, "  {}", block.term)?;
+        }
+        writeln!(f, "}}")
+    }
+}
+
+impl fmt::Display for Module {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        for (i, g) in self.globals.iter().enumerate() {
+            write!(f, "g{i} {}: {} bytes", g.name, g.size)?;
+            if let Some(addr) = g.addr {
+                write!(f, " at {addr:#06X}")?;
+            }
+            if g.readonly {
+                write!(f, " readonly")?;
+            }
+            writeln!(f)?;
+        }
+        for func in &self.fns {
+            write!(f, "{func}")?;
+        }
+        Ok(())
+    }
+}

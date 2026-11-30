@@ -44,12 +44,17 @@ Sprocket: a C-style language and Rust toolchain (`sprk`) that compiles to origin
 - An untyped literal whose value is not constant (`c ? 1 : 2`, `1 << n`) takes the expected type, or is an error without one.
 - `= {}` zero-fills an array or struct (not one containing pointers or enums without a 0 variant). Otherwise initializer lists give every element or field.
 - `T name at(addr);` places a global in VRAM, cartridge RAM, OAM, IO or IE (not WRAM/HRAM). No initializer, not `const`, only types where every bit pattern is valid, no `&`. Every access to it is observable: one access per source access, in order, never removed.
+- Evaluation is left to right: operands, arguments, then an assignment's target before its value.
+- `x / 0` is all ones and `x % 0` is `x`. Signed division truncates toward zero. Shift amounts are read as unsigned; shifting by the width or more gives 0 (or all sign bits for signed `>>`).
+- Fixed-point `*` and `/` keep full precision, then round down (`*`) or toward zero (`/`), then wrap.
+- An out-of-bounds array index traps.
 
 ## Layout
 
 - `src/main.rs`: `sprk` CLI entry.
 - `src/lib.rs`: compiler library; one module per pipeline stage, plus `diag` (shared diagnostics).
 - Front end: `lexer` → `parser` builds the lossless `syntax` tree (all tokens and trivia; formatter and LSP use it) → `lower` turns it into the `ast` for sema. There is one parser; grammar changes touch `parser` and `lower`. The tree must always round-trip to the exact source, even for broken input.
+- `build` turns sema's `Program` plus the AST into the mid-level `ir`: per-function CFGs over 8- and 16-bit virtual registers (not SSA). Scalar locals are registers; aggregates and address-taken locals get static frame slots. `interp` runs the IR and is the reference for what compiled code must do, including the order of hardware accesses.
 - `load` reads the root file and its imports (paths relative to the importer) → `sema` checks all files together. Diagnostics carry a file index.
 - Imports bring in the imported file's `public` items, not transitively. A file's own items shadow imports; a name imported from two files is an error only when used.
 - `scripts/install-tools.sh`: installs `tools/rgbds` (reference assembler for encoder cross-checks) and `tools/mgba` (external emulator: `mgba-sdl.exe`/`mGBA.exe` on Windows, `mGBA.app` on macOS, `mgba.AppImage` on Linux).

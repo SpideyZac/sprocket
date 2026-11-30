@@ -3,7 +3,9 @@
 
 use std::path::Path;
 
-use sprk::{load, parser, sema};
+use sprk::interp::{Interp, Trace};
+use sprk::ir::{FnId, Param};
+use sprk::{build, load, parser, sema};
 
 const CORPUS: &[&str] = &[
     "struct Player { u8 x; u8 y; i8 vx; fix8_8 speed; u8 trail[4]; }
@@ -37,7 +39,10 @@ const CORPUS: &[&str] = &[
     "u8 f(bool c) { u8 x; if (c) { x = 1; } else { x = 2; } return x; }
      public u8 g() { u8 s[3] = \"ab\\n\"; return s[0] >> 2; }
      /* block */ // line
-     u8 h(u8* p) { return *p; }",
+     u8 h(u8* p) { return *p; }
+     u8 LCDC at(0xFF40);
+     u8 MAP[32][32] at(0x9800);
+     void k(u8 t) { LCDC |= 0x80; MAP[t][31 - t % 32] = LCDC; }",
 ];
 
 const INSERTS: &[&str] = &[

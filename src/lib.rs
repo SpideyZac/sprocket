@@ -1,5 +1,8 @@
 pub mod ast;
+pub mod build;
 pub mod diag;
+pub mod interp;
+pub mod ir;
 pub mod lexer;
 pub mod load;
 pub mod lower;
