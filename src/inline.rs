@@ -34,9 +34,15 @@ pub fn run(m: &mut Module, level: OptLevel, report: &mut Report) {
             for_calls(func, |g| sites[g] += 1);
         }
     }
+    let before = sites.clone();
     for f in bottom_up(m) {
         if live[f] {
             inline_into(m, f, level, &mut sites, report);
+        }
+    }
+    for (g, func) in m.fns.iter().enumerate() {
+        if before[g] > 0 && sites[g] == 0 {
+            report.note(&func.name, "left out: every call to it was inlined");
         }
     }
 }

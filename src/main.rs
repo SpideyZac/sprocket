@@ -4,12 +4,15 @@ mod window;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use sprk::codegen::{OptLevel, Options};
+use sprk::codegen::{OptLevel, Options, Rom};
+use sprk::ir::Module;
 use sprk::load::SourceFile;
 
 const USAGE: &str = "usage: sprk check <file.spk>
-       sprk build <file.spk> [-o <out.gb>] [-O0 | -O1 | -O2 | -Os | -Oz | -Ocycles] [--test-dump]
-       sprk run <file.spk | file.gb> [-O0 | -O1 | -O2 | -Os | -Oz | -Ocycles]";
+       sprk build <file.spk> [-o <out.gb>] [-O<level>] [--report] [--test-dump]
+       sprk run <file.spk | file.gb> [-O<level>]
+       sprk size <file.spk> [-O<level>]
+levels: -O0 (default), -O1, -O2, -Os, -Oz, -Ocycles";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -20,6 +23,7 @@ fn main() -> ExitCode {
         },
         [cmd, path, rest @ ..] if cmd == "build" => build(path, rest),
         [cmd, path, rest @ ..] if cmd == "run" => run(path, rest),
+        [cmd, path, rest @ ..] if cmd == "size" => size(path, rest),
         _ => usage(),
     }
 }
@@ -57,12 +61,13 @@ fn check(path: &str) -> Option<(Vec<SourceFile>, sprk::sema::Program)> {
     }
 }
 
-/// Checks and compiles a program to ROM bytes, printing any errors.
-fn compile(path: &str, opts: &Options) -> Option<Vec<u8>> {
+/// Checks and compiles a program, printing any errors. Also returns the IR and the files, for
+/// reports.
+fn compile(path: &str, opts: &Options) -> Option<(Rom, Module, Vec<SourceFile>)> {
     let (files, program) = check(path)?;
     let module = sprk::build::build(&files, &program);
     match sprk::codegen::compile(&module, opts) {
-        Ok(rom) => Some(rom.bytes),
+        Ok(rom) => Some((rom, module, files)),
         Err(msg) => {
             eprintln!("error: {msg}");
             None
@@ -81,6 +86,7 @@ fn opt_flag(arg: &str, opts: &mut Options) -> bool {
 fn build(path: &str, rest: &[String]) -> ExitCode {
     let mut out = PathBuf::from(path).with_extension("gb");
     let mut opts = Options::default();
+    let mut report = false;
     let mut i = 0;
     while i < rest.len() {
         match rest[i].as_str() {
@@ -89,21 +95,48 @@ fn build(path: &str, rest: &[String]) -> ExitCode {
                 i += 1;
             }
             "--test-dump" => opts.test_dump = true,
+            "--report" => report = true,
             arg if opt_flag(arg, &mut opts) => {}
             _ => return usage(),
         }
         i += 1;
     }
-    let Some(rom) = compile(path, &opts) else {
+    let Some((rom, _, _)) = compile(path, &opts) else {
         return ExitCode::FAILURE;
     };
-    match std::fs::write(&out, rom) {
+    if report {
+        if opts.opt == OptLevel::O0 {
+            println!("-O0 optimizes nothing");
+        } else if rom.report.notes.is_empty() {
+            println!("the optimizer found nothing to report");
+        } else {
+            print!("{}", rom.report);
+        }
+    }
+    match std::fs::write(&out, rom.bytes) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             eprintln!("error: cannot write {}: {err}", out.display());
             ExitCode::FAILURE
         }
     }
+}
+
+/// Prints where a program's ROM and RAM go.
+fn size(path: &str, rest: &[String]) -> ExitCode {
+    let mut opts = Options::default();
+    if !rest.iter().all(|a| opt_flag(a, &mut opts)) {
+        return usage();
+    }
+    let Some((rom, module, files)) = compile(path, &opts) else {
+        return ExitCode::FAILURE;
+    };
+    let names: Vec<String> = files
+        .iter()
+        .map(|f| f.path.display().to_string().replace('\\', "/"))
+        .collect();
+    print!("{}", rom.usage.table(&module, &names));
+    ExitCode::SUCCESS
 }
 
 /// Runs a ROM, or a program compiled on the fly, in the built-in emulator.
@@ -123,7 +156,7 @@ fn run(path: &str, rest: &[String]) -> ExitCode {
         }
     } else {
         match compile(path, &opts) {
-            Some(rom) => rom,
+            Some((rom, _, _)) => rom.bytes,
             None => return ExitCode::FAILURE,
         }
     };

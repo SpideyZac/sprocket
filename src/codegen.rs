@@ -32,6 +32,32 @@ pub struct Rom {
     pub globals: Vec<u16>,
     /// What the optimizer did.
     pub report: Report,
+    pub usage: Usage,
+}
+
+/// Where the ROM and RAM go.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Usage {
+    /// Bytes of ROM in use, from address 0: the header, code, and data.
+    pub rom: u32,
+    /// The startup code with the interrupt entries, the runtime routines, and the sequences
+    /// `-Oz` shares between functions.
+    pub startup: u32,
+    pub runtime: u32,
+    pub shared: u32,
+    /// Per function: bytes of code, 0 for functions left out because nothing calls them.
+    pub code: Vec<u32>,
+    /// Per global: bytes of ROM for read-only data and initial values.
+    pub data: Vec<u32>,
+    /// Per function: bytes of frame in work RAM and in high RAM.
+    pub frames: Vec<(u32, u32)>,
+    /// Work RAM for globals, for frames (overlapping where functions never run together), and
+    /// at most for the stack.
+    pub ram_globals: u32,
+    pub ram_frames: u32,
+    pub stack: u32,
+    /// High RAM in use for variables, out of [`HRAM_FREE`].
+    pub hram: u32,
 }
 
 const WRAM: u16 = 0xC000;
@@ -148,6 +174,8 @@ struct Gen<'m> {
     in_handler: Vec<bool>,
     /// The program uses `oam_dma`, so the DMA routine and the interrupt shadow exist.
     uses_dma: bool,
+    /// Subroutines `-Oz` made of repeated code.
+    outlined: Vec<Label>,
 }
 
 /// Where a register lives, with frame offsets resolved to addresses.
@@ -250,6 +278,46 @@ fn block_order(f: &ir::Function) -> Vec<usize> {
             .find(|&s| !placed[s]);
     }
     order
+}
+
+/// Which globals live functions use, and the data those refer to in turn. Every global in RAM
+/// counts as used.
+fn used_globals(m: &ir::Module, live: &[bool]) -> Vec<bool> {
+    let mut used: Vec<bool> = m.globals.iter().map(|g| !g.readonly).collect();
+    let mut mark = |a: &Addr| {
+        if let Base::Global(g) = a.base {
+            used[g.0] = true;
+        }
+    };
+    for func in m.fns.iter().zip(live).filter(|(_, l)| **l).map(|(f, _)| f) {
+        for block in &func.blocks {
+            for inst in &block.insts {
+                let mut inst = inst.clone();
+                for a in inst.addrs_mut() {
+                    mark(a);
+                }
+                if let Inst::OamDma(g) = inst {
+                    mark(&Addr {
+                        base: Base::Global(g),
+                        offset: 0,
+                    });
+                }
+            }
+            if let Term::Return(Some(RetVal::Mem(a))) = &block.term {
+                mark(a);
+            }
+        }
+    }
+    let mut work: Vec<usize> = (0..m.globals.len()).filter(|&g| used[g]).collect();
+    while let Some(g) = work.pop() {
+        for &(_, target, _) in m.globals[g].init.iter().flat_map(|d| &d.relocs) {
+            if !used[target.0] {
+                used[target.0] = true;
+                work.push(target.0);
+            }
+        }
+    }
+    used
 }
 
 /// Which functions can run: `main`, the interrupt handlers, and what they call.
@@ -459,6 +527,15 @@ pub fn compile(m: &ir::Module, opts: &Options) -> Result<Rom, String> {
         OptLevel::O0 => vec![true; m.fns.len()],
         _ => reachable(m, main),
     };
+    // Read-only data that nothing left refers to stays out of the ROM.
+    if opts.opt != OptLevel::O0 {
+        let used = used_globals(m, &live);
+        for (at, (g, used)) in global_at.iter_mut().zip(m.globals.iter().zip(used)) {
+            if g.readonly && g.addr.is_none() && !used {
+                *at = Word::Abs(0);
+            }
+        }
+    }
     let allocs: Vec<regalloc::Alloc> = m
         .fns
         .iter()
@@ -642,6 +719,7 @@ pub fn compile(m: &ir::Module, opts: &Options) -> Result<Rom, String> {
         saves_scratch: false,
         in_handler,
         uses_dma,
+        outlined: Vec::new(),
     };
     let image_label = g.label();
     let hram_label = g.label();
@@ -656,6 +734,25 @@ pub fn compile(m: &ir::Module, opts: &Options) -> Result<Rom, String> {
             g.function(f);
         }
     }
+    if g.optimize {
+        g.items = crate::peephole::run(std::mem::take(&mut g.items));
+    }
+    if opts.opt == OptLevel::Oz {
+        let first = live.iter().position(|&l| l).map(|f| g.fn_labels[f]);
+        let from = g
+            .items
+            .iter()
+            .position(|i| matches!(i, Item::Label(l) if Some(*l) == first))
+            .unwrap_or(g.items.len());
+        let (subroutines, labels) = crate::outline::run(&mut g.items, from, &mut g.next_label);
+        g.items.extend(subroutines);
+        g.outlined = labels;
+    }
+    // Return addresses on the stack: one per call from the startup code down the deepest call
+    // chain, plus one for a runtime routine (or a shared sequence) called at the bottom. A
+    // handler can add its own chain on top at any point.
+    let save_at = frames_end;
+    let handler_stack = g.handlers(save_at as u16);
     for (i, global) in m.globals.iter().enumerate() {
         if let (None, true, Word::Label(l, _)) = (global.addr, global.readonly, g.global_at[i]) {
             g.items.push(Item::Label(l));
@@ -674,14 +771,6 @@ pub fn compile(m: &ir::Module, opts: &Options) -> Result<Rom, String> {
             at = addr + u32::from(global.size);
         }
     }
-    if g.optimize {
-        g.items = crate::peephole::run(std::mem::take(&mut g.items));
-    }
-    // Return addresses on the stack: one per call from the startup code down the deepest call
-    // chain, plus one for a runtime routine called at the bottom. A handler can add its own
-    // chain on top at any point.
-    let save_at = frames_end;
-    let handler_stack = g.handlers(save_at as u16);
     let save_end = if g.saves_scratch {
         save_at + u32::from(SCRATCH_LEN)
     } else {
@@ -696,6 +785,82 @@ pub fn compile(m: &ir::Module, opts: &Options) -> Result<Rom, String> {
         ));
     }
     let (bytes, addrs) = g.link(opts)?;
+    let mut usage = Usage {
+        rom: u32::from(addrs[&hram_label.0]) + (hram_frames - hram_start),
+        code: vec![0; m.fns.len()],
+        data: m
+            .globals
+            .iter()
+            .zip(&g.global_at)
+            .map(|(global, at)| {
+                let in_rom = match global.addr {
+                    Some(_) => false,
+                    // Left out read-only data has no label.
+                    None if global.readonly => matches!(at, Word::Label(..)),
+                    None => true,
+                };
+                if in_rom { u32::from(global.size) } else { 0 }
+            })
+            .collect(),
+        frames: (0..m.fns.len())
+            .map(|f| {
+                if live[f] {
+                    (sizes[f], hram_sizes[f])
+                } else {
+                    (0, 0)
+                }
+            })
+            .collect(),
+        ram_globals: globals_end - u32::from(WRAM),
+        ram_frames: save_end - globals_end,
+        stack,
+        hram: hram_end - hram_start,
+        ..Usage::default()
+    };
+    // Code runs from the startup to the runtime routines, each function, the shared sequences
+    // of `-Oz`, and the interrupt entries.
+    #[derive(Clone, Copy)]
+    enum Part {
+        Runtime,
+        Function(usize),
+        Shared,
+        Entry,
+    }
+    let mut starts: Vec<(u16, Part)> = vec![(addrs[&g.rt.memcpy.0], Part::Runtime)];
+    starts.extend(
+        (0..m.fns.len())
+            .filter(|&f| live[f])
+            .map(|f| (addrs[&g.fn_labels[f].0], Part::Function(f))),
+    );
+    starts.extend(g.outlined.iter().map(|l| (addrs[&l.0], Part::Shared)));
+    starts.extend(
+        g.vectors
+            .iter()
+            .flatten()
+            .map(|l| (addrs[&l.0], Part::Entry)),
+    );
+    starts.sort_by_key(|s| s.0);
+    // Read-only data and then the RAM images follow the code.
+    let code_end = g
+        .global_at
+        .iter()
+        .filter_map(|w| match *w {
+            Word::Label(l, _) => Some(u32::from(addrs[&l.0])),
+            Word::Abs(_) => None,
+        })
+        .chain([u32::from(addrs[&image_label.0])])
+        .min()
+        .expect("the RAM image follows the code");
+    usage.startup = u32::from(starts[0].0) - CODE_START as u32;
+    for (i, &(at, part)) in starts.iter().enumerate() {
+        let len = starts.get(i + 1).map_or(code_end, |s| u32::from(s.0)) - u32::from(at);
+        match part {
+            Part::Runtime => usage.runtime += len,
+            Part::Function(f) => usage.code[f] = len,
+            Part::Shared => usage.shared += len,
+            Part::Entry => usage.startup += len,
+        }
+    }
     let globals = g
         .global_at
         .iter()
@@ -708,6 +873,7 @@ pub fn compile(m: &ir::Module, opts: &Options) -> Result<Rom, String> {
         bytes,
         globals,
         report,
+        usage,
     })
 }
 
@@ -1047,6 +1213,7 @@ impl Gen<'_> {
         ]
         .iter()
         .chain(&self.fn_labels)
+        .chain(&self.outlined)
         .map(|l| l.0)
         .collect();
         let mut regions: HashMap<u32, Region> = HashMap::new();
@@ -2142,6 +2309,102 @@ impl Gen<'_> {
     }
 }
 
+impl Usage {
+    /// A readable summary: totals, then each module, function, and global. `files` names the
+    /// module's source files.
+    pub fn table(&self, m: &ir::Module, files: &[String]) -> String {
+        use std::fmt::Write;
+        let code: u32 = self.code.iter().sum();
+        let data: u32 = self.data.iter().sum();
+        let side_by_side: u32 = self.frames.iter().map(|(w, h)| w + h).sum();
+        let mut out = String::new();
+        let _ = writeln!(
+            out,
+            "ROM       {:>5} of {ROM_END} bytes: {CODE_START} header, {} startup, {} runtime, {code} code, {} shared, {data} data",
+            self.rom, self.startup, self.runtime, self.shared
+        );
+        let ram = self.ram_globals + self.ram_frames + self.stack;
+        let _ = writeln!(
+            out,
+            "RAM       {ram:>5} of {} bytes: {} globals, {} frames ({side_by_side} if none overlapped), {} stack",
+            WRAM_END - u32::from(WRAM),
+            self.ram_globals,
+            self.ram_frames,
+            self.stack
+        );
+        let _ = writeln!(
+            out,
+            "High RAM  {:>5} of {HRAM_FREE} bytes for variables",
+            self.hram
+        );
+        let mut modules: Vec<(u32, u32, u32)> = vec![(0, 0, 0); files.len()];
+        for (f, func) in m.fns.iter().enumerate() {
+            modules[func.file].0 += self.code[f];
+        }
+        for (g, global) in m.globals.iter().enumerate() {
+            modules[global.file].1 += self.data[g];
+            if global.addr.is_none() && !global.readonly {
+                modules[global.file].2 += u32::from(global.size);
+            }
+        }
+        let _ = writeln!(
+            out,
+            "\n{:<24} {:>6} {:>6} {:>8}",
+            "Module", "Code", "Data", "Globals"
+        );
+        for (name, (c, d, r)) in files.iter().zip(&modules) {
+            if c + d + r > 0 {
+                let _ = writeln!(out, "{name:<24} {c:>6} {d:>6} {r:>8}");
+            }
+        }
+        let mut fns: Vec<usize> = (0..m.fns.len()).filter(|&f| self.code[f] > 0).collect();
+        fns.sort_by_key(|&f| (std::cmp::Reverse(self.code[f]), f));
+        let _ = writeln!(
+            out,
+            "\n{:<24} {:<20} {:>6} {:>6}",
+            "Function", "Module", "Code", "Frame"
+        );
+        for f in fns {
+            let (w, h) = self.frames[f];
+            let frame = if h > 0 {
+                format!("{w}+{h}h")
+            } else {
+                w.to_string()
+            };
+            let _ = writeln!(
+                out,
+                "{:<24} {:<20} {:>6} {frame:>6}",
+                m.fns[f].name, files[m.fns[f].file], self.code[f]
+            );
+        }
+        let mut globals: Vec<usize> = (0..m.globals.len())
+            .filter(|&g| {
+                let global = &m.globals[g];
+                let ram = global.addr.is_none() && !global.readonly;
+                !global.name.starts_with('.') && (ram || self.data[g] > 0)
+            })
+            .collect();
+        globals.sort_by_key(|&g| (std::cmp::Reverse(m.globals[g].size), g));
+        if !globals.is_empty() {
+            let _ = writeln!(
+                out,
+                "\n{:<24} {:<20} {:>6} {:>6}",
+                "Global", "Module", "RAM", "ROM"
+            );
+            for g in globals {
+                let global = &m.globals[g];
+                let ram = if global.readonly { 0 } else { global.size };
+                let _ = writeln!(
+                    out,
+                    "{:<24} {:<20} {ram:>6} {:>6}",
+                    global.name, files[global.file], self.data[g]
+                );
+            }
+        }
+        out
+    }
+}
+
 /// Written last by the test exit, so a reader knows the dump is complete.
 pub const DUMP_MARKER: [u8; 4] = *b"SPRK";
 
@@ -2205,6 +2468,68 @@ mod tests {
 
     fn error(src: &str) -> String {
         compile_src(src).err().expect("an error")
+    }
+
+    #[test]
+    fn usage_adds_up_and_unused_data_stays_out() {
+        let src = "const u8 USED[3] = {1, 2, 3};
+            const u8 UNUSED[50] = {};
+            u8 counter;
+            u8 twice(u8 v) { return v * 2; }
+            void main() { counter = twice(USED[counter % 3]); }";
+        let (files, _) = load_mem(&[("main.spk", src)]);
+        let (program, _) = crate::sema::check(&files);
+        let module = crate::build::build(&files, &program);
+        for opt in OptLevel::ALL {
+            let rom = compile(
+                &module,
+                &Options {
+                    opt,
+                    ..Options::default()
+                },
+            )
+            .unwrap();
+            let u = &rom.usage;
+            let code: u32 = u.code.iter().sum();
+            let data: u32 = u.data.iter().sum();
+            assert_eq!(
+                u.rom,
+                CODE_START as u32 + u.startup + u.runtime + code + u.shared + data,
+                "{opt:?}"
+            );
+            let unused = u.data[module.global_named("UNUSED").unwrap().0];
+            assert_eq!(unused, if opt == OptLevel::O0 { 50 } else { 0 }, "{opt:?}");
+            let table = u.table(&module, &["main.spk".to_string()]);
+            assert!(table.contains("main.spk"), "{table}");
+            assert!(table.lines().any(|l| l.starts_with("counter ")), "{table}");
+        }
+    }
+
+    #[test]
+    fn oz_shares_repeated_code() {
+        let src = "u8 a; u8 b; u16 w;
+            void one() { a += b; w += a; b ^= 3; }
+            void two() { a += b; w += a; b ^= 5; }
+            void three() { a += b; w += a; b ^= 7; }
+            void main() { one(); two(); three(); }";
+        let (files, _) = load_mem(&[("main.spk", src)]);
+        let (program, _) = crate::sema::check(&files);
+        let module = crate::build::build(&files, &program);
+        let size = |opt| {
+            let rom = compile(
+                &module,
+                &Options {
+                    opt,
+                    ..Options::default()
+                },
+            )
+            .unwrap();
+            (rom.usage.rom, rom.usage.shared)
+        };
+        let (os, none) = size(OptLevel::Os);
+        let (oz, shared) = size(OptLevel::Oz);
+        assert_eq!(none, 0);
+        assert!(shared > 0 && oz < os, "{oz} {os}");
     }
 
     #[test]

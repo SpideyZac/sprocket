@@ -284,6 +284,8 @@ pub struct Function {
     /// The interrupt this function handles. Handlers run with interrupts off.
     pub interrupt: Option<Interrupt>,
     pub hints: FnHints,
+    /// The source file it comes from.
+    pub file: usize,
 }
 
 /// Renumbering for copying code between functions: registers, slots, and blocks.
@@ -677,6 +679,8 @@ pub struct Global {
     pub dma_source: bool,
     /// `fast_ram`: it lives in high RAM.
     pub fast: bool,
+    /// The source file it comes from.
+    pub file: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

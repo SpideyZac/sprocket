@@ -24,7 +24,8 @@
 <table>
   <tr><th>Command</th><th>What it does</th></tr>
   <tr><td><code>sprk check file.spk</code></td><td>Type-checks a program and its imports, with no code generation.</td></tr>
-  <tr><td><code>sprk build file.spk [-o out.gb] [-O<i>level</i>]</code></td><td>Compiles to a 32 KiB ROM, by default next to the source as <code>file.gb</code>.</td></tr>
+  <tr><td><code>sprk build file.spk [-o out.gb] [-O<i>level</i>] [--report]</code></td><td>Compiles to a 32 KiB ROM, by default next to the source as <code>file.gb</code>. <code>--report</code> prints what the optimizer did and, where it held back, why.</td></tr>
+  <tr><td><code>sprk size file.spk [-O<i>level</i>]</code></td><td>Shows where the ROM and RAM go: totals, then each module, function, and global.</td></tr>
   <tr><td><code>sprk run file.spk [-O<i>level</i>]</code></td><td>Compiles and plays the program in the built-in emulator.</td></tr>
   <tr><td><code>sprk run game.gb</code></td><td>Plays any DMG ROM that uses no memory bank controller, MBC1, or MBC5.</td></tr>
 </table>
@@ -32,9 +33,14 @@
 <h2>Optimization levels</h2>
 <ul>
   <li><code>-O0</code> (the default) gives every value its own RAM bytes and calls runtime routines for multiplication, division, and variable shifts. It is simple and slow.</li>
-  <li><code>-O1</code> folds constants, turns multiplication and division by powers of two into shifts, removes dead code, keeps values in CPU registers, overlays the RAM of functions that never run together, lays blocks out for fallthrough, and runs a peephole pass.</li>
+  <li><code>-O1</code> folds constants, turns multiplication and division by powers of two into shifts, removes dead code and unused constant data, keeps values in CPU registers, overlays the RAM of functions that never run together, lays blocks out for fallthrough, and runs a peephole pass.</li>
+  <li><code>-O2</code> adds the full pipeline, for speed: inlining weighed by a cost model, value ranges (array bounds checks proven unneeded go, 16-bit values that never pass 255 become bytes), loop unrolling, moving invariant work out of loops, counters that count down to <code>dec</code> and <code>jr nz</code>, multiplications by constants as shifts and adds, and the busiest globals and frames in high RAM.</li>
+  <li><code>-Os</code> runs the same pipeline but inlines only where code does not grow, and does not unroll or copy loop tests.</li>
+  <li><code>-Oz</code> is <code>-Os</code> that also takes slower code for smaller: instruction sequences repeated across the program become shared subroutines, each copy a call.</li>
+  <li><code>-Ocycles</code> spends more ROM than <code>-O2</code> to save cycles: larger inlining and unrolling limits.</li>
 </ul>
-<p>Optimizations never change what a program does. The test suite runs random programs at both levels in two emulators and compares them with a reference interpreter.</p>
+<p>The attributes <code>optimize(size)</code>, <code>optimize(speed)</code>, <code>hot</code>, <code>cold</code>, <code>inline</code>, and <code>noinline</code> adjust these choices for one function (see the language guide).</p>
+<p>Optimizations never change what a program does. The test suite runs random programs at every level in two emulators and compares them with a reference interpreter.</p>
 
 <h2>The built-in emulator</h2>
 <p><code>sprk run</code> opens a window at four times the Game Boy's 160&times;144 screen and runs at the hardware's 59.7 frames per second, with sound on the default audio output. With no audio device it runs silently.</p>

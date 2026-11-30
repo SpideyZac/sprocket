@@ -16,6 +16,7 @@ pub mod loops;
 pub mod lower;
 pub mod narrow;
 pub mod opt;
+pub mod outline;
 pub mod parser;
 pub mod peephole;
 pub mod png;

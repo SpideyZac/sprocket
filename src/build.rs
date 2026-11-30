@@ -42,6 +42,7 @@ pub fn build(files: &[SourceFile], program: &Program) -> Module {
             readonly: g.is_const,
             dma_source: g.dma_source,
             fast: g.fast,
+            file: g.file,
         });
     }
     let fns = decls
@@ -128,7 +129,8 @@ impl Builder<'_> {
         }
     }
 
-    fn rom_data(&mut self, data: Data) -> GlobalId {
+    /// Read-only data, shared by every file that needs the same bytes; `file` is the first.
+    fn rom_data(&mut self, data: Data, file: usize) -> GlobalId {
         if let Some(&g) = self.rom.get(&data) {
             return g;
         }
@@ -141,6 +143,7 @@ impl Builder<'_> {
             readonly: true,
             dma_source: false,
             fast: false,
+            file,
         });
         self.rom.insert(data, g);
         g
@@ -288,6 +291,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
             blocks,
             interrupt: info.interrupt,
             hints: info.hints,
+            file: self.file,
         }
     }
 
@@ -490,7 +494,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                 let mut data = Data::default();
                 self.b.encode(&info.ty, c, &mut data);
                 Addr {
-                    base: Base::Global(self.b.rom_data(data)),
+                    base: Base::Global(self.b.rom_data(data, self.file)),
                     offset: 0,
                 }
             }
@@ -1016,7 +1020,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                 if let Some(c) = &self.info(e).value {
                     let mut data = Data::default();
                     self.b.encode(&ty, c, &mut data);
-                    let g = self.b.rom_data(data);
+                    let g = self.b.rom_data(data, self.file);
                     let addr = Addr {
                         base: Base::Global(g),
                         offset: 0,

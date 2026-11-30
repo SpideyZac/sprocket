@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum R8 {
     B,
     C,
@@ -15,7 +15,7 @@ pub enum R8 {
     A,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum R16 {
     Bc,
     De,
@@ -24,7 +24,7 @@ pub enum R16 {
 }
 
 /// Register pairs for `push` and `pop`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Stk {
     Bc,
     De,
@@ -33,7 +33,7 @@ pub enum Stk {
 }
 
 /// Indirect operands of `ld a, [..]` and `ld [..], a`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Ind {
     Bc,
     De,
@@ -41,7 +41,7 @@ pub enum Ind {
     HlDec,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Cond {
     Nz,
     Z,
@@ -49,7 +49,7 @@ pub enum Cond {
     C,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Alu {
     Add,
     Adc,
@@ -62,7 +62,7 @@ pub enum Alu {
 }
 
 /// `0xCB`-prefixed rotates and shifts.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Rot {
     Rlc,
     Rrc,
@@ -79,13 +79,13 @@ pub enum Rot {
 pub struct Label(pub u32);
 
 /// A 16-bit operand: a number, or a label plus an offset.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Word {
     Abs(u16),
     Label(Label, u16),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Op {
     Nop,
     Stop,
