@@ -114,8 +114,7 @@ fn normalize(path: &Path) -> PathBuf {
 }
 
 /// Loads in-memory files; the first is the root.
-#[cfg(test)]
-pub(crate) fn load_mem(files: &[(&str, &str)]) -> (Vec<SourceFile>, Vec<FileDiagnostic>) {
+pub fn load_mem(files: &[(&str, &str)]) -> (Vec<SourceFile>, Vec<FileDiagnostic>) {
     let map: std::collections::HashMap<PathBuf, String> = files
         .iter()
         .map(|(p, s)| (normalize(Path::new(p)), s.to_string()))

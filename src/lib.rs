@@ -1,5 +1,6 @@
 pub mod ast;
 pub mod build;
+pub mod codegen;
 pub mod diag;
 pub mod escape;
 pub mod interp;

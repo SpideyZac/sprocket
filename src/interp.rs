@@ -24,6 +24,13 @@ pub struct Trace {
     values: HashMap<u16, u8>,
 }
 
+impl Trace {
+    /// The last value written to each hardware address.
+    pub fn written(&self) -> &HashMap<u16, u8> {
+        &self.values
+    }
+}
+
 impl Io for Trace {
     fn read(&mut self, addr: u16) -> u8 {
         let v = self.values.get(&addr).copied().unwrap_or(0);
@@ -97,7 +104,11 @@ impl<'m, I: Io> Interp<'m, I> {
         }
         let frames_at = u32::from(ram);
         let mut frames = Vec::new();
-        for (f, base) in module.fns.iter().zip(frame_offsets(module)) {
+        for (f, base) in module
+            .fns
+            .iter()
+            .zip(module.frame_offsets(|f| module.fns[f].slots.iter().map(|&s| u32::from(s)).sum()))
+        {
             let mut at = frames_at + base;
             let mut slots = Vec::new();
             for &size in &f.slots {
@@ -376,52 +387,6 @@ impl<'m, I: Io> Interp<'m, I> {
             block = &f.blocks[next.0 as usize];
         }
     }
-}
-
-/// Each function's frame offset. Frames overlap unless one function can be active while the
-/// other is (a call path joins them), as the compiler lays them out.
-fn frame_offsets(module: &Module) -> Vec<u32> {
-    let n = module.fns.len();
-    let mut callers = vec![Vec::new(); n];
-    for (i, f) in module.fns.iter().enumerate() {
-        for block in &f.blocks {
-            for inst in &block.insts {
-                if let Inst::Call { func, .. } = inst
-                    && !callers[func.0].contains(&i)
-                {
-                    callers[func.0].push(i);
-                }
-            }
-        }
-    }
-    let size = |f: usize| -> u32 { module.fns[f].slots.iter().map(|&s| u32::from(s)).sum() };
-    let mut offsets: Vec<Option<u32>> = vec![None; n];
-    for root in 0..n {
-        let mut stack = vec![root];
-        while let Some(&f) = stack.last() {
-            assert!(stack.len() <= n, "sema rejects recursive calls");
-            if offsets[f].is_some() {
-                stack.pop();
-                continue;
-            }
-            match callers[f].iter().find(|&&c| offsets[c].is_none()) {
-                Some(&c) => stack.push(c),
-                None => {
-                    let base = callers[f]
-                        .iter()
-                        .map(|&c| offsets[c].expect("placed above") + size(c))
-                        .max()
-                        .unwrap_or(0);
-                    offsets[f] = Some(base);
-                    stack.pop();
-                }
-            }
-        }
-    }
-    offsets
-        .into_iter()
-        .map(|o| o.expect("every function placed"))
-        .collect()
 }
 
 /// Sign-extends a value of width `w`.

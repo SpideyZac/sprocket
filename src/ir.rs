@@ -303,6 +303,89 @@ impl Module {
             .map(GlobalId)
     }
 
+    /// For each function, the functions that call it.
+    pub fn callers(&self) -> Vec<Vec<usize>> {
+        let mut callers = vec![Vec::new(); self.fns.len()];
+        for (i, f) in self.fns.iter().enumerate() {
+            for block in &f.blocks {
+                for inst in &block.insts {
+                    if let Inst::Call { func, .. } = inst
+                        && !callers[func.0].contains(&i)
+                    {
+                        callers[func.0].push(i);
+                    }
+                }
+            }
+        }
+        callers
+    }
+
+    /// Each function's frame offset, given each frame's size. Two frames overlap unless a call
+    /// path joins their functions, so they can never be active at once. Calls must not recurse.
+    pub fn frame_offsets(&self, size: impl Fn(usize) -> u32) -> Vec<u32> {
+        let n = self.fns.len();
+        let callers = self.callers();
+        let mut offsets: Vec<Option<u32>> = vec![None; n];
+        for root in 0..n {
+            let mut stack = vec![root];
+            while let Some(&f) = stack.last() {
+                assert!(stack.len() <= n, "calls must not recurse");
+                if offsets[f].is_some() {
+                    stack.pop();
+                    continue;
+                }
+                match callers[f].iter().find(|&&c| offsets[c].is_none()) {
+                    Some(&c) => stack.push(c),
+                    None => {
+                        let base = callers[f]
+                            .iter()
+                            .map(|&c| offsets[c].expect("placed above") + size(c))
+                            .max()
+                            .unwrap_or(0);
+                        offsets[f] = Some(base);
+                        stack.pop();
+                    }
+                }
+            }
+        }
+        offsets
+            .into_iter()
+            .map(|o| o.expect("every function placed"))
+            .collect()
+    }
+
+    /// The longest chain of calls starting at `f`, counting `f`.
+    pub fn call_depth(&self, f: usize) -> u32 {
+        let mut depth: Vec<Option<u32>> = vec![None; self.fns.len()];
+        let mut stack = vec![f];
+        while let Some(&g) = stack.last() {
+            assert!(stack.len() <= self.fns.len(), "calls must not recurse");
+            let callees: Vec<usize> = self.fns[g]
+                .blocks
+                .iter()
+                .flat_map(|b| &b.insts)
+                .filter_map(|i| match i {
+                    Inst::Call { func, .. } => Some(func.0),
+                    _ => None,
+                })
+                .collect();
+            match callees.iter().find(|&&c| depth[c].is_none()) {
+                Some(&c) => stack.push(c),
+                None => {
+                    depth[g] = Some(
+                        1 + callees
+                            .iter()
+                            .map(|&c| depth[c].expect("done"))
+                            .max()
+                            .unwrap_or(0),
+                    );
+                    stack.pop();
+                }
+            }
+        }
+        depth[f].expect("computed above")
+    }
+
     /// Checks that every operand has the width its instruction needs and every target exists.
     pub fn verify(&self) -> Result<(), String> {
         for f in &self.fns {
