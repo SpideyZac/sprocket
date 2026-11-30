@@ -86,9 +86,10 @@ install_mgba() {
   mv "$dir.partial" "$dir"
 }
 
-# Accuracy test ROMs for the built-in emulator: Blargg's CPU, timing, and sound tests and dmg-acid2.
+# Test files: Blargg's CPU, timing, and sound test ROMs, dmg-acid2, and hUGETracker sample songs
+# from every format version.
 # Bump TEST_ROMS when the set changes, so existing installs pick up the new ones.
-TEST_ROMS=2
+TEST_ROMS=3
 install_test_roms() {
   local dir="$tools/test-roms"
   [ "$(cat "$dir/version" 2>/dev/null)" = "$TEST_ROMS" ] && { echo "test ROMs already installed"; return; }
@@ -126,6 +127,14 @@ install_test_roms() {
   download "$snd/10-wave%20trigger%20while%20on.gb" fa63c8ed7473411e54285d318e33bf23ff6d637ed2caa7555ddeaf80578e3279 "$d/dmg_sound_10.gb"
   download "$snd/11-regs%20after%20power.gb" d27dab46e8b881028723f1975328572d38e25d295289b974cd698916a0be5dab "$d/dmg_sound_11.gb"
   download "$snd/12-wave%20write%20while%20on.gb" 2efbecd2c6d40928d44f45da4f634626bcd2790165b3949aedfe377c73913774 "$d/dmg_sound_12.gb"
+  local songs="https://raw.githubusercontent.com/SuperDisk/hUGETracker/3fedced393807bdc5d818fd39be59f6de0e84b60/sample-songs"
+  download "$songs/Jester%20-%20FishNChips.uge" 8036d144c5292c34eb14c44f07c5a03f0aa95b804a954062f556c78b05a0128d "$d/song_v1.uge"
+  download "$songs/Junichi%20Masuda%20-%20Wild%20Pokemon%20Appear.uge" 1648ee757345b6a884ae6acfa7350127031adee8a36fdc3a4c1ae25be546991f "$d/song_v1_volume.uge"
+  download "$songs/SVL%20-%20UwU.uge" a4882f0c2b5793d748f1b82ff8a89f8d43ca9ec9a995f95d5d644382cc1e10e8 "$d/song_v3.uge"
+  download "$songs/Arachno%20-%20A%20Sad%20Touch.uge" a94e95827cbd5c86bdf23e60f0bd816de96e9692ead8c8efe9d92412800c1247 "$d/song_v4.uge"
+  download "$songs/Coffee%20Bat%20-%20Blue%20Ocean.uge" 15af09243d2603efe06f1e573415421bd56428d7ac391f2bb252b11d7cb3bc36 "$d/song_v5.uge"
+  download "$songs/FADE%20-%20Microplastics%20in%20the%20Air.uge" d99c42b03928cee8b2c02161707666f57ff7ba9cebfff9868d830218410e63e4 "$d/song_v6.uge"
+  download "$songs/FADE%20-%20Strap%20in%20and%20Suit%20Up.uge" b72d769f31a612c9ba6245025d294179950c5bb11bfe69b01cebe640417aad13 "$d/song_v6_tables.uge"
   download "$acid/releases/download/v1.0/dmg-acid2.gb" 464e14b7d42e7feea0b7ede42be7071dc88913f75b9ffa444299424b63d1dff1 "$d/dmg-acid2.gb"
   download "https://raw.githubusercontent.com/mattcurrie/dmg-acid2/8a98ce731f96dde032ffb22ec36dc985d78fdb18/img/reference-dmg.png" ca966d50895c7efef05838590d148c2cbfd7fba57dab986f25b35b4da71abb57 "$d/dmg-acid2.png"
   echo "$TEST_ROMS" > "$d/version"
