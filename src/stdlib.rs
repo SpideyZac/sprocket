@@ -15,6 +15,7 @@ files![
     "gb.spk",
     "input.spk",
     "math.spk",
+    "sound.spk",
     "sprite.spk",
     "text.spk"
 ];

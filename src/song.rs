@@ -755,3 +755,246 @@ pub(crate) mod tests {
         assert_eq!([p[&0][0].note, p[&0][1].note, p[&0][2].note], [11, 63, 30]);
     }
 }
+
+/// `std/sound.spk` playing packed songs, checked by the hardware writes it makes.
+#[cfg(test)]
+mod driver_tests {
+    use super::tests::{note, uge};
+    use super::{Cell, NO_NOTE};
+    use crate::interp::{Access, Interp, Trace};
+
+    /// Plays `file` for `ticks` ticks and returns the sound register writes of each tick.
+    fn play(file: &[u8], ticks: u16) -> Vec<Vec<(u16, u8)>> {
+        play_with(file, ticks, "").split_off(1)
+    }
+
+    /// Plays with `setup` run after `music_start`; its writes come first, then each tick's.
+    fn play_with(file: &[u8], ticks: u16, setup: &str) -> Vec<Vec<(u16, u8)>> {
+        let src = format!(
+            "import \"std/sound.spk\";
+            const u8 S[] = song(\"s.uge\");
+            u8 MARK at(0xFF7F);
+            void main() {{
+                music_start(S);
+                MARK = 0;
+                {setup}
+                for (u16 i = 0; i < {ticks}; i++) {{
+                    MARK = 0;
+                    music_tick(S);
+                }}
+            }}"
+        );
+        let (files, diags) =
+            crate::load::load_mem_bytes(&[("main.spk", src.as_bytes()), ("s.uge", file)]);
+        assert!(diags.is_empty(), "{diags:#?}");
+        let (program, diags) = crate::sema::check(&files);
+        let msgs: Vec<_> = diags.iter().map(|(_, d)| &d.message).collect();
+        assert!(msgs.is_empty(), "{msgs:#?}");
+        let module = crate::build::build(&files, &program);
+        let mut interp = Interp::new(&module, Trace::default()).unwrap();
+        interp.fuel = 100_000_000;
+        interp.call(module.fn_named("main").unwrap(), &[]).unwrap();
+        let mut out: Vec<Vec<(u16, u8)>> = Vec::new();
+        for a in &interp.io.log {
+            match *a {
+                Access::Write(0xFF7F, _) => out.push(Vec::new()),
+                Access::Write(addr, v) if (0xFF10..0xFF40).contains(&addr) => {
+                    out.last_mut().expect("after a mark").push((addr, v))
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+
+    /// One pattern on every channel, with `rows` on channel 1.
+    fn one(ticks: i32, rows: Vec<Cell>) -> Vec<u8> {
+        uge(ticks, &[(0, rows), (1, vec![])], [&[0], &[1], &[1], &[1]])
+    }
+
+    #[test]
+    fn note_with_instrument_and_table() {
+        let t = play(&one(4, vec![note(24, 1, 0, 0)]), 3);
+        // The instrument, the note (period 1546) with its restart, then table row 0 (note 40,
+        // 4 above the base: period 1650) without restarting.
+        assert_eq!(
+            t[0],
+            [
+                (0xFF10, 0x3A),
+                (0xFF11, 0x43),
+                (0xFF12, 0xC2),
+                (0xFF13, 0x0A),
+                (0xFF14, 0xC6),
+                (0xFF13, 0x72),
+                (0xFF14, 0x46),
+            ]
+        );
+        // Table row 1 has no note and jumps to itself.
+        assert_eq!(t[1], []);
+        assert_eq!(t[2], []);
+    }
+
+    #[test]
+    fn rows_orders_and_speed() {
+        // Rows 0 and 1 play notes 0 and 1 without an instrument; F02 sets two ticks per row.
+        let rows = vec![note(0, 0, 0xF, 2), note(1, 0, 0, 0), note(2, 0, 0xD, 0x05)];
+        let file = uge(
+            3,
+            &[(0, rows), (1, vec![note(3, 0, 0, 0)]), (2, vec![])],
+            [&[0, 1], &[2, 2], &[2, 2], &[2, 2]],
+        );
+        let t = play(&file, 8);
+        // The new speed counts at once: row 0 ends after 2 ticks.
+        assert_eq!(t[0], [(0xFF13, 44), (0xFF14, 0)]);
+        assert_eq!(t[1], []);
+        assert_eq!(t[2], [(0xFF13, 156), (0xFF14, 0)]);
+        assert_eq!(t[4], [(0xFF13, 6), (0xFF14, 1)]);
+        // D05 goes on to row 4 of the next order, skipping pattern 1's note in row 0.
+        assert_eq!(t[6], []);
+        assert_eq!(t[7], []);
+    }
+
+    #[test]
+    fn effects() {
+        // 0x37: arpeggio +7, +3 on later ticks.
+        let t = play(&one(4, vec![note(12, 0, 0, 0x37)]), 4);
+        let p = |n: usize| super::PERIODS[n];
+        let w = |period: u16, high: u8| {
+            vec![(0xFF13, period as u8), (0xFF14, high | (period >> 8) as u8)]
+        };
+        // The phase is (counter - 1) mod 3, the counter starting at 0: +7, +7, +3, +0. Tick 0
+        // writes the arpeggio, then the note itself plays.
+        assert_eq!(t[0], [w(p(19), 0), w(p(12), 0)].concat());
+        assert_eq!(t[1], w(p(19), 0));
+        assert_eq!(t[2], w(p(15), 0));
+        assert_eq!(t[3], w(p(12), 0));
+        // Portamento up by 0x10 on later ticks.
+        let t = play(&one(3, vec![note(12, 0, 1, 0x10)]), 3);
+        assert_eq!(t[1], w(p(12) + 0x10, 0));
+        assert_eq!(t[2], w(p(12) + 0x20, 0));
+        // Note cut on tick 2.
+        let t = play(&one(4, vec![note(12, 0, 0xE, 2)]), 3);
+        assert_eq!(t[2], [(0xFF12, 0), (0xFF14, 0xFF)]);
+        // Note delay to tick 1.
+        let t = play(&one(4, vec![note(12, 0, 7, 1)]), 2);
+        assert_eq!(t[0], []);
+        assert_eq!(t[1], w(p(12), 0));
+        // Master volume and panning.
+        let t = play(
+            &one(
+                4,
+                vec![note(NO_NOTE, 0, 5, 0x35), note(NO_NOTE, 0, 8, 0x0F)],
+            ),
+            5,
+        );
+        assert_eq!(t[0], [(0xFF24, 0x35)]);
+        assert_eq!(t[4], [(0xFF25, 0x0F)]);
+    }
+
+    #[test]
+    fn slides_volume_and_jumps() {
+        let p = |n: usize| super::PERIODS[n];
+        let w = |period: u16, high: u8| {
+            vec![(0xFF13, period as u8), (0xFF14, high | (period >> 8) as u8)]
+        };
+        // Tone portamento from note 12 toward note 14 by 0x40 a tick, stopping there.
+        let t = play(&one(3, vec![note(12, 0, 0, 0), note(14, 0, 3, 0x40)]), 7);
+        assert_eq!(t[3], []);
+        assert_eq!(t[4], w(p(12) + 0x40, 0));
+        // 0x80 more would pass the target, so it stops there; row 2 is empty.
+        assert_eq!(t[5], w(p(14), 0));
+        assert_eq!(t[6], []);
+        // Vibrato with speed mask 1 and depth 3: the base on odd counters.
+        let t = play(&one(4, vec![note(12, 0, 4, 0x13)]), 3);
+        assert_eq!(t[1], w(p(12), 0));
+        assert_eq!(t[2], w(p(12) + 3, 0));
+        // Volume slide down 2 with instrument 2: from the instrument's 12 to 10, restarted.
+        let t = play(&one(4, vec![note(12, 2, 0xA, 0x02)]), 1);
+        assert_eq!(
+            t[0],
+            [
+                vec![
+                    (0xFF10, 0x3A),
+                    (0xFF11, 0x43),
+                    (0xFF12, 0xC2),
+                    (0xFF12, 0xA0),
+                    (0xFF14, 0x80)
+                ],
+                w(p(12), 0xC0),
+                w(p(12), 0xC0),
+            ]
+            .concat()
+        );
+        // C08: the volume is the low nibble, kept with the envelope bits.
+        let t = play(&one(4, vec![note(12, 2, 0xC, 0x08)]), 1);
+        assert_eq!(t[0][3], (0xFF12, 0x82));
+        // B02 at row 0 jumps to order 1 (the parameter is the order plus one) at the row's end.
+        let file = uge(
+            2,
+            &[
+                (0, vec![note(NO_NOTE, 0, 0xB, 2)]),
+                (1, vec![note(5, 0, 0, 0)]),
+                (2, vec![note(9, 0, 0, 0)]),
+                (3, vec![]),
+            ],
+            [&[0, 1, 2], &[3, 3, 3], &[3, 3, 3], &[3, 3, 3]],
+        );
+        let t = play(&file, 3);
+        assert_eq!(t[2], w(p(5), 0));
+    }
+
+    #[test]
+    fn wave_noise_and_mute() {
+        // Channel 3 with wave instrument 1: waveform 0 loads once, with panning off meanwhile.
+        let rows = |n: u8| vec![note(n, 1, 0, 0), note(n, 1, 0, 0)];
+        let file = uge(1, &[(0, rows(30)), (1, vec![])], [&[1], &[1], &[0], &[1]]);
+        let t = play(&file, 2);
+        let mut want = vec![(0xFF1B, 3), (0xFF1C, 0x40), (0xFF25, 0), (0xFF1A, 0)];
+        want.extend((0..16u16).map(|i| {
+            (
+                0xFF30 + i,
+                ((2 * i as u8) & 15) << 4 | (2 * i as u8 + 1) & 15,
+            )
+        }));
+        want.extend([
+            (0xFF1A, 0x80),
+            (0xFF25, 0),
+            (0xFF1A, 0),
+            (0xFF1A, 0xFF),
+            (0xFF1D, p30lo()),
+            (0xFF1E, 0xC0 | p30hi()),
+        ]);
+        assert_eq!(t[0], want);
+        assert_eq!(
+            t[1],
+            [
+                (0xFF1B, 3),
+                (0xFF1C, 0x40),
+                (0xFF1A, 0),
+                (0xFF1A, 0xFF),
+                (0xFF1D, p30lo()),
+                (0xFF1E, 0xC0 | p30hi())
+            ]
+        );
+        // Channel 4 with noise instrument 1 (7-bit): note 20 is 0x97 with the width bit.
+        let file = uge(1, &[(0, rows(20)), (1, vec![])], [&[1], &[1], &[1], &[0]]);
+        let t = play(&file, 1);
+        assert_eq!(
+            t[0],
+            [(0xFF21, 0xC2), (0xFF20, 3), (0xFF22, 0x9F), (0xFF23, 0xC0)]
+        );
+        // A muted channel is left alone.
+        let file = uge(1, &[(0, rows(12)), (1, vec![])], [&[0], &[1], &[1], &[1]]);
+        let t = play_with(&file, 1, "music_mute(1, true);");
+        assert_eq!(t[0], [(0xFF12, 0), (0xFF14, 0xFF)]);
+        assert_eq!(t[1], []);
+    }
+
+    fn p30lo() -> u8 {
+        super::PERIODS[30] as u8
+    }
+
+    fn p30hi() -> u8 {
+        (super::PERIODS[30] >> 8) as u8
+    }
+}

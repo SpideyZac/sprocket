@@ -2582,6 +2582,7 @@ impl<'a> Checker<'a> {
                 AssetKind::Tilemap => {
                     "`tilemap(\"background.png\")` or `tilemap(\"level.tmx\", \"layer\")`"
                 }
+                AssetKind::Song => "`song(\"music.uge\")`",
             };
             return Err(Some(format!(
                 "`{name}` takes a file path string, as in {usage}"
@@ -2591,6 +2592,7 @@ impl<'a> Checker<'a> {
         let max_args = match kind {
             AssetKind::Tiles => 2,
             AssetKind::Tileset => 1,
+            AssetKind::Song => 1,
             AssetKind::Tilemap if is_tmx => 2,
             AssetKind::Tilemap => 1,
         };
@@ -2661,6 +2663,14 @@ impl<'a> Checker<'a> {
             }
             AssetKind::Tilemap => crate::asset::tile_image(data)
                 .map(|(_, m)| map(m))
+                .map_err(fail),
+            AssetKind::Song => crate::song::read(data)
+                .and_then(|s| crate::song::pack(&s))
+                .map(|bytes| {
+                    let ty = Ty::Array(Box::new(Ty::U8), bytes.len() as u16);
+                    let value = bytes.iter().map(|&b| Const::Int(i64::from(b))).collect();
+                    (ty, Const::List(value))
+                })
                 .map_err(fail),
         }
     }

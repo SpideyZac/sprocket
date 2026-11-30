@@ -1,0 +1,474 @@
+// Music and sound effects. Songs come from hUGETracker: `const u8 MUSIC[] = song("theme.uge");`.
+// Turn sound on with `sound_on`, start a song with `music_start(MUSIC)`, then call
+// `music_tick(MUSIC)` once per frame, usually from a vblank handler. Plays songs as hUGEDriver
+// does, effect by effect, except: portamento and vibrato do nothing on the noise channel; notes
+// an arpeggio or table pushes past B7 play B7; in instrument tables, effects act as on a later
+// tick of the row; and effect 6 (call routine) is refused when the song is read.
+//
+// `music_start` and `music_stop` must not run while `music_tick` may interrupt them: call them
+// with the vblank interrupt off, or from the code that ticks.
+
+import "gb.spk";
+
+// Each channel's five registers, `NRx0` to `NRx4`, channel 1 first.
+u8 NR[4][5] at(0xFF10);
+
+// The period of each note, C3 to B7.
+const u16 PERIODS[72] = {
+    44, 156, 262, 363, 457, 547, 631, 710, 786, 854, 923, 986, 1046, 1102, 1155, 1205, 1253, 1297,
+    1339, 1379, 1417, 1452, 1486, 1517, 1546, 1575, 1602, 1627, 1650, 1673, 1694, 1714, 1732, 1750,
+    1767, 1783, 1798, 1812, 1825, 1837, 1849, 1860, 1871, 1881, 1890, 1899, 1907, 1915, 1923, 1930,
+    1936, 1943, 1949, 1954, 1959, 1964, 1969, 1974, 1978, 1982, 1985, 1988, 1992, 1995, 1998, 2001,
+    2004, 2006, 2009, 2011, 2013, 2015
+};
+
+const u8 NO_NOTE = 90;
+const u8 NO_TABLE = 255;
+const u8 NO_WAVE = 100;
+
+struct Chan {
+    u8 note;
+    // Channels 1 to 3: the period playing. Channel 4 uses `poly` and `step` instead.
+    u16 period;
+    // `NRx4` bits: 0x80 restarts the note, 0x40 enables the length counter.
+    u8 high;
+    u8 table;
+    u8 table_row;
+    // Where tone portamento slides to.
+    u16 target;
+    u8 poly;
+    u8 step;
+}
+
+Chan chans[4];
+bool playing;
+// Bit n keeps the music off channel n + 1, for sound effects.
+u8 muted;
+u8 ticks_per_row;
+u8 order_count;
+u16 orders_at;
+u16 patterns_at;
+u16 instruments_at;
+u16 tables_at;
+u8 order;
+u8 row;
+u8 tick;
+u8 counter;
+// A pattern break's row plus one, and a position jump's order plus one, applied at the row's end.
+u8 row_break;
+u8 next_order;
+u8 wave;
+
+// Turns the sound hardware on at full volume, every channel on both sides.
+public void sound_on() {
+    NR52 = 0x80;
+    NR50 = 0x77;
+    NR51 = 0xFF;
+}
+
+public void music_start(const u8 song[]) {
+    ticks_per_row = song[0];
+    order_count = song[1];
+    orders_at = (u16)song[2] | (u16)song[3] << 8;
+    patterns_at = (u16)song[4] | (u16)song[5] << 8;
+    instruments_at = (u16)song[6] | (u16)song[7] << 8;
+    tables_at = (u16)song[8] | (u16)song[9] << 8;
+    order = 0;
+    row = 0;
+    tick = 0;
+    counter = 0;
+    row_break = 0;
+    next_order = 0;
+    wave = NO_WAVE;
+    for (u8 i = 0; i < 4; i++) {
+        chans[i] = {0, 0, 0, NO_TABLE, 0, 0, 0, 0};
+    }
+    playing = true;
+}
+
+public void music_stop() {
+    playing = false;
+}
+
+// Keeps the music off channel `ch` (1 to 4) while `mute`, so sound effects can use it. Muting
+// silences the music's note there.
+public void music_mute(u8 ch, bool mute) {
+    u8 bit = (u8)1 << (ch - 1);
+    if (!mute) {
+        muted &= ~bit;
+        return;
+    }
+    muted |= bit;
+    if (ch == 3) {
+        NR32 = 0;
+    } else {
+        NR[ch - 1][2] = 0;
+        NR[ch - 1][4] = 0xFF;
+    }
+}
+
+bool is_muted(u8 ch) {
+    return (muted >> ch & 1) != 0;
+}
+
+// The noise register value that plays note `n` on channel 4.
+u8 note_poly(u8 n) {
+    u8 x = 255 - (n + 192);
+    if (x < 7) {
+        return x;
+    }
+    return ((x & 3) + 4) | ((x >> 2) - 1) << 4;
+}
+
+u16 note_period(u8 n) {
+    return PERIODS[n > 71 ? 71 : n];
+}
+
+// Plays the channel's current note, restarting it if its `high` bits say so.
+void play_note(u8 ch) {
+    if (is_muted(ch)) {
+        return;
+    }
+    Chan* c = &chans[ch];
+    if (ch == 3) {
+        NR[3][3] = c.poly | c.step;
+        NR[3][4] = c.high;
+        return;
+    }
+    if (ch == 2) {
+        NR30 = 0;
+        NR30 = 0xFF;
+    }
+    NR[ch][3] = (u8)c.period;
+    NR[ch][4] = c.high | (u8)(c.period >> 8);
+}
+
+// Changes the pitch without restarting: to `period` on channels 1 to 3, to note `n` on 4.
+void set_pitch(u8 ch, u16 period, u8 n, u8 high) {
+    if (is_muted(ch)) {
+        return;
+    }
+    if (ch == 3) {
+        NR[3][3] = note_poly(n) | chans[3].step;
+        NR[3][4] = high;
+        return;
+    }
+    NR[ch][3] = (u8)period;
+    NR[ch][4] = high | (u8)(period >> 8);
+}
+
+// Loads 16 bytes of waveforms into wave RAM, from byte `pos` of the waveform data.
+void load_wave(const u8 song[], u8 pos) {
+    u16 from = instruments_at + 270;
+    u8 pan = NR51;
+    NR51 = 0;
+    NR30 = 0;
+    for (u8 i = 0; i < 16; i++) {
+        WAVE[i] = song[from + (u8)(pos + i)];
+    }
+    NR30 = 0x80;
+    NR51 = pan;
+}
+
+void instrument(const u8 song[], u8 ch, u8 inst) {
+    u8 bank = ch == 3 ? 2 : ch == 2 ? 1 : 0;
+    u16 pos = instruments_at + ((u16)bank * 15 + inst - 1) * 6;
+    Chan* c = &chans[ch];
+    c.table = song[pos + 4];
+    c.table_row = 0;
+    c.high = song[pos + 3];
+    if (ch == 0) {
+        NR10 = song[pos];
+    }
+    if (ch < 2) {
+        NR[ch][1] = song[pos + 1];
+        NR[ch][2] = song[pos + 2];
+    } else if (ch == 2) {
+        NR31 = song[pos];
+        NR32 = song[pos + 1];
+        u8 w = song[pos + 2];
+        if (w != wave) {
+            wave = w;
+            load_wave(song, w << 4);
+        }
+    } else {
+        NR42 = song[pos];
+        NR41 = song[pos + 1];
+        c.step = song[pos + 2];
+    }
+}
+
+// Runs effect `e` with parameter `p` on channel `ch`. A row's effects act at its ticks; in an
+// instrument table they act as on a tick after the first. Returns false when the row's note
+// must not play now.
+bool effect(const u8 song[], u8 ch, u8 e, u8 p, bool in_table) {
+    Chan* c = &chans[ch];
+    bool first = tick == 0 && !in_table;
+    bool later = !first;
+    bool on = !is_muted(ch);
+    switch (e) {
+        case 0: {
+            u8 phase = (counter - 1) % 3;
+            u8 n = c.note;
+            if (phase == 0) {
+                n += p & 15;
+            } else if (phase == 1) {
+                n += p >> 4;
+            }
+            set_pitch(ch, note_period(n), n, 0);
+        }
+        case 1: {
+            if (later && ch != 3) {
+                c.period += p;
+                set_pitch(ch, c.period, 0, 0);
+            }
+        }
+        case 2: {
+            if (later && ch != 3) {
+                c.period -= p;
+                set_pitch(ch, c.period, 0, 0);
+            }
+        }
+        case 3: {
+            if (first) {
+                c.target = note_period(c.note);
+                return false;
+            }
+            if (ch != 3 && c.period != c.target) {
+                if (c.period < c.target) {
+                    c.period = c.target - c.period < p ? c.target : c.period + p;
+                } else {
+                    c.period = c.period - c.target < p ? c.target : c.period - p;
+                }
+                set_pitch(ch, c.period, 0, c.high);
+                c.high &= 0x7F;
+            }
+        }
+        case 4: {
+            if (later && ch != 3) {
+                u16 period = note_period(c.note);
+                if ((counter & p >> 4) == 0) {
+                    period += p & 15;
+                }
+                set_pitch(ch, period, 0, 0);
+            }
+        }
+        case 5: {
+            if (first) {
+                NR50 = p;
+            }
+        }
+        case 6: {}
+        case 7: {
+            if (first) {
+                return false;
+            }
+            if (tick == p) {
+                play_note(ch);
+            }
+        }
+        case 8: {
+            if (first) {
+                NR51 = p;
+            }
+        }
+        case 9: {
+            if ((first || in_table) && on) {
+                if (ch < 2) {
+                    NR[ch][1] = p;
+                } else if (ch == 2) {
+                    wave = p;
+                    load_wave(song, p << 4 | p >> 4);
+                    play_note(2);
+                } else {
+                    NR43 = NR43 & 0xF7 | p;
+                }
+            }
+        }
+        case 10: {
+            if ((first || in_table) && on) {
+                i16 v = (i16)(NR[ch][2] >> 4) - (i16)(p & 15) + (i16)(p >> 4);
+                v = v < 0 ? 0 : v > 15 ? 15 : v;
+                NR[ch][2] = (u8)v << 4;
+                NR[ch][4] = NR[ch][4] | 0x80;
+                play_note(ch);
+            }
+        }
+        case 11: {
+            if (first || in_table) {
+                if (row_break == 0) {
+                    row_break = 1;
+                }
+                next_order = p;
+            }
+        }
+        case 12: {
+            if ((first || in_table) && on) {
+                u8 s = p << 4 | p >> 4;
+                if (ch < 2) {
+                    NR[ch][2] = s & 0xF0 | NR[ch][2] & 0x0F | s & 0x0F;
+                    play_note(ch);
+                } else if (ch == 2) {
+                    NR32 = s >= 0xA0 ? 0x20 : s >= 0x50 ? 0x40 : s != 0 ? 0x60 : 0;
+                } else {
+                    NR42 = s;
+                    play_note(3);
+                }
+            }
+        }
+        case 13: {
+            if (first || in_table) {
+                row_break = p;
+            }
+        }
+        case 14: {
+            if ((tick == p || in_table) && on) {
+                if (ch == 2) {
+                    NR32 = 0;
+                } else {
+                    NR[ch][2] = 0;
+                    NR[ch][4] = 0xFF;
+                }
+            }
+        }
+        default: {
+            if (first || in_table) {
+                ticks_per_row = p;
+            }
+        }
+    }
+    return true;
+}
+
+// Runs the channel's instrument table for this tick.
+void run_table(const u8 song[], u8 ch) {
+    Chan* c = &chans[ch];
+    u16 pos = tables_at + (u16)c.table * 96 + (u16)c.table_row * 3;
+    u8 a = song[pos];
+    u8 b = song[pos + 1];
+    u8 p = song[pos + 2];
+    u8 jump = b >> 4 | (a & 0x80) >> 3;
+    if ((b & 15) != 0 || p != 0) {
+        effect(song, ch, b & 15, p, true);
+    }
+    u8 note = a & 0x7F;
+    if (note != NO_NOTE) {
+        u8 n = c.note + note - 36;
+        set_pitch(ch, note_period(n), n, c.high & 0x7F);
+    }
+    c.table_row = jump != 0 ? jump - 1 : c.table_row + 1;
+}
+
+// Where the current row's cell for channel `ch` starts.
+u16 cell_at(const u8 song[], u8 ch) {
+    u16 pattern = song[orders_at + (u16)order * 4 + ch];
+    return patterns_at + pattern * 192 + (u16)row * 3;
+}
+
+void row_start(const u8 song[], u8 ch) {
+    u16 pos = cell_at(song, ch);
+    u8 note = song[pos];
+    u8 ie = song[pos + 1];
+    u8 p = song[pos + 2];
+    Chan* c = &chans[ch];
+    bool play = note < 72;
+    if (play) {
+        c.note = note;
+        if (ch == 3) {
+            c.poly = note_poly(note);
+        } else if ((ie & 15) != 3) {
+            // Tone portamento slides there from the pitch playing.
+            c.period = PERIODS[note];
+        }
+        if (!is_muted(ch)) {
+            if (ie >> 4 != 0) {
+                instrument(song, ch, ie >> 4);
+            } else {
+                c.high &= 0x7F;
+            }
+        }
+    }
+    if ((ie & 15) != 0 || p != 0) {
+        play = effect(song, ch, ie & 15, p, false) && play;
+    }
+    if (play) {
+        play_note(ch);
+    }
+    if (c.table != NO_TABLE) {
+        run_table(song, ch);
+    }
+}
+
+// Plays one tick of the song.
+public void music_tick(const u8 song[]) {
+    if (!playing) {
+        return;
+    }
+    for (u8 ch = 0; ch < 4; ch++) {
+        if (tick == 0) {
+            row_start(song, ch);
+        } else {
+            u16 pos = cell_at(song, ch);
+            u8 e = song[pos + 1] & 15;
+            u8 p = song[pos + 2];
+            if (p != 0) {
+                effect(song, ch, e, p, false);
+            }
+            if (chans[ch].table != NO_TABLE) {
+                run_table(song, ch);
+            }
+        }
+    }
+    counter++;
+    tick++;
+    if (tick != ticks_per_row) {
+        return;
+    }
+    tick = 0;
+    u8 next_row = 0;
+    if (row_break != 0) {
+        next_row = (row_break - 1) & 63;
+        row_break = 0;
+        if (next_order != 0) {
+            order = next_order - 1;
+            if (order_count != 0 && order >= order_count) {
+                order %= order_count;
+            }
+            next_order = 0;
+            row = next_row;
+            return;
+        }
+    } else {
+        row++;
+        if (row != 64) {
+            return;
+        }
+    }
+    order++;
+    if (order == order_count) {
+        order = 0;
+    }
+    row = next_row;
+}
+
+// Sound effects, on a channel kept from the music with `music_mute`.
+
+// Plays `note` (0 is C3) on square channel `ch` (1 or 2) at `volume` (0 to 15) with `duty` (0 to
+// 3), fading by one step every `fade` sixty-fourths of a second (0 holds the volume).
+public void sfx_tone(u8 ch, u8 note, u8 duty, u8 volume, u8 fade) {
+    u8 i = ch - 1;
+    u16 period = PERIODS[note > 71 ? 71 : note];
+    NR[i][1] = duty << 6;
+    NR[i][2] = volume << 4 | fade & 7;
+    NR[i][3] = (u8)period;
+    NR[i][4] = 0x80 | (u8)(period >> 8);
+}
+
+// Plays noise on channel 4 from the noise register value `poly` (`NR43`), at `volume` (0 to 15),
+// fading by one step every `fade` sixty-fourths of a second.
+public void sfx_noise(u8 poly, u8 volume, u8 fade) {
+    NR41 = 0;
+    NR42 = volume << 4 | fade & 7;
+    NR43 = poly;
+    NR44 = 0x80;
+}

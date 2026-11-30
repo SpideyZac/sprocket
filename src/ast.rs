@@ -452,6 +452,8 @@ pub enum AssetKind {
     /// `tilemap("bg.png")` indexes `tileset` of the same image; `tilemap("level.tmx")` or
     /// `tilemap("level.tmx", "layer")` reads a Tiled map.
     Tilemap,
+    /// `song("music.uge")`: a hUGETracker song packed for `std/sound.spk`.
+    Song,
 }
 
 impl AssetKind {
@@ -460,6 +462,7 @@ impl AssetKind {
             "tiles" => AssetKind::Tiles,
             "tileset" => AssetKind::Tileset,
             "tilemap" => AssetKind::Tilemap,
+            "song" => AssetKind::Song,
             _ => return None,
         })
     }
@@ -469,6 +472,7 @@ impl AssetKind {
             AssetKind::Tiles => "tiles",
             AssetKind::Tileset => "tileset",
             AssetKind::Tilemap => "tilemap",
+            AssetKind::Song => "song",
         }
     }
 }

@@ -197,11 +197,13 @@ void main() {
 const u8 TALL[][16] = tiles("hero.png", 16);     // 8x16 blocks: top tile, then bottom
 const u8 BG_TILES[][16] = tileset("title.png");  // the image's distinct tiles
 const u8 BG_MAP[][20] = tilemap("title.png");    // indexes into tileset("title.png")
-const u8 LEVEL[][32] = tilemap("level1.tmx");    // a Tiled map's tile layer</code></pre>
+const u8 LEVEL[][32] = tilemap("level1.tmx");    // a Tiled map's tile layer
+const u8 MUSIC[] = song("theme.uge");            // a hUGETracker song for std/sound.spk</code></pre>
 <ul>
   <li>Asset functions turn a file into constant data at compile time. Paths are relative to the file that names them.</li>
   <li>Images are PNGs whose sides are multiples of 8. Each color becomes the shade nearest its brightness, from 0 (lightest) to 3 (darkest); fully transparent pixels are color 0, which objects show as transparent. A fifth color, two colors with the same shade, or a partly transparent pixel is an error.</li>
   <li><code>tileset</code> and <code>tilemap</code> of the same image agree; an image with more than 256 distinct tiles is an error.</li>
+  <li>Songs come from hUGETracker (<code>.uge</code>, every format version) and play through <code>std/sound.spk</code>.</li>
   <li>Tiled maps must be orthogonal with 8x8 tiles. A tile's index is its number within its tileset, and empty cells are 0. With several tile layers, name one: <code>tilemap("level1.tmx", "Ground")</code>. Layers saved as CSV, XML, or Base64 (plain, zlib, or gzip) all work, and infinite maps cover all their chunks.</li>
 </ul>
 
@@ -253,6 +255,7 @@ void main() { Player p = player_new(); }</code></pre>
   <tr><td><code>std/input.spk</code></td><td><code>pad_update</code> and the buttons <code>pad_held</code>, <code>pad_pressed</code>, <code>pad_released</code>.</td></tr>
   <tr><td><code>std/text.spk</code></td><td>An 8x8 ASCII font: <code>font_load</code>, <code>print(x, y, "TEXT")</code>, <code>print_u16</code>.</td></tr>
   <tr><td><code>std/math.spk</code></td><td><code>rand</code>, <code>rand_below</code>, <code>rand_seed</code>, <code>sin</code>/<code>cos</code> (256 steps per turn), min, max, clamp, and abs.</td></tr>
+  <tr><td><code>std/sound.spk</code></td><td>Music from <code>song("x.uge")</code>: <code>sound_on</code>, <code>music_start</code>, <code>music_tick</code> (once per frame), <code>music_stop</code>, <code>music_mute</code> to free a channel, and the effects <code>sfx_tone</code> and <code>sfx_noise</code>.</td></tr>
   <tr><td><code>std/collide.spk</code></td><td><code>Rect</code>, <code>overlaps</code>, <code>contains</code>.</td></tr>
 </table>
 

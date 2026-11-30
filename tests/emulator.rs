@@ -14,7 +14,14 @@ use sprk::ir::{Interrupt, Module};
 use sprk::{build, load, sema};
 
 fn compile(src: &str) -> Module {
-    let (files, diags) = load::load_mem(&[("main.spk", src)]);
+    compile_with(src, &[])
+}
+
+/// Compiles `src` with other files, such as assets, beside it.
+fn compile_with(src: &str, others: &[(&str, &[u8])]) -> Module {
+    let mut files = vec![("main.spk", src.as_bytes())];
+    files.extend_from_slice(others);
+    let (files, diags) = load::load_mem_bytes(&files);
     assert!(diags.is_empty(), "load errors: {diags:#?}");
     let (program, diags) = sema::check(&files);
     let msgs: Vec<_> = diags.iter().map(|(_, d)| &d.message).collect();
@@ -137,6 +144,9 @@ impl Io for Hw {
             // The selected button groups, and nothing pressed.
             return 0xCF | self.trace.read(addr) & 0x30;
         }
+        if let 0xFF10..=0xFF26 = addr {
+            return self.trace.read(addr) | !sound_mask(addr);
+        }
         self.trace.read(addr)
     }
 
@@ -153,6 +163,16 @@ impl Io for Hw {
     }
 }
 
+/// The bits of a sound register that read back; the rest read as 1. `NR52`'s channel bits are
+/// the hardware's.
+fn sound_mask(addr: u16) -> u8 {
+    const MASK: [u8; 0x17] = [
+        0x7F, 0xC0, 0xFF, 0x00, 0x40, 0x00, 0xC0, 0xFF, 0x00, 0x40, 0x80, 0x00, 0x60, 0x00, 0x40,
+        0x00, 0x00, 0xFF, 0xFF, 0x40, 0xFF, 0xFF, 0x80,
+    ];
+    MASK[usize::from(addr - 0xFF10)]
+}
+
 /// The bits of a hardware byte that read back what was last written. Other bits are fixed or
 /// driven by the hardware, such as `STAT`'s mode bits.
 fn readback_mask(addr: u16) -> u8 {
@@ -164,6 +184,9 @@ fn readback_mask(addr: u16) -> u8 {
         0xFF0F => 0x00,
         // The select bits read back; the button lines are the hardware's.
         0xFF00 => 0x30,
+        0xFF10..=0xFF26 => sound_mask(addr),
+        // Wave RAM reads back while channel 3 is off.
+        0xFF30..=0xFF3F => 0xFF,
         _ => panic!("no readback rule for {addr:#06X}; add one to `readback_mask`"),
     }
 }
@@ -225,11 +248,14 @@ fn run_everywhere(module: &Module) -> Vec<Run> {
 /// Runs `main` in the interpreter, and compiled at each optimization level in mGBA and the
 /// built-in emulator, and checks they all agree. Returns the optimized ROM's dump.
 fn check(src: &str) -> Dump {
-    let module = compile(src);
-    let mut interp = Interp::new(&module, Hw::default()).expect("fits in memory");
+    check_module(&compile(src))
+}
+
+fn check_module(module: &Module) -> Dump {
+    let mut interp = Interp::new(module, Hw::default()).expect("fits in memory");
     let main = module.fn_named("main").unwrap();
     let result = interp.call(main, &[]);
-    let runs = run_everywhere(&module);
+    let runs = run_everywhere(module);
     for (opt, rom, dump) in &runs {
         match result {
             Ok(v) => {
@@ -802,6 +828,30 @@ fn standard_library() {
     // `H` is `##...##.` on every row but the last: shade 3 sets both bit planes.
     let h = 0x8000 + 16 * u16::from(tile(b'H'));
     assert_eq!([dump.byte(h), dump.byte(h + 1)], [0b1100_0110; 2]);
+}
+
+/// A hUGETracker song with noise instrument tables, played through `std/sound.spk` for 400 ticks.
+#[test]
+fn music() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tools/test-roms/song_v4.uge");
+    let song = std::fs::read(&path).expect("run `bash scripts/install-tools.sh`");
+    let module = compile_with(
+        "import \"std/gb.spk\";
+        import \"std/sound.spk\";
+        const u8 SONG[] = song(\"song.uge\");
+        void main() {
+            sound_on();
+            music_start(SONG);
+            for (u16 i = 0; i < 400; i++) {
+                music_tick(SONG);
+            }
+            music_stop();
+            // With channel 3 off, wave RAM reads back.
+            NR30 = 0;
+        }",
+        &[("song.uge", &song)],
+    );
+    check_module(&module);
 }
 
 #[test]
