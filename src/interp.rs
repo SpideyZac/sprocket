@@ -225,12 +225,7 @@ impl<'m, I: Io> Interp<'m, I> {
                 match inst {
                     Inst::Copy { dst, src } => regs[dst.0 as usize] = val(&regs, *src),
                     Inst::Unary { op, dst, src } => {
-                        let v = val(&regs, *src);
-                        let r = match op {
-                            UnOp::Neg => v.wrapping_neg(),
-                            UnOp::Not => !v,
-                        };
-                        regs[dst.0 as usize] = r & width(*dst).mask();
+                        regs[dst.0 as usize] = unary(*op, width(*dst), val(&regs, *src));
                     }
                     Inst::Binary { op, dst, a, b } => {
                         let w = width(*dst);
@@ -247,25 +242,10 @@ impl<'m, I: Io> Interp<'m, I> {
                         a,
                         b,
                     } => {
-                        let (a, b) = (val(&regs, *a), val(&regs, *b));
-                        let (sa, sb) = (sx(a, *w), sx(b, *w));
-                        let r = match op {
-                            CmpOp::Eq => a == b,
-                            CmpOp::Ne => a != b,
-                            CmpOp::LtU => a < b,
-                            CmpOp::LeU => a <= b,
-                            CmpOp::LtS => sa < sb,
-                            CmpOp::LeS => sa <= sb,
-                        };
-                        regs[dst.0 as usize] = u16::from(r);
+                        regs[dst.0 as usize] = cmp(*op, *w, val(&regs, *a), val(&regs, *b));
                     }
                     Inst::Conv { op, dst, src } => {
-                        let v = val(&regs, *src);
-                        regs[dst.0 as usize] = match op {
-                            Conv::Zext => v & 0xFF,
-                            Conv::Sext => v as u8 as i8 as u16,
-                            Conv::Trunc => v & 0xFF,
-                        };
+                        regs[dst.0 as usize] = conv(*op, val(&regs, *src));
                     }
                     Inst::AddrOf { dst, addr } => {
                         regs[dst.0 as usize] = self.addr(fid, &regs, addr);
@@ -397,8 +377,37 @@ fn sx(v: u16, w: Width) -> i32 {
     }
 }
 
-/// `bw` is the width of `b`, which matters only for shift amounts.
-fn binary(op: BinOp, w: Width, a: u16, b: u16, bw: Width) -> u16 {
+pub fn unary(op: UnOp, w: Width, v: u16) -> u16 {
+    let r = match op {
+        UnOp::Neg => v.wrapping_neg(),
+        UnOp::Not => !v,
+    };
+    r & w.mask()
+}
+
+/// 1 if the comparison holds, else 0.
+pub fn cmp(op: CmpOp, w: Width, a: u16, b: u16) -> u16 {
+    let (sa, sb) = (sx(a, w), sx(b, w));
+    u16::from(match op {
+        CmpOp::Eq => a == b,
+        CmpOp::Ne => a != b,
+        CmpOp::LtU => a < b,
+        CmpOp::LeU => a <= b,
+        CmpOp::LtS => sa < sb,
+        CmpOp::LeS => sa <= sb,
+    })
+}
+
+pub fn conv(op: Conv, v: u16) -> u16 {
+    match op {
+        Conv::Zext | Conv::Trunc => v & 0xFF,
+        Conv::Sext => v as u8 as i8 as u16,
+    }
+}
+
+/// `bw` is the width of `b`, which matters only for shift amounts; an immediate `b` is
+/// [`Width::W16`].
+pub fn binary(op: BinOp, w: Width, a: u16, b: u16, bw: Width) -> u16 {
     let (sa, sb) = (sx(a, w), sx(b, w));
     let bits = w.bits();
     let amount = u32::from(b & bw.mask());

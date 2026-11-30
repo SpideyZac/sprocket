@@ -8,6 +8,7 @@ pub mod ir;
 pub mod lexer;
 pub mod load;
 pub mod lower;
+pub mod opt;
 pub mod parser;
 pub mod sema;
 pub mod sm83;

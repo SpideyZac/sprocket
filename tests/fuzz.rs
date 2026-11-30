@@ -3,9 +3,9 @@
 
 use std::path::Path;
 
-use sprk::interp::{Error, Interp, Trace};
-use sprk::ir::{FnId, Param};
-use sprk::{build, load, parser, sema};
+use sprk::interp::{Access, Error, Interp, Trace};
+use sprk::ir::{FnId, GlobalId, Param};
+use sprk::{build, load, opt, parser, sema};
 
 const CORPUS: &[&str] = &[
     "struct Player { u8 x; u8 y; i8 vx; fix8_8 speed; u8 trail[4]; }
@@ -192,9 +192,15 @@ fn check_all(src: &str) {
     }
 }
 
-/// Builds and verifies the IR, then runs every function with all-zero arguments.
+/// Builds and verifies the IR, optimizes it, then runs every function with all-zero arguments
+/// before and after optimizing: both must behave the same.
 fn run_all(module: &sprk::ir::Module) {
     module.verify().unwrap_or_else(|e| panic!("{e}\n{module}"));
+    let mut optimized = module.clone();
+    opt::optimize(&mut optimized);
+    optimized
+        .verify()
+        .unwrap_or_else(|e| panic!("optimized: {e}\n{optimized}"));
     for test_dump in [false, true] {
         let _ = sprk::codegen::compile(module, &sprk::codegen::Options { test_dump });
     }
@@ -202,14 +208,33 @@ fn run_all(module: &sprk::ir::Module) {
         if f.params.iter().any(|p| matches!(p, Param::Mem(_))) {
             continue;
         }
-        let mut interp = match Interp::new(module, Trace::default()) {
-            Ok(interp) => interp,
-            Err(Error::OutOfMemory) => return,
-            Err(e) => panic!("{e:?}"),
-        };
-        interp.fuel = 10_000;
-        let _ = interp.call(FnId(i), &vec![0; f.params.len()]);
+        let Some(before) = run(module, i) else { return };
+        let after = run(&optimized, i).expect("same memory");
+        if before.0 != Err(Error::OutOfFuel) {
+            assert_eq!(
+                before, after,
+                "`{}` changed:\n{module}\n{optimized}",
+                f.name
+            );
+        }
     }
+}
+
+type Run = (Result<Option<u16>, Error>, Vec<Vec<u8>>, Vec<Access>);
+
+/// Calls function `f` with zero arguments: its result, the globals after, and the hardware log.
+fn run(module: &sprk::ir::Module, f: usize) -> Option<Run> {
+    let mut interp = match Interp::new(module, Trace::default()) {
+        Ok(interp) => interp,
+        Err(Error::OutOfMemory) => return None,
+        Err(e) => panic!("{e:?}"),
+    };
+    interp.fuel = 10_000;
+    let result = interp.call(FnId(f), &vec![0; module.fns[f].params.len()]);
+    let globals = (0..module.globals.len())
+        .map(|g| interp.global(GlobalId(g)).to_vec())
+        .collect();
+    Some((result, globals, interp.io.log))
 }
 
 #[test]

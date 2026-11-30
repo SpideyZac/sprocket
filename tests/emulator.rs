@@ -842,3 +842,42 @@ fn random_programs_match_interpreter() {
         assert!(result.is_ok(), "seed {seed}:\n{src}");
     }
 }
+
+/// What `main` returned, the globals after, and the hardware log.
+type Outcome = (
+    Result<Option<u16>, interp::Error>,
+    Vec<Vec<u8>>,
+    Vec<interp::Access>,
+);
+
+/// Runs `main` in the interpreter.
+fn interpret(module: &Module) -> Outcome {
+    let mut interp = Interp::new(module, Hw::default()).expect("fits in memory");
+    let result = interp.call(module.fn_named("main").unwrap(), &[]);
+    let globals = (0..module.globals.len())
+        .map(|g| interp.global(sprk::ir::GlobalId(g)).to_vec())
+        .collect();
+    (result, globals, interp.io.trace.log)
+}
+
+/// Optimized IR must behave like the original. No emulator, so it covers many more programs.
+#[test]
+fn random_programs_optimize_like_unoptimized() {
+    let count = std::env::var("SPRK_OPT_FUZZ").map_or(1000u64, |s| s.parse().expect("a count"));
+    for seed in 1..=count {
+        let src = Gen::program(seed);
+        let result = std::panic::catch_unwind(|| {
+            let (module, _) = compile(&src);
+            let mut optimized = module.clone();
+            sprk::opt::optimize(&mut optimized);
+            optimized
+                .verify()
+                .unwrap_or_else(|e| panic!("{e}\n{optimized}"));
+            let (before, after) = (interpret(&module), interpret(&optimized));
+            assert_eq!(before.0, after.0, "result\n{module}\n{optimized}");
+            assert_eq!(before.1, after.1, "globals\n{module}\n{optimized}");
+            assert_eq!(before.2, after.2, "hardware\n{module}\n{optimized}");
+        });
+        assert!(result.is_ok(), "seed {seed}:\n{src}");
+    }
+}
