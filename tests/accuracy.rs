@@ -1,6 +1,7 @@
 //! Runs community accuracy test ROMs (installed by `scripts/install-tools.sh`) in the built-in
-//! emulator: Blargg's CPU instruction and timing tests, which report over the serial port, and
-//! dmg-acid2, whose screen must match the reference image.
+//! emulator: Blargg's CPU instruction and timing tests, which report over the serial port, the
+//! sound tests, which report in cartridge RAM, and dmg-acid2, whose screen must match the
+//! reference image.
 
 use std::path::PathBuf;
 
@@ -63,6 +64,56 @@ blargg_tests! {
     mem_timing_01_read => "mem_timing_01.gb",
     mem_timing_02_write => "mem_timing_02.gb",
     mem_timing_03_modify => "mem_timing_03.gb",
+}
+
+/// Runs a Blargg test that reports in cartridge RAM: a signature at `$A001`, a status at
+/// `$A000` (0x80 while running, then 0 for a pass), and text from `$A004`.
+fn blargg_ram(name: &str) {
+    let mut gb = Gameboy::new(rom(name)).unwrap();
+    let limit = 120 * CLOCK_HZ;
+    let mut running = false;
+    loop {
+        gb.run_cycles(CLOCK_HZ / 100);
+        let ram = gb.bus.cart.ram();
+        let signed = ram.len() >= 4 && ram[1..4] == [0xDE, 0xB0, 0x61];
+        running |= signed && ram[0] == 0x80;
+        if running && ram[0] != 0x80 {
+            let text: Vec<u8> = ram[4..].iter().take_while(|&&b| b != 0).copied().collect();
+            let text = String::from_utf8_lossy(&text);
+            assert_eq!(ram[0], 0, "{name}: status {}:\n{text}", ram[0]);
+            return;
+        }
+        assert!(
+            gb.bus.cycles < limit,
+            "{name}: no verdict after 120 seconds"
+        );
+    }
+}
+
+macro_rules! blargg_ram_tests {
+    ($($test:ident => $file:literal,)*) => {
+        $(
+            #[test]
+            fn $test() {
+                blargg_ram($file);
+            }
+        )*
+    };
+}
+
+blargg_ram_tests! {
+    dmg_sound_01_registers => "dmg_sound_01.gb",
+    dmg_sound_02_len_ctr => "dmg_sound_02.gb",
+    dmg_sound_03_trigger => "dmg_sound_03.gb",
+    dmg_sound_04_sweep => "dmg_sound_04.gb",
+    dmg_sound_05_sweep_details => "dmg_sound_05.gb",
+    dmg_sound_06_overflow_on_trigger => "dmg_sound_06.gb",
+    dmg_sound_07_len_sweep_period_sync => "dmg_sound_07.gb",
+    dmg_sound_08_len_ctr_during_power => "dmg_sound_08.gb",
+    dmg_sound_09_wave_read_while_on => "dmg_sound_09.gb",
+    dmg_sound_10_wave_trigger_while_on => "dmg_sound_10.gb",
+    dmg_sound_11_regs_after_power => "dmg_sound_11.gb",
+    dmg_sound_12_wave_write_while_on => "dmg_sound_12.gb",
 }
 
 #[test]

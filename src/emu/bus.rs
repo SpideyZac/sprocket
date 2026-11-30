@@ -1,6 +1,7 @@
-//! The memory map and everything clocked alongside the CPU: timer, picture processor, serial
-//! port, joypad, and OAM DMA.
+//! The memory map and everything clocked alongside the CPU: timer, picture processor, sound,
+//! serial port, joypad, and OAM DMA.
 
+use super::apu::Apu;
 use super::cart::Cart;
 use super::ppu::Ppu;
 use super::timer::Timer;
@@ -11,15 +12,8 @@ pub const IRQ_JOYPAD: u8 = 16;
 
 /// T-cycles per machine cycle.
 const DOTS: u64 = 4;
-
-/// The bits of each sound register that read back; the others read as 1.
-const APU_MASK: [u8; 0x17] = [
-    0x7F, 0xC0, 0xFF, 0x00, 0x40, // NR10-NR14
-    0x00, 0xC0, 0xFF, 0x00, 0x40, // unused, NR21-NR24
-    0x80, 0x00, 0x60, 0x00, 0x40, // NR30-NR34
-    0x00, 0x00, 0xFF, 0xFF, 0x40, // unused, NR41-NR44
-    0xFF, 0xFF, 0x8F, // NR50-NR52
-];
+/// The internal divider bit whose falling edge steps the sound frame sequencer: `DIV` bit 4.
+const APU_DIV_BIT: u16 = 1 << 12;
 
 #[derive(Debug, Clone)]
 struct Dma {
@@ -48,8 +42,7 @@ pub struct Bus {
     serial_left: u32,
     /// Every byte the program sent out of the serial port.
     pub serial_out: Vec<u8>,
-    sound: [u8; 0x17],
-    wave: [u8; 0x10],
+    pub apu: Apu,
     dma: Option<Dma>,
     dma_reg: u8,
     /// T-cycles since power-on.
@@ -58,7 +51,7 @@ pub struct Bus {
 
 impl Bus {
     pub fn new(cart: Cart) -> Bus {
-        let mut bus = Bus {
+        Bus {
             cart,
             ppu: Ppu::new(),
             timer: Timer::new(),
@@ -72,18 +65,11 @@ impl Bus {
             sc: 0,
             serial_left: 0,
             serial_out: Vec::new(),
-            sound: [0; 0x17],
-            wave: [0; 0x10],
+            apu: Apu::new(),
             dma: None,
             dma_reg: 0xFF,
             cycles: 0,
-        };
-        let boot = [
-            0x80, 0xBF, 0xF3, 0xFF, 0xBF, 0xFF, 0x3F, 0x00, 0xFF, 0xBF, 0x7F, 0xFF, 0x9F, 0xFF,
-            0xBF, 0xFF, 0xFF, 0x00, 0x00, 0xBF, 0x77, 0xF3, 0x80,
-        ];
-        bus.sound.copy_from_slice(&boot);
-        bus
+        }
     }
 
     /// The interrupts both requested and enabled.
@@ -94,9 +80,14 @@ impl Bus {
     /// Advances the machine one cycle.
     pub fn cycle(&mut self) {
         self.cycles += DOTS;
+        let apu_bit = self.timer.div & APU_DIV_BIT != 0;
         if self.timer.cycle() {
             self.int_flag |= IRQ_TIMER;
         }
+        if apu_bit && self.timer.div & APU_DIV_BIT == 0 {
+            self.apu.frame_tick();
+        }
+        self.apu.cycle();
         self.int_flag |= self.ppu.cycle();
         if self.serial_left > 0 {
             self.serial_left -= 1;
@@ -210,10 +201,15 @@ impl Bus {
                     self.serial_left = 8 * 128;
                 }
             }
-            0xFF04..=0xFF07 => self.timer.write(addr, v),
+            0xFF04..=0xFF07 => {
+                let apu_bit = self.timer.div & APU_DIV_BIT != 0;
+                self.timer.write(addr, v);
+                if apu_bit && self.timer.div & APU_DIV_BIT == 0 {
+                    self.apu.frame_tick();
+                }
+            }
             0xFF0F => self.int_flag = v & 0x1F,
-            0xFF10..=0xFF26 => self.write_sound(addr, v),
-            0xFF30..=0xFF3F => self.wave[usize::from(addr - 0xFF30)] = v,
+            0xFF10..=0xFF3F => self.apu.write(addr, v),
             0xFF46 => {
                 self.dma_reg = v;
                 self.dma = Some(Dma {
@@ -226,19 +222,6 @@ impl Bus {
             0xFF80..=0xFFFE => self.hram[usize::from(addr - 0xFF80)] = v,
             0xFFFF => self.int_enable = v,
             _ => {}
-        }
-    }
-
-    fn write_sound(&mut self, addr: u16, v: u8) {
-        let i = usize::from(addr - 0xFF10);
-        let powered = self.sound[0x16] & 0x80 != 0;
-        if addr == 0xFF26 {
-            if powered && v & 0x80 == 0 {
-                self.sound = [0; 0x17];
-            }
-            self.sound[0x16] = v & 0x80;
-        } else if powered {
-            self.sound[i] = v;
         }
     }
 
@@ -256,11 +239,7 @@ impl Bus {
             0xFF02 => self.sc | 0x7E,
             0xFF04..=0xFF07 => self.timer.read(addr),
             0xFF0F => self.int_flag | 0xE0,
-            0xFF10..=0xFF26 => {
-                let i = usize::from(addr - 0xFF10);
-                self.sound[i] | !APU_MASK[i]
-            }
-            0xFF30..=0xFF3F => self.wave[usize::from(addr - 0xFF30)],
+            0xFF10..=0xFF3F => self.apu.read(addr),
             0xFF46 => self.dma_reg,
             0xFF40..=0xFF4B => self.ppu.read(addr),
             0xFF80..=0xFFFE => self.hram[usize::from(addr - 0xFF80)],

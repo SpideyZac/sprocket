@@ -86,10 +86,13 @@ install_mgba() {
   mv "$dir.partial" "$dir"
 }
 
-# Accuracy test ROMs for the built-in emulator: Blargg's CPU and timing tests and dmg-acid2.
+# Accuracy test ROMs for the built-in emulator: Blargg's CPU, timing, and sound tests and dmg-acid2.
+# Bump TEST_ROMS when the set changes, so existing installs pick up the new ones.
+TEST_ROMS=2
 install_test_roms() {
   local dir="$tools/test-roms"
-  [ -d "$dir" ] && { echo "test ROMs already installed"; return; }
+  [ "$(cat "$dir/version" 2>/dev/null)" = "$TEST_ROMS" ] && { echo "test ROMs already installed"; return; }
+  rm -rf "$dir"
   echo "installing test ROMs"
   local blargg=https://raw.githubusercontent.com/retrio/gb-test-roms/c240dd7d700e5c0b00a7bbba52b53e4ee67b5f15
   local acid=https://github.com/mattcurrie/dmg-acid2
@@ -110,8 +113,22 @@ install_test_roms() {
   download "$blargg/mem_timing/individual/01-read_timing.gb" 52724532c5709e38e947eb429337c124c38bc68f373874435a7460548098b617 "$d/mem_timing_01.gb"
   download "$blargg/mem_timing/individual/02-write_timing.gb" eea92d3f4e95aab5910e0f7080916a3c42a2b8deae1ee5d45d1e3751d648f3f6 "$d/mem_timing_02.gb"
   download "$blargg/mem_timing/individual/03-modify_timing.gb" 2e9067c670ff8b45916bf321677ad04a6896d06a057dbcb82ae9f208a1ae9c34 "$d/mem_timing_03.gb"
+  local snd="$blargg/dmg_sound/rom_singles"
+  download "$snd/01-registers.gb" c6b9fa4b9d9d26919b33ebe78a6ef19ad2df854186cf741ca2746179cc9fc3f1 "$d/dmg_sound_01.gb"
+  download "$snd/02-len%20ctr.gb" 745544125a5065729cab22494a79f65c3836e4426f89e4cc43d330afe711b413 "$d/dmg_sound_02.gb"
+  download "$snd/03-trigger.gb" bb11e7266a7143bafb8aa2a73ca70957c6011f36cd4e0b6aaf0678378294e75c "$d/dmg_sound_03.gb"
+  download "$snd/04-sweep.gb" 58bc14541d91bb020c7761b423825b3432cfde7ee2fa4d1116126e4cb9573c7e "$d/dmg_sound_04.gb"
+  download "$snd/05-sweep%20details.gb" f582ca3a0b2544b9510797d7d4dd56a17f53e000511b0ae88a6353200dcd9167 "$d/dmg_sound_05.gb"
+  download "$snd/06-overflow%20on%20trigger.gb" 1a511e95e84ed6fe6077cabf451a98b4e01fdef59cadae3efbc178113eb064b1 "$d/dmg_sound_06.gb"
+  download "$snd/07-len%20sweep%20period%20sync.gb" 56bf5b0c18b996929c9b052ba5a02b450cb619bb6c24cc1d34ea20951c977bf7 "$d/dmg_sound_07.gb"
+  download "$snd/08-len%20ctr%20during%20power.gb" 31cb41f7be106a708ec0bc94f2a9d0b506d247cd591e9d0a2a6a960dc3bf6595 "$d/dmg_sound_08.gb"
+  download "$snd/09-wave%20read%20while%20on.gb" 378b86f6a25daa16855260d7ef0c24e48146ba05df434a0b5413983a1447e875 "$d/dmg_sound_09.gb"
+  download "$snd/10-wave%20trigger%20while%20on.gb" fa63c8ed7473411e54285d318e33bf23ff6d637ed2caa7555ddeaf80578e3279 "$d/dmg_sound_10.gb"
+  download "$snd/11-regs%20after%20power.gb" d27dab46e8b881028723f1975328572d38e25d295289b974cd698916a0be5dab "$d/dmg_sound_11.gb"
+  download "$snd/12-wave%20write%20while%20on.gb" 2efbecd2c6d40928d44f45da4f634626bcd2790165b3949aedfe377c73913774 "$d/dmg_sound_12.gb"
   download "$acid/releases/download/v1.0/dmg-acid2.gb" 464e14b7d42e7feea0b7ede42be7071dc88913f75b9ffa444299424b63d1dff1 "$d/dmg-acid2.gb"
   download "https://raw.githubusercontent.com/mattcurrie/dmg-acid2/8a98ce731f96dde032ffb22ec36dc985d78fdb18/img/reference-dmg.png" ca966d50895c7efef05838590d148c2cbfd7fba57dab986f25b35b4da71abb57 "$d/dmg-acid2.png"
+  echo "$TEST_ROMS" > "$d/version"
   mv "$dir.partial" "$dir"
 }
 

@@ -1,6 +1,7 @@
 //! The built-in DMG emulator: deterministic, headless, and driven by its caller one instruction
 //! or one frame at a time. `sprk run` puts it in a window.
 
+pub mod apu;
 pub mod bus;
 pub mod cart;
 pub mod cpu;

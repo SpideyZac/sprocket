@@ -49,12 +49,12 @@
 </table>
 <p>Battery-backed cartridge RAM is loaded from and saved to a <code>.sav</code> file next to the program.</p>
 <h3>Accuracy</h3>
-<p>The emulator models the SM83 CPU cycle by cycle (every memory access lands on the cycle the hardware makes it), the timer with its divider quirks, interrupts including the <code>halt</code> bug, the picture processor's modes, <code>STAT</code> interrupts and blocked VRAM and OAM access, OAM DMA, the joypad, and the serial port. It passes:</p>
+<p>The emulator models the SM83 CPU cycle by cycle (every memory access lands on the cycle the hardware makes it), the timer with its divider quirks, interrupts including the <code>halt</code> bug, the picture processor's modes, <code>STAT</code> interrupts and blocked VRAM and OAM access, OAM DMA, the joypad, the serial port, and the sound unit with its DMG quirks. It passes:</p>
 <ul>
   <li>Blargg's <code>cpu_instrs</code> (all 11 tests), <code>instr_timing</code>, and <code>mem_timing</code></li>
+  <li>Blargg's <code>dmg_sound</code> (all 12 tests)</li>
   <li><code>dmg-acid2</code>, pixel for pixel</li>
 </ul>
-<p>Sound is not emulated yet; the sound registers read and write as on the hardware but play nothing.</p>
 
 <h2>Hardware tips</h2>
 <ul>
