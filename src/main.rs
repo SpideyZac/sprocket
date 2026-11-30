@@ -4,7 +4,7 @@ use std::process::ExitCode;
 use sprk::load::SourceFile;
 
 const USAGE: &str = "usage: sprk check <file.spk>
-       sprk build <file.spk> [-o <out.gb>] [--test-dump]";
+       sprk build <file.spk> [-o <out.gb>] [-O0 | -O1] [--test-dump]";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -63,6 +63,8 @@ fn build(path: &str, rest: &[String]) -> ExitCode {
                 i += 1;
             }
             "--test-dump" => opts.test_dump = true,
+            "-O0" => opts.opt = sprk::codegen::OptLevel::O0,
+            "-O1" => opts.opt = sprk::codegen::OptLevel::O1,
             _ => return usage(),
         }
         i += 1;

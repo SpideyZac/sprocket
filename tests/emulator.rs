@@ -6,12 +6,12 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
-use sprk::codegen::{self, Dump, Options};
+use sprk::codegen::{self, Dump, OptLevel, Options};
 use sprk::interp::{self, Interp, Io, Trace};
 use sprk::ir::Module;
 use sprk::{build, load, sema};
 
-fn compile(src: &str) -> (Module, codegen::Rom) {
+fn compile(src: &str) -> Module {
     let (files, diags) = load::load_mem(&[("main.spk", src)]);
     assert!(diags.is_empty(), "load errors: {diags:#?}");
     let (program, diags) = sema::check(&files);
@@ -19,8 +19,7 @@ fn compile(src: &str) -> (Module, codegen::Rom) {
     assert!(msgs.is_empty(), "sema errors: {msgs:#?}");
     let module = build::build(&files, &program);
     module.verify().unwrap_or_else(|e| panic!("{e}"));
-    let rom = codegen::compile(&module, &Options { test_dump: true }).expect("compiles");
-    (module, rom)
+    module
 }
 
 fn tool(path: &str) -> PathBuf {
@@ -152,45 +151,76 @@ fn readback_mask(addr: u16) -> u8 {
     }
 }
 
-/// Runs `main` in the interpreter and in mGBA and checks they agree. Returns the dump.
+/// Runs `main` in the interpreter, and in mGBA compiled at each optimization level, and checks
+/// they all agree. Returns the optimized ROM's dump.
 fn check(src: &str) -> Dump {
-    let (module, rom) = compile(src);
+    let module = compile(src);
     let mut interp = Interp::new(&module, Hw::default()).expect("fits in memory");
     let main = module.fn_named("main").unwrap();
     let result = interp.call(main, &[]);
-    let dump = emulate(&rom.bytes);
-    match result {
-        Ok(v) => {
-            assert!(!dump.trapped, "the ROM trapped, the interpreter did not");
-            assert_eq!(dump.result, v.unwrap_or(0), "result of main");
+    let runs: Vec<(OptLevel, codegen::Rom, Dump)> = std::thread::scope(|s| {
+        let jobs: Vec<_> = [OptLevel::O0, OptLevel::O1]
+            .into_iter()
+            .map(|opt| {
+                let module = &module;
+                s.spawn(move || {
+                    let rom = codegen::compile(
+                        module,
+                        &Options {
+                            test_dump: true,
+                            opt,
+                        },
+                    )
+                    .expect("compiles");
+                    let dump = emulate(&rom.bytes);
+                    (opt, rom, dump)
+                })
+            })
+            .collect();
+        jobs.into_iter()
+            .map(|j| j.join().expect("emulates"))
+            .collect()
+    });
+    for (opt, rom, dump) in &runs {
+        match result {
+            Ok(v) => {
+                assert!(
+                    !dump.trapped,
+                    "{opt:?}: the ROM trapped, the interpreter did not"
+                );
+                assert_eq!(dump.result, v.unwrap_or(0), "{opt:?}: result of main");
+            }
+            Err(interp::Error::Trap(_)) => {
+                assert!(
+                    dump.trapped,
+                    "{opt:?}: the interpreter trapped, the ROM did not"
+                )
+            }
+            Err(e) => panic!("interpreter: {e:?}"),
         }
-        Err(interp::Error::Trap(_)) => {
-            assert!(dump.trapped, "the interpreter trapped, the ROM did not")
+        for (i, g) in module.globals.iter().enumerate() {
+            if g.addr.is_some() || g.readonly {
+                continue;
+            }
+            let at = rom.globals[i];
+            let emu: Vec<u8> = (0..g.size).map(|k| dump.byte(at + k)).collect();
+            assert_eq!(
+                interp.global(sprk::ir::GlobalId(i)),
+                &emu[..],
+                "{opt:?}: global `{}`",
+                g.name
+            );
         }
-        Err(e) => panic!("interpreter: {e:?}"),
-    }
-    for (i, g) in module.globals.iter().enumerate() {
-        if g.addr.is_some() || g.readonly {
-            continue;
+        for (&addr, &value) in interp.io.trace.written() {
+            let mask = readback_mask(addr);
+            assert_eq!(
+                dump.byte(addr) & mask,
+                value & mask,
+                "{opt:?}: hardware byte at {addr:#06X}"
+            );
         }
-        let at = rom.globals[i];
-        let emu: Vec<u8> = (0..g.size).map(|k| dump.byte(at + k)).collect();
-        assert_eq!(
-            interp.global(sprk::ir::GlobalId(i)),
-            &emu[..],
-            "global `{}`",
-            g.name
-        );
     }
-    for (&addr, &value) in interp.io.trace.written() {
-        let mask = readback_mask(addr);
-        assert_eq!(
-            dump.byte(addr) & mask,
-            value & mask,
-            "hardware byte at {addr:#06X}"
-        );
-    }
-    dump
+    runs.into_iter().last().expect("two runs").2
 }
 
 #[test]
@@ -867,7 +897,7 @@ fn random_programs_optimize_like_unoptimized() {
     for seed in 1..=count {
         let src = Gen::program(seed);
         let result = std::panic::catch_unwind(|| {
-            let (module, _) = compile(&src);
+            let module = compile(&src);
             let mut optimized = module.clone();
             sprk::opt::optimize(&mut optimized);
             optimized

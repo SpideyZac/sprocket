@@ -1,8 +1,8 @@
 //! SM83 code generation and linking: turns the IR into a Game Boy ROM image.
 //!
-//! Every virtual register has a fixed byte or two in its function's static frame, and frames
-//! overlap by call graph. Each IR instruction loads its operands into CPU registers, computes,
-//! and stores the result, so no register value lives across instructions. Multiplication,
+//! Every virtual register has a home from [`regalloc`]: a CPU register, or a byte or two in its
+//! function's static frame, and frames overlap by call graph. Each IR instruction works through
+//! `A` and `HL`, reading operands where they live and writing the result home. Multiplication,
 //! division, and shifts by a run-time amount call runtime routines that work on 32-bit values
 //! in high RAM, which covers 8- and 16-bit and fixed-point operands exactly.
 
@@ -12,13 +12,25 @@ use crate::ir::{
     self, Addr, Arg, Base, BinOp, CmpOp, Conv, Dest, FnId, GlobalId, Inst, Operand, Param, Ret,
     RetVal, Term, UnOp, VReg, Width,
 };
+use crate::regalloc::{self, Home};
 use crate::sm83::{Alu, Cond, Ind, Label, Op, R8, R16, Rot, Word};
+
+/// How hard to optimize.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum OptLevel {
+    /// None: every register its own bytes in memory.
+    #[default]
+    O0,
+    /// IR folding and dead code removal, register allocation, and peephole rewrites.
+    O1,
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct Options {
     /// Build for the emulator tests: a cartridge with battery RAM, and an exit that saves the
     /// machine's memory there (see [`Dump`]).
     pub test_dump: bool,
+    pub opt: OptLevel,
 }
 
 pub struct Rom {
@@ -85,17 +97,84 @@ struct Gen<'m> {
     fn_labels: Vec<Label>,
     /// Address of each global in RAM or hardware, or the label of its read-only data.
     global_at: Vec<Word>,
-    /// Per function: each register's address, each slot's address, and the aggregate return area.
-    reg_at: Vec<Vec<u16>>,
+    /// Per function: each register's home, each slot's address, and the aggregate return area.
+    homes: Vec<Vec<Loc>>,
     slot_at: Vec<Vec<u16>>,
     ret_at: Vec<u16>,
     rt: Runtime,
     /// The function being generated.
     cur: usize,
+    /// Whether a comparison feeding only a branch jumps on its flags.
+    fuse: bool,
+}
+
+/// Where a register lives, with frame offsets resolved to addresses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Loc {
+    Mem(u16),
+    R8(R8),
+    /// (low, high).
+    Pair(R8, R8),
+}
+
+/// Where one byte of an operand is.
+enum Byte {
+    Imm(u8),
+    Reg(R8),
+    Mem(u16),
+}
+
+fn invert(c: Cond) -> Cond {
+    match c {
+        Cond::Z => Cond::Nz,
+        Cond::Nz => Cond::Z,
+        Cond::C => Cond::Nc,
+        Cond::Nc => Cond::C,
+    }
+}
+
+/// Whether the code for `inst` may change `B` to `E`; see [`regalloc`].
+fn clobbers(inst: &Inst) -> bool {
+    match inst {
+        Inst::Call { .. } | Inst::MemCopy { .. } | Inst::MemSet { .. } => true,
+        Inst::Binary { op, .. } => !matches!(
+            op,
+            BinOp::Add | BinOp::Sub | BinOp::And | BinOp::Or | BinOp::Xor
+        ),
+        _ => false,
+    }
+}
+
+/// Which functions `main` can reach through calls.
+fn reachable(m: &ir::Module, main: FnId) -> Vec<bool> {
+    let mut seen = vec![false; m.fns.len()];
+    seen[main.0] = true;
+    let mut work = vec![main.0];
+    while let Some(f) = work.pop() {
+        for inst in m.fns[f].blocks.iter().flat_map(|b| &b.insts) {
+            if let Inst::Call { func, .. } = inst
+                && !seen[func.0]
+            {
+                seen[func.0] = true;
+                work.push(func.0);
+            }
+        }
+    }
+    seen
 }
 
 /// Compiles the program whose entry point is `main`.
 pub fn compile(m: &ir::Module, opts: &Options) -> Result<Rom, String> {
+    let optimized;
+    let m = match opts.opt {
+        OptLevel::O0 => m,
+        OptLevel::O1 => {
+            let mut o = m.clone();
+            crate::opt::optimize(&mut o);
+            optimized = o;
+            &optimized
+        }
+    };
     let main = m
         .fn_named("main")
         .ok_or("the program has no `main` function")?;
@@ -139,35 +218,68 @@ pub fn compile(m: &ir::Module, opts: &Options) -> Result<Rom, String> {
         });
     }
     let globals_end = ram;
-    let mut reg_at = Vec::new();
+    let live = match opts.opt {
+        OptLevel::O0 => vec![true; m.fns.len()],
+        OptLevel::O1 => reachable(m, main),
+    };
+    let allocs: Vec<regalloc::Alloc> = m
+        .fns
+        .iter()
+        .map(|f| match opts.opt {
+            OptLevel::O0 => regalloc::naive(f),
+            OptLevel::O1 => regalloc::allocate(f, clobbers),
+        })
+        .collect();
+    let mut homes = Vec::new();
     let mut slot_at = Vec::new();
     let mut ret_at = Vec::new();
-    let mut sizes = Vec::new();
-    for f in &m.fns {
-        let regs: u32 = f.vregs.iter().map(|w| u32::from(w.bytes())).sum();
-        let slots: u32 = f.slots.iter().map(|&s| u32::from(s)).sum();
-        let ret = match f.ret {
-            Ret::Mem(n) => u32::from(n),
-            _ => 0,
-        };
-        sizes.push(regs + slots + ret);
-    }
+    let sizes: Vec<u32> = m
+        .fns
+        .iter()
+        .zip(&allocs)
+        .zip(&live)
+        .map(|((f, alloc), &live)| {
+            let slots: u32 = f.slots.iter().map(|&s| u32::from(s)).sum();
+            let ret = match f.ret {
+                Ret::Mem(n) => u32::from(n),
+                _ => 0,
+            };
+            if live {
+                u32::from(alloc.size) + slots + ret
+            } else {
+                0
+            }
+        })
+        .collect();
     let offsets = m.frame_offsets(|f| sizes[f]);
     let mut frames_end = globals_end;
-    for (f, &off) in m.fns.iter().zip(&offsets) {
-        let mut at = globals_end + off;
+    for (((f, &off), alloc), &live) in m.fns.iter().zip(&offsets).zip(&allocs).zip(&live) {
+        let base = globals_end + off;
+        homes.push(
+            alloc
+                .homes
+                .iter()
+                .map(|h| match *h {
+                    Home::Mem(at) => Loc::Mem((base + u32::from(at)) as u16),
+                    Home::R8(r) => Loc::R8(r),
+                    Home::Pair(lo, hi) => Loc::Pair(lo, hi),
+                })
+                .collect(),
+        );
+        let mut at = base + u32::from(alloc.size);
         let mut take = |n: u32| {
             let a = at;
             at += n;
             a as u16
         };
-        reg_at.push(f.vregs.iter().map(|w| take(u32::from(w.bytes()))).collect());
         slot_at.push(f.slots.iter().map(|&s| take(u32::from(s))).collect());
         ret_at.push(match f.ret {
             Ret::Mem(n) => take(u32::from(n)),
             _ => 0,
         });
-        frames_end = frames_end.max(at);
+        if live {
+            frames_end = frames_end.max(at);
+        }
     }
     // Return addresses on the stack: one per call from the startup code down the deepest call
     // chain, plus one for a runtime routine called at the bottom.
@@ -185,17 +297,20 @@ pub fn compile(m: &ir::Module, opts: &Options) -> Result<Rom, String> {
         next_label,
         fn_labels,
         global_at,
-        reg_at,
+        homes,
         slot_at,
         ret_at,
         rt,
         cur: 0,
+        fuse: opts.opt == OptLevel::O1,
     };
     let image_label = g.label();
     g.startup(main, image_label, globals_end - u32::from(WRAM), opts);
     g.runtime(opts);
-    for f in 0..m.fns.len() {
-        g.function(f);
+    for (f, &live) in live.iter().enumerate() {
+        if live {
+            g.function(f);
+        }
     }
     for (i, global) in m.globals.iter().enumerate() {
         if let (None, true, Word::Label(l, _)) = (global.addr, global.readonly, g.global_at[i]) {
@@ -671,96 +786,140 @@ impl Gen<'_> {
         }
     }
 
-    fn reg(&self, r: VReg) -> u16 {
-        self.reg_at[self.cur][r.0 as usize]
+    fn loc(&self, r: VReg) -> Loc {
+        self.homes[self.cur][r.0 as usize]
     }
 
     fn width(&self, r: VReg) -> Width {
         self.m.fns[self.cur].vregs[r.0 as usize]
     }
 
-    /// `A` = the operand's low byte.
-    fn load_a(&mut self, o: Operand) {
+    /// Where byte `i` of an operand is.
+    fn byte(&self, o: Operand, i: u16) -> Byte {
         match o {
-            Operand::Imm(v) => self.op(Op::LdI(R8::A, v as u8)),
-            Operand::Reg(r) => self.op(Op::LdAAbs(Word::Abs(self.reg(r)))),
+            Operand::Imm(v) => Byte::Imm((v >> (8 * i)) as u8),
+            Operand::Reg(r) => match self.loc(r) {
+                Loc::Mem(at) => Byte::Mem(at + i),
+                Loc::R8(r) => Byte::Reg(r),
+                Loc::Pair(lo, hi) => Byte::Reg(if i == 0 { lo } else { hi }),
+            },
         }
     }
 
-    /// `A` = the operand's high byte.
-    fn load_a_hi(&mut self, o: Operand) {
-        match o {
-            Operand::Imm(v) => self.op(Op::LdI(R8::A, (v >> 8) as u8)),
-            Operand::Reg(r) => self.op(Op::LdAAbs(Word::Abs(self.reg(r) + 1))),
+    /// `A` = byte `i` of an operand.
+    fn ld_a(&mut self, o: Operand, i: u16) {
+        match self.byte(o, i) {
+            Byte::Imm(v) => self.op(Op::LdI(R8::A, v)),
+            Byte::Reg(r) => self.op(Op::Ld(R8::A, r)),
+            Byte::Mem(at) => self.op(Op::LdAAbs(Word::Abs(at))),
+        }
+    }
+
+    /// Byte `i` of `r` = `A`.
+    fn st_a(&mut self, r: VReg, i: u16) {
+        match self.byte(Operand::Reg(r), i) {
+            Byte::Reg(d) => self.op(Op::Ld(d, R8::A)),
+            Byte::Mem(at) => self.op(Op::StAAbs(Word::Abs(at))),
+            Byte::Imm(_) => unreachable!("registers are not immediates"),
+        }
+    }
+
+    /// `A` = `A` op byte `i` of an operand. Uses `HL` for an operand in memory.
+    fn alu(&mut self, op: Alu, o: Operand, i: u16) {
+        match self.byte(o, i) {
+            Byte::Imm(v) => self.op(Op::ArithI(op, v)),
+            Byte::Reg(r) => self.op(Op::Arith(op, r)),
+            Byte::Mem(at) => self.ops([Op::Ld16(R16::Hl, Word::Abs(at)), Op::Arith(op, R8::HlInd)]),
+        }
+    }
+
+    /// Byte `i` of `dst` = byte `j` of `src`.
+    fn mov(&mut self, dst: VReg, i: u16, src: Operand, j: u16) {
+        let from = self.byte(src, j);
+        match (self.byte(Operand::Reg(dst), i), from) {
+            (Byte::Reg(d), Byte::Reg(s)) if d == s => {}
+            (Byte::Reg(d), Byte::Reg(s)) => self.op(Op::Ld(d, s)),
+            (Byte::Reg(d), Byte::Imm(v)) => self.op(Op::LdI(d, v)),
+            _ => {
+                self.ld_a(src, j);
+                self.st_a(dst, i);
+            }
         }
     }
 
     /// `HL` = a 16-bit operand.
     fn load_hl(&mut self, o: Operand) {
-        match o {
-            Operand::Imm(v) => self.op(Op::Ld16(R16::Hl, Word::Abs(v))),
-            Operand::Reg(r) => {
-                let at = self.reg(r);
-                self.ops([
-                    Op::LdAAbs(Word::Abs(at)),
-                    Op::Ld(R8::L, R8::A),
-                    Op::LdAAbs(Word::Abs(at + 1)),
-                    Op::Ld(R8::H, R8::A),
-                ]);
-            }
+        match (o, self.byte(o, 0), self.byte(o, 1)) {
+            (Operand::Imm(v), ..) => self.op(Op::Ld16(R16::Hl, Word::Abs(v))),
+            (_, Byte::Reg(lo), Byte::Reg(hi)) => self.ops([Op::Ld(R8::L, lo), Op::Ld(R8::H, hi)]),
+            (_, Byte::Mem(at), _) => self.ops([
+                Op::Ld16(R16::Hl, Word::Abs(at)),
+                Op::LdA(Ind::HlInc),
+                Op::Ld(R8::H, R8::HlInd),
+                Op::Ld(R8::L, R8::A),
+            ]),
+            _ => unreachable!("16-bit registers live in a pair or in memory"),
         }
-    }
-
-    /// `DE` = a 16-bit operand.
-    fn load_de(&mut self, o: Operand) {
-        match o {
-            Operand::Imm(v) => self.op(Op::Ld16(R16::De, Word::Abs(v))),
-            Operand::Reg(r) => {
-                let at = self.reg(r);
-                self.ops([
-                    Op::LdAAbs(Word::Abs(at)),
-                    Op::Ld(R8::E, R8::A),
-                    Op::LdAAbs(Word::Abs(at + 1)),
-                    Op::Ld(R8::D, R8::A),
-                ]);
-            }
-        }
-    }
-
-    fn store_a(&mut self, r: VReg) {
-        self.op(Op::StAAbs(Word::Abs(self.reg(r))));
     }
 
     fn store_hl(&mut self, r: VReg) {
-        let at = self.reg(r);
-        self.ops([
-            Op::Ld(R8::A, R8::L),
-            Op::StAAbs(Word::Abs(at)),
-            Op::Ld(R8::A, R8::H),
-            Op::StAAbs(Word::Abs(at + 1)),
-        ]);
+        match (self.byte(Operand::Reg(r), 0), self.byte(Operand::Reg(r), 1)) {
+            (Byte::Reg(lo), Byte::Reg(hi)) => self.ops([Op::Ld(lo, R8::L), Op::Ld(hi, R8::H)]),
+            _ => self.ops([
+                Op::Ld(R8::A, R8::L),
+                Op::StAAbs(self.abs(r, 0)),
+                Op::Ld(R8::A, R8::H),
+                Op::StAAbs(self.abs(r, 1)),
+            ]),
+        }
     }
 
-    /// `HL` = the address. Uses `A`, `BC`, and `HL` only.
-    fn addr_hl(&mut self, a: &Addr) {
+    fn abs(&self, r: VReg, i: u16) -> Word {
+        match self.byte(Operand::Reg(r), i) {
+            Byte::Mem(at) => Word::Abs(at),
+            _ => unreachable!("only for registers in memory"),
+        }
+    }
+
+    /// The address as a constant, if it does not depend on a register.
+    fn const_addr(&self, a: &Addr) -> Option<Word> {
         match a.base {
-            Base::Global(g) => {
-                let w = match self.global_at[g.0] {
-                    Word::Abs(v) => Word::Abs(v.wrapping_add(a.offset)),
-                    Word::Label(l, off) => Word::Label(l, off.wrapping_add(a.offset)),
-                };
-                self.op(Op::Ld16(R16::Hl, w));
-            }
-            Base::Slot(s) => {
-                let at = self.slot_at[self.cur][s.0 as usize].wrapping_add(a.offset);
-                self.op(Op::Ld16(R16::Hl, Word::Abs(at)));
-            }
-            Base::Reg(r) => {
-                self.load_hl(Operand::Reg(r));
-                if a.offset != 0 {
-                    self.ops([Op::Ld16(R16::Bc, Word::Abs(a.offset)), Op::AddHl(R16::Bc)]);
+            Base::Global(g) => Some(match self.global_at[g.0] {
+                Word::Abs(v) => Word::Abs(v.wrapping_add(a.offset)),
+                Word::Label(l, off) => Word::Label(l, off.wrapping_add(a.offset)),
+            }),
+            Base::Slot(s) => Some(Word::Abs(
+                self.slot_at[self.cur][s.0 as usize].wrapping_add(a.offset),
+            )),
+            Base::Reg(_) => None,
+        }
+    }
+
+    /// `HL` = the address. Uses `A` and `HL` only.
+    fn addr_hl(&mut self, a: &Addr) {
+        if let Some(w) = self.const_addr(a) {
+            self.op(Op::Ld16(R16::Hl, w));
+            return;
+        }
+        let Base::Reg(r) = a.base else {
+            unreachable!("other bases are constant")
+        };
+        self.load_hl(Operand::Reg(r));
+        match a.offset {
+            0 => {}
+            k @ 1..=3 => {
+                for _ in 0..k {
+                    self.op(Op::Inc16(R16::Hl));
                 }
             }
+            k => self.ops([
+                Op::Ld(R8::A, R8::L),
+                Op::ArithI(Alu::Add, k as u8),
+                Op::Ld(R8::L, R8::A),
+                Op::Ld(R8::A, R8::H),
+                Op::ArithI(Alu::Adc, (k >> 8) as u8),
+                Op::Ld(R8::H, R8::A),
+            ]),
         }
     }
 
@@ -774,41 +933,46 @@ impl Gen<'_> {
 
     /// Loads a 32-bit runtime operand at `at` from `o`, of width `w`, extending it.
     fn load32(&mut self, at: u8, o: Operand, w: Width, signed: bool) {
-        self.load_a(o);
-        self.op(Op::SthA(at));
-        let mut top = at;
-        if w == Width::W16 {
-            self.load_a_hi(o);
-            self.op(Op::SthA(at + 1));
-            top = at + 1;
+        for i in 0..w.bytes() {
+            self.ld_a(o, i);
+            self.op(Op::SthA(at + i as u8));
         }
         if signed {
             self.ops([Op::Rla, Op::Arith(Alu::Sbc, R8::A)]);
         } else {
             self.op(Op::Arith(Alu::Xor, R8::A));
         }
-        for i in top + 1..at + 4 {
-            self.op(Op::SthA(i));
+        for i in w.bytes() as u8..4 {
+            self.op(Op::SthA(at + i));
         }
     }
 
     /// Stores the low bytes of the 32-bit value at `at` into `dst`.
     fn store32(&mut self, at: u8, dst: VReg) {
-        let to = self.reg(dst);
-        self.ops([Op::LdhA(at), Op::StAAbs(Word::Abs(to))]);
-        if self.width(dst) == Width::W16 {
-            self.ops([Op::LdhA(at + 1), Op::StAAbs(Word::Abs(to + 1))]);
+        for i in 0..self.width(dst).bytes() {
+            self.op(Op::LdhA(at + i as u8));
+            self.st_a(dst, i);
         }
     }
 
     /// `DE` = a shift amount, zero-extended.
     fn amount_de(&mut self, o: Operand) {
         match o {
+            Operand::Imm(v) => self.op(Op::Ld16(R16::De, Word::Abs(v))),
             Operand::Reg(r) if self.width(r) == Width::W8 => {
-                self.load_a(o);
+                self.ld_a(o, 0);
                 self.ops([Op::Ld(R8::E, R8::A), Op::LdI(R8::D, 0)]);
             }
-            _ => self.load_de(o),
+            Operand::Reg(_) => match (self.byte(o, 0), self.byte(o, 1)) {
+                (Byte::Reg(R8::E), Byte::Reg(R8::D)) => {}
+                (Byte::Reg(lo), Byte::Reg(hi)) => self.ops([Op::Ld(R8::E, lo), Op::Ld(R8::D, hi)]),
+                _ => {
+                    self.ld_a(o, 0);
+                    self.op(Op::Ld(R8::E, R8::A));
+                    self.ld_a(o, 1);
+                    self.op(Op::Ld(R8::D, R8::A));
+                }
+            },
         }
     }
 
@@ -816,59 +980,87 @@ impl Gen<'_> {
         self.op(Op::Call(None, Word::Label(l, 0)));
     }
 
+    fn jump(&mut self, cc: Option<Cond>, l: Label) {
+        self.op(Op::Jp(cc, Word::Label(l, 0)));
+    }
+
     fn function(&mut self, f: usize) {
         self.cur = f;
         let func = &self.m.fns[f];
+        let live_out = if self.fuse {
+            func.live_out()
+        } else {
+            Vec::new()
+        };
         let block_labels: Vec<Label> = func.blocks.iter().map(|_| self.label()).collect();
         let entry = self.fn_labels[f];
         self.at(entry);
         for (i, block) in func.blocks.iter().enumerate() {
             self.at(block_labels[i]);
-            for inst in &block.insts {
+            let mut insts = &block.insts[..];
+            let mut flags = None;
+            // A comparison only the branch reads sets the flags the branch jumps on.
+            if let (
+                Some(Inst::Cmp {
+                    op,
+                    width,
+                    dst,
+                    a,
+                    b,
+                }),
+                Term::Branch {
+                    cond: Operand::Reg(c),
+                    ..
+                },
+            ) = (insts.last(), &block.term)
+                && self.fuse
+                && c == dst
+                && !live_out[i].contains(*dst)
+            {
+                let last = insts.len() - 1;
+                for inst in &insts[..last] {
+                    self.inst(inst);
+                }
+                insts = &[];
+                flags = Some(self.cmp_flags(*op, *width, *a, *b));
+            }
+            for inst in insts {
                 self.inst(inst);
             }
             let next = block_labels.get(i + 1).copied();
-            self.term(&block.term, &block_labels, next);
+            self.term(&block.term, &block_labels, next, flags);
         }
     }
 
     fn inst(&mut self, inst: &Inst) {
         match inst {
-            Inst::Copy { dst, src } => match self.width(*dst) {
-                Width::W8 => {
-                    self.load_a(*src);
-                    self.store_a(*dst);
+            Inst::Copy { dst, src } => match (self.loc(*dst), src) {
+                (Loc::Pair(R8::C, R8::B), Operand::Imm(v)) => {
+                    self.op(Op::Ld16(R16::Bc, Word::Abs(*v)))
                 }
-                Width::W16 => {
-                    self.load_hl(*src);
-                    self.store_hl(*dst);
+                (Loc::Pair(R8::E, R8::D), Operand::Imm(v)) => {
+                    self.op(Op::Ld16(R16::De, Word::Abs(*v)))
+                }
+                _ => {
+                    for i in 0..self.width(*dst).bytes() {
+                        self.mov(*dst, i, *src, i);
+                    }
                 }
             },
-            Inst::Unary { op, dst, src } => match self.width(*dst) {
-                Width::W8 => {
-                    self.load_a(*src);
+            Inst::Unary { op, dst, src } => {
+                let w = self.width(*dst);
+                for i in 0..w.bytes() {
+                    self.ld_a(*src, i);
                     self.op(Op::Cpl);
-                    if *op == UnOp::Neg {
-                        self.op(Op::Inc(R8::A));
+                    match (op, w, i) {
+                        (UnOp::Not, ..) => {}
+                        (UnOp::Neg, Width::W8, _) => self.op(Op::Inc(R8::A)),
+                        (UnOp::Neg, Width::W16, 0) => self.op(Op::ArithI(Alu::Add, 1)),
+                        (UnOp::Neg, Width::W16, _) => self.op(Op::ArithI(Alu::Adc, 0)),
                     }
-                    self.store_a(*dst);
+                    self.st_a(*dst, i);
                 }
-                Width::W16 => {
-                    self.load_hl(*src);
-                    self.ops([
-                        Op::Ld(R8::A, R8::L),
-                        Op::Cpl,
-                        Op::Ld(R8::L, R8::A),
-                        Op::Ld(R8::A, R8::H),
-                        Op::Cpl,
-                        Op::Ld(R8::H, R8::A),
-                    ]);
-                    if *op == UnOp::Neg {
-                        self.op(Op::Inc16(R16::Hl));
-                    }
-                    self.store_hl(*dst);
-                }
-            },
+            }
             Inst::Binary { op, dst, a, b } => self.binary(*op, *dst, *a, *b),
             Inst::Cmp {
                 op,
@@ -876,53 +1068,71 @@ impl Gen<'_> {
                 dst,
                 a,
                 b,
-            } => self.cmp(*op, *width, *dst, *a, *b),
-            Inst::Conv { op, dst, src } => {
-                self.load_a(*src);
-                let at = self.reg(*dst);
-                match op {
-                    Conv::Trunc => self.store_a(*dst),
-                    Conv::Zext => self.ops([
-                        Op::StAAbs(Word::Abs(at)),
-                        Op::Arith(Alu::Xor, R8::A),
-                        Op::StAAbs(Word::Abs(at + 1)),
-                    ]),
-                    Conv::Sext => self.ops([
-                        Op::StAAbs(Word::Abs(at)),
-                        Op::Rla,
-                        Op::Arith(Alu::Sbc, R8::A),
-                        Op::StAAbs(Word::Abs(at + 1)),
-                    ]),
+            } => {
+                let cc = self.cmp_flags(*op, *width, *a, *b);
+                match cc {
+                    Cond::Z | Cond::Nz => {
+                        let skip = if cc == Cond::Z { Cond::Nz } else { Cond::Z };
+                        self.ops([Op::LdI(R8::A, 0), Op::Jr(Some(skip), 1), Op::Inc(R8::A)]);
+                    }
+                    Cond::C => self.ops([Op::Arith(Alu::Sbc, R8::A), Op::ArithI(Alu::And, 1)]),
+                    Cond::Nc => {
+                        self.ops([Op::Ccf, Op::Arith(Alu::Sbc, R8::A), Op::ArithI(Alu::And, 1)])
+                    }
                 }
+                self.st_a(*dst, 0);
             }
-            Inst::AddrOf { dst, addr } => {
-                self.addr_hl(addr);
-                self.store_hl(*dst);
-            }
+            Inst::Conv { op, dst, src } => match op {
+                Conv::Trunc => self.mov(*dst, 0, *src, 0),
+                Conv::Zext => {
+                    self.mov(*dst, 0, *src, 0);
+                    self.mov(*dst, 1, Operand::Imm(0), 0);
+                }
+                Conv::Sext => {
+                    self.ld_a(*src, 0);
+                    self.st_a(*dst, 0);
+                    self.ops([Op::Rla, Op::Arith(Alu::Sbc, R8::A)]);
+                    self.st_a(*dst, 1);
+                }
+            },
+            Inst::AddrOf { dst, addr } => match (self.loc(*dst), self.const_addr(addr)) {
+                (Loc::Pair(R8::C, R8::B), Some(w)) => self.op(Op::Ld16(R16::Bc, w)),
+                (Loc::Pair(R8::E, R8::D), Some(w)) => self.op(Op::Ld16(R16::De, w)),
+                _ => {
+                    self.addr_hl(addr);
+                    self.store_hl(*dst);
+                }
+            },
             Inst::Load { dst, addr, .. } => {
                 self.addr_hl(addr);
-                let at = self.reg(*dst);
-                match self.width(*dst) {
-                    Width::W8 => self.ops([Op::Ld(R8::A, R8::HlInd), Op::StAAbs(Word::Abs(at))]),
-                    Width::W16 => self.ops([
-                        Op::LdA(Ind::HlInc),
-                        Op::StAAbs(Word::Abs(at)),
-                        Op::Ld(R8::A, R8::HlInd),
-                        Op::StAAbs(Word::Abs(at + 1)),
-                    ]),
+                let w = self.width(*dst);
+                for i in 0..w.bytes() {
+                    if i > 0 {
+                        self.op(Op::Inc16(R16::Hl));
+                    }
+                    match self.byte(Operand::Reg(*dst), i) {
+                        Byte::Reg(r) => self.op(Op::Ld(r, R8::HlInd)),
+                        _ => {
+                            self.op(Op::Ld(R8::A, R8::HlInd));
+                            self.st_a(*dst, i);
+                        }
+                    }
                 }
             }
             Inst::Store {
                 width, addr, src, ..
             } => {
                 self.addr_hl(addr);
-                self.load_a(*src);
-                match width {
-                    Width::W8 => self.op(Op::Ld(R8::HlInd, R8::A)),
-                    Width::W16 => {
-                        self.op(Op::StA(Ind::HlInc));
-                        self.load_a_hi(*src);
-                        self.op(Op::Ld(R8::HlInd, R8::A));
+                for i in 0..width.bytes() {
+                    if i > 0 {
+                        self.op(Op::Inc16(R16::Hl));
+                    }
+                    match self.byte(*src, i) {
+                        Byte::Imm(v) => self.op(Op::LdI(R8::HlInd, v)),
+                        Byte::Reg(r) => self.op(Op::Ld(R8::HlInd, r)),
+                        Byte::Mem(at) => {
+                            self.ops([Op::LdAAbs(Word::Abs(at)), Op::Ld(R8::HlInd, R8::A)])
+                        }
                     }
                 }
             }
@@ -954,28 +1164,17 @@ impl Gen<'_> {
             BinOp::Xor => Some((Alu::Xor, Alu::Xor)),
             _ => None,
         };
+        if let (BinOp::Add | BinOp::Sub, Operand::Reg(r), Operand::Imm(1)) = (op, a, b)
+            && self.loc(r) == self.loc(dst)
+            && self.step(op == BinOp::Add, dst)
+        {
+            return;
+        }
         if let Some((lo, hi)) = alu {
-            match w {
-                Width::W8 => {
-                    self.load_a(b);
-                    self.op(Op::Ld(R8::B, R8::A));
-                    self.load_a(a);
-                    self.op(Op::Arith(lo, R8::B));
-                    self.store_a(dst);
-                }
-                Width::W16 => {
-                    self.load_de(b);
-                    self.load_hl(a);
-                    self.ops([
-                        Op::Ld(R8::A, R8::L),
-                        Op::Arith(lo, R8::E),
-                        Op::Ld(R8::L, R8::A),
-                        Op::Ld(R8::A, R8::H),
-                        Op::Arith(hi, R8::D),
-                        Op::Ld(R8::H, R8::A),
-                    ]);
-                    self.store_hl(dst);
-                }
+            for i in 0..w.bytes() {
+                self.ld_a(a, i);
+                self.alu(if i == 0 { lo } else { hi }, b, i);
+                self.st_a(dst, i);
             }
             return;
         }
@@ -1020,9 +1219,9 @@ impl Gen<'_> {
             }
             BinOp::FixDiv(frac) => {
                 self.load32(ACC, a, w, true);
+                self.load32(OPND, b, w, true);
                 self.op(Op::Ld16(R16::De, Word::Abs(u16::from(frac))));
                 self.call_rt(rt.shl32);
-                self.load32(OPND, b, w, true);
                 self.call_rt(rt.sdiv32);
                 self.store32(ACC, dst);
             }
@@ -1030,105 +1229,131 @@ impl Gen<'_> {
         }
     }
 
-    /// Sets `dst` to 1 or 0 from the flags: Z set (`Some(true)`), Z clear (`Some(false)`), or
-    /// carry set (`None`).
-    fn cmp(&mut self, op: CmpOp, w: Width, dst: VReg, a: Operand, b: Operand) {
-        let signed = matches!(op, CmpOp::LtS | CmpOp::LeS);
+    /// Adds or subtracts 1 in place with `inc` or `dec`, if `r`'s home allows it.
+    fn step(&mut self, up: bool, r: VReg) -> bool {
+        let pair = |p| if up { Op::Inc16(p) } else { Op::Dec16(p) };
+        let byte = |r| if up { Op::Inc(r) } else { Op::Dec(r) };
+        match (self.width(r), self.loc(r)) {
+            (Width::W8, Loc::R8(x)) => self.op(byte(x)),
+            (Width::W8, Loc::Mem(at)) => {
+                self.ops([Op::Ld16(R16::Hl, Word::Abs(at)), byte(R8::HlInd)]);
+            }
+            (Width::W16, Loc::Pair(R8::C, R8::B)) => self.op(pair(R16::Bc)),
+            (Width::W16, Loc::Pair(R8::E, R8::D)) => self.op(pair(R16::De)),
+            _ => return false,
+        }
+        true
+    }
+
+    /// Compares and returns the flag condition that holds when the comparison does.
+    fn cmp_flags(&mut self, op: CmpOp, w: Width, a: Operand, b: Operand) -> Cond {
         // `a <= b` is `!(b < a)`.
         let (x, y) = if matches!(op, CmpOp::LeU | CmpOp::LeS) {
             (b, a)
         } else {
             (a, b)
         };
-        let flip = |g: &mut Self| {
-            if signed {
-                g.op(Op::ArithI(Alu::Xor, 0x80));
+        match (op, w) {
+            (CmpOp::Eq | CmpOp::Ne, _) => {
+                let done = self.label();
+                for i in 0..w.bytes() {
+                    if i > 0 {
+                        self.jump(Some(Cond::Nz), done);
+                    }
+                    self.ld_a(x, i);
+                    self.alu(Alu::Cp, y, i);
+                }
+                self.at(done);
             }
-        };
-        match w {
-            Width::W8 => {
-                self.load_a(y);
-                flip(self);
-                self.op(Op::Ld(R8::B, R8::A));
-                self.load_a(x);
-                flip(self);
-                self.op(Op::Arith(Alu::Cp, R8::B));
-            }
-            Width::W16 => {
-                self.load_de(y);
-                self.load_hl(x);
-                if matches!(op, CmpOp::Eq | CmpOp::Ne) {
+            (CmpOp::LtU | CmpOp::LeU, _) => self.sub_flags(x, y, w),
+            (CmpOp::LtS | CmpOp::LeS, Width::W8) => {
+                if let Operand::Imm(v) = y {
+                    self.ld_a(x, 0);
                     self.ops([
-                        Op::Ld(R8::A, R8::L),
-                        Op::Arith(Alu::Xor, R8::E),
-                        Op::Ld(R8::B, R8::A),
-                        Op::Ld(R8::A, R8::H),
-                        Op::Arith(Alu::Xor, R8::D),
-                        Op::Arith(Alu::Or, R8::B),
+                        Op::ArithI(Alu::Xor, 0x80),
+                        Op::ArithI(Alu::Cp, v as u8 ^ 0x80),
                     ]);
                 } else {
-                    if signed {
-                        self.ops([
-                            Op::Ld(R8::A, R8::H),
-                            Op::ArithI(Alu::Xor, 0x80),
-                            Op::Ld(R8::H, R8::A),
-                            Op::Ld(R8::A, R8::D),
-                            Op::ArithI(Alu::Xor, 0x80),
-                            Op::Ld(R8::D, R8::A),
-                        ]);
-                    }
-                    self.ops([
-                        Op::Ld(R8::A, R8::L),
-                        Op::Arith(Alu::Sub, R8::E),
-                        Op::Ld(R8::A, R8::H),
-                        Op::Arith(Alu::Sbc, R8::D),
-                    ]);
+                    self.ld_a(y, 0);
+                    self.ops([Op::ArithI(Alu::Xor, 0x80), Op::Ld(R8::L, R8::A)]);
+                    self.ld_a(x, 0);
+                    self.ops([Op::ArithI(Alu::Xor, 0x80), Op::Arith(Alu::Cp, R8::L)]);
                 }
+            }
+            (CmpOp::LtS | CmpOp::LeS, Width::W16) => {
+                // With equal signs, the unsigned comparison decides; otherwise `x` is less
+                // when it is negative.
+                let same = self.label();
+                let done = self.label();
+                self.ld_a(x, 1);
+                self.alu(Alu::Xor, y, 1);
+                self.op(Op::Rla);
+                self.jump(Some(Cond::Nc), same);
+                self.ld_a(x, 1);
+                self.op(Op::Rla);
+                self.jump(None, done);
+                self.at(same);
+                self.sub_flags(x, y, w);
+                self.at(done);
             }
         }
         match op {
-            CmpOp::Eq | CmpOp::Ne => {
-                let skip_if = if op == CmpOp::Eq { Cond::Nz } else { Cond::Z };
-                self.ops([Op::LdI(R8::A, 0), Op::Jr(Some(skip_if), 1), Op::Inc(R8::A)]);
-            }
-            CmpOp::LtU | CmpOp::LtS => {
-                self.ops([Op::Arith(Alu::Sbc, R8::A), Op::ArithI(Alu::And, 1)]);
-            }
-            CmpOp::LeU | CmpOp::LeS => {
-                self.ops([Op::Ccf, Op::Arith(Alu::Sbc, R8::A), Op::ArithI(Alu::And, 1)]);
-            }
+            CmpOp::Eq => Cond::Z,
+            CmpOp::Ne => Cond::Nz,
+            CmpOp::LtU | CmpOp::LtS => Cond::C,
+            CmpOp::LeU | CmpOp::LeS => Cond::Nc,
         }
-        self.store_a(dst);
+    }
+
+    /// Carry = `x < y`, unsigned.
+    fn sub_flags(&mut self, x: Operand, y: Operand, w: Width) {
+        for i in 0..w.bytes() {
+            self.ld_a(x, i);
+            let op = match (w, i) {
+                (Width::W8, _) => Alu::Cp,
+                (_, 0) => Alu::Sub,
+                _ => Alu::Sbc,
+            };
+            self.alu(op, y, i);
+        }
     }
 
     fn call(&mut self, func: FnId, args: &[Arg], dst: Option<&Dest>) {
         let callee = &self.m.fns[func.0];
+        // Values first: block copies clobber the registers they might be in.
         for (arg, param) in args.iter().zip(&callee.params) {
-            match (arg, param) {
+            let (o, w, to) = match (arg, param) {
                 (Arg::Value(o), Param::Reg(r)) => {
-                    let to = self.reg_at[func.0][r.0 as usize];
-                    let w = callee.vregs[r.0 as usize];
-                    self.store_operand(*o, w, to);
+                    let Loc::Mem(at) = self.homes[func.0][r.0 as usize] else {
+                        unreachable!("parameters live in memory")
+                    };
+                    (*o, callee.vregs[r.0 as usize], at)
                 }
                 (Arg::Value(o), Param::Scalar(s, w)) => {
-                    let to = self.slot_at[func.0][s.0 as usize];
-                    self.store_operand(*o, *w, to);
+                    (*o, *w, self.slot_at[func.0][s.0 as usize])
                 }
-                (Arg::Mem(a), Param::Mem(s)) => {
-                    let to = self.slot_at[func.0][s.0 as usize];
-                    let len = callee.slots[s.0 as usize];
-                    self.op(Op::Ld16(R16::De, Word::Abs(to)));
-                    self.addr_hl(a);
-                    self.call_memcpy(len);
-                }
+                (Arg::Mem(_), Param::Mem(_)) => continue,
                 _ => unreachable!("the IR verifier checks argument kinds"),
+            };
+            for i in 0..w.bytes() {
+                self.ld_a(o, i);
+                self.op(Op::StAAbs(Word::Abs(to + i)));
+            }
+        }
+        for (arg, param) in args.iter().zip(&callee.params) {
+            if let (Arg::Mem(a), Param::Mem(s)) = (arg, param) {
+                let to = self.slot_at[func.0][s.0 as usize];
+                let len = callee.slots[s.0 as usize];
+                self.op(Op::Ld16(R16::De, Word::Abs(to)));
+                self.addr_hl(a);
+                self.call_memcpy(len);
             }
         }
         self.op(Op::Call(None, Word::Label(self.fn_labels[func.0], 0)));
         match dst {
             None => {}
             Some(Dest::Reg(r)) => match self.width(*r) {
-                Width::W8 => self.store_a(*r),
+                Width::W8 => self.st_a(*r, 0),
                 Width::W16 => self.store_hl(*r),
             },
             Some(Dest::Mem(a)) => {
@@ -1147,29 +1372,28 @@ impl Gen<'_> {
         }
     }
 
-    /// Stores an operand of width `w` at a fixed address.
-    fn store_operand(&mut self, o: Operand, w: Width, to: u16) {
-        self.load_a(o);
-        self.op(Op::StAAbs(Word::Abs(to)));
-        if w == Width::W16 {
-            self.load_a_hi(o);
-            self.op(Op::StAAbs(Word::Abs(to + 1)));
-        }
-    }
-
-    fn term(&mut self, term: &Term, labels: &[Label], next: Option<Label>) {
-        let to = |b: ir::BlockId| Word::Label(labels[b.0 as usize], 0);
+    /// `flags` is set when the block's comparison left the branch condition in the flags.
+    fn term(&mut self, term: &Term, labels: &[Label], next: Option<Label>, flags: Option<Cond>) {
+        let label = |b: &ir::BlockId| labels[b.0 as usize];
         match term {
             Term::Jump(b) => {
-                if Some(labels[b.0 as usize]) != next {
-                    self.op(Op::Jp(None, to(*b)));
+                if Some(label(b)) != next {
+                    self.jump(None, label(b));
                 }
             }
             Term::Branch { cond, then, els } => {
-                self.load_a(*cond);
-                self.ops([Op::Arith(Alu::Or, R8::A), Op::Jp(Some(Cond::Nz), to(*then))]);
-                if Some(labels[els.0 as usize]) != next {
-                    self.op(Op::Jp(None, to(*els)));
+                let cc = flags.unwrap_or_else(|| {
+                    self.ld_a(*cond, 0);
+                    self.op(Op::Arith(Alu::Or, R8::A));
+                    Cond::Nz
+                });
+                if Some(label(then)) == next {
+                    self.jump(Some(invert(cc)), label(els));
+                } else {
+                    self.jump(Some(cc), label(then));
+                    if Some(label(els)) != next {
+                        self.jump(None, label(els));
+                    }
                 }
             }
             Term::Switch {
@@ -1180,36 +1404,32 @@ impl Gen<'_> {
             } => {
                 match width {
                     Width::W8 => {
-                        self.load_a(*value);
+                        self.ld_a(*value, 0);
                         for (v, b) in cases {
-                            self.ops([
-                                Op::ArithI(Alu::Cp, *v as u8),
-                                Op::Jp(Some(Cond::Z), to(*b)),
-                            ]);
+                            self.op(Op::ArithI(Alu::Cp, *v as u8));
+                            self.jump(Some(Cond::Z), label(b));
                         }
                     }
                     Width::W16 => {
                         self.load_hl(*value);
                         for (v, b) in cases {
                             let skip = self.label();
-                            self.ops([
-                                Op::Ld(R8::A, R8::L),
-                                Op::ArithI(Alu::Cp, *v as u8),
-                                Op::Jp(Some(Cond::Nz), Word::Label(skip, 0)),
-                                Op::Ld(R8::A, R8::H),
-                                Op::ArithI(Alu::Cp, (*v >> 8) as u8),
-                                Op::Jp(Some(Cond::Z), to(*b)),
-                            ]);
+                            self.ops([Op::Ld(R8::A, R8::L), Op::ArithI(Alu::Cp, *v as u8)]);
+                            self.jump(Some(Cond::Nz), skip);
+                            self.ops([Op::Ld(R8::A, R8::H), Op::ArithI(Alu::Cp, (*v >> 8) as u8)]);
+                            self.jump(Some(Cond::Z), label(b));
                             self.at(skip);
                         }
                     }
                 }
-                self.op(Op::Jp(None, to(*default)));
+                if Some(label(default)) != next {
+                    self.jump(None, label(default));
+                }
             }
             Term::Return(None) => self.op(Op::Ret(None)),
             Term::Return(Some(RetVal::Value(o))) => {
                 match self.m.fns[self.cur].ret {
-                    Ret::Value(Width::W8) => self.load_a(*o),
+                    Ret::Value(Width::W8) => self.ld_a(*o, 0),
                     _ => self.load_hl(*o),
                 }
                 self.op(Op::Ret(None));
@@ -1224,7 +1444,7 @@ impl Gen<'_> {
                 self.call_memcpy(len);
                 self.op(Op::Ret(None));
             }
-            Term::Trap(_) => self.op(Op::Jp(None, Word::Label(self.rt.trap, 0))),
+            Term::Trap(_) => self.jump(None, self.rt.trap),
         }
     }
 }
@@ -1322,7 +1542,14 @@ mod tests {
             let (files, _) = load_mem(&[("main.spk", "u8 g = 1; void main() { g++; }")]);
             let (program, _) = crate::sema::check(&files);
             let module = crate::build::build(&files, &program);
-            let rom = compile(&module, &Options { test_dump }).unwrap();
+            let rom = compile(
+                &module,
+                &Options {
+                    test_dump,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
             let tools = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tools/rgbds");
             let exe = tools.join(if cfg!(windows) {
                 "rgbfix.exe"

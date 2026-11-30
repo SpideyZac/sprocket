@@ -3,6 +3,7 @@
 
 use std::path::Path;
 
+use sprk::codegen::OptLevel;
 use sprk::interp::{Access, Error, Interp, Trace};
 use sprk::ir::{FnId, GlobalId, Param};
 use sprk::{build, load, opt, parser, sema};
@@ -202,7 +203,9 @@ fn run_all(module: &sprk::ir::Module) {
         .verify()
         .unwrap_or_else(|e| panic!("optimized: {e}\n{optimized}"));
     for test_dump in [false, true] {
-        let _ = sprk::codegen::compile(module, &sprk::codegen::Options { test_dump });
+        for opt in [OptLevel::O0, OptLevel::O1] {
+            let _ = sprk::codegen::compile(module, &sprk::codegen::Options { test_dump, opt });
+        }
     }
     for (i, f) in module.fns.iter().enumerate() {
         if f.params.iter().any(|p| matches!(p, Param::Mem(_))) {
