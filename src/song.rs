@@ -186,10 +186,7 @@ impl Reader<'_> {
                 row.note = (36 + v) as u8;
             }
             // The macro holds its last row, as hUGETracker converts it.
-            let wrap = match ticks {
-                Some(t @ 1..=6) => t,
-                _ => 7,
-            };
+            let wrap = ticks.filter(|t| (1..=6).contains(t)).unwrap_or(7);
             table[usize::from(wrap) - 1].jump = wrap;
             if any {
                 i.table = Some(table);
