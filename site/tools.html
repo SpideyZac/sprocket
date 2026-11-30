@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sprocket tools</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header><div class="bar">
+  <a class="name" href="index.html">Sprocket</a>
+  <nav>
+    <a href="index.html">Start</a>
+    <a href="language.html">Language</a>
+    <a href="tools.html" aria-current="page">Tools</a>
+  </nav>
+</div></header>
+<main>
+
+<h1>Tools</h1>
+<p class="lead">Everything ships in one binary, <code>sprk</code>.</p>
+
+<h2>Commands</h2>
+<table>
+  <tr><th>Command</th><th>What it does</th></tr>
+  <tr><td><code>sprk check file.spk</code></td><td>Type-checks a program and its imports, with no code generation.</td></tr>
+  <tr><td><code>sprk build file.spk [-o out.gb] [-O0 | -O1]</code></td><td>Compiles to a 32 KiB ROM, by default next to the source as <code>file.gb</code>.</td></tr>
+  <tr><td><code>sprk run file.spk [-O0 | -O1]</code></td><td>Compiles and plays the program in the built-in emulator.</td></tr>
+  <tr><td><code>sprk run game.gb</code></td><td>Plays any DMG ROM that uses no memory bank controller, MBC1, or MBC5.</td></tr>
+</table>
+
+<h2>Optimization levels</h2>
+<ul>
+  <li><code>-O0</code> (the default) gives every value its own RAM bytes and calls runtime routines for multiplication, division, and variable shifts. It is simple and slow.</li>
+  <li><code>-O1</code> folds constants, turns multiplication and division by powers of two into shifts, removes dead code, keeps values in CPU registers, overlays the RAM of functions that never run together, lays blocks out for fallthrough, and runs a peephole pass.</li>
+</ul>
+<p>Optimizations never change what a program does. The test suite runs random programs at both levels in two emulators and compares them with a reference interpreter.</p>
+
+<h2>The built-in emulator</h2>
+<p><code>sprk run</code> opens a window at four times the Game Boy's 160&times;144 screen and runs at the hardware's 59.7 frames per second.</p>
+<table>
+  <tr><th>Key</th><th>Button</th></tr>
+  <tr><td>Arrow keys</td><td>D-pad</td></tr>
+  <tr><td>X</td><td>A</td></tr>
+  <tr><td>Z</td><td>B</td></tr>
+  <tr><td>Enter</td><td>Start</td></tr>
+  <tr><td>Backspace or right Shift</td><td>Select</td></tr>
+  <tr><td>Esc</td><td>Quit</td></tr>
+</table>
+<p>Battery-backed cartridge RAM is loaded from and saved to a <code>.sav</code> file next to the program.</p>
+<h3>Accuracy</h3>
+<p>The emulator models the SM83 CPU cycle by cycle (every memory access lands on the cycle the hardware makes it), the timer with its divider quirks, interrupts including the <code>halt</code> bug, the picture processor's modes, <code>STAT</code> interrupts and blocked VRAM and OAM access, OAM DMA, the joypad, and the serial port. It passes:</p>
+<ul>
+  <li>Blargg's <code>cpu_instrs</code> (all 11 tests), <code>instr_timing</code>, and <code>mem_timing</code></li>
+  <li><code>dmg-acid2</code>, pixel for pixel</li>
+</ul>
+<p>Sound is not emulated yet; the sound registers read and write as on the hardware but play nothing.</p>
+
+<h2>Hardware tips</h2>
+<ul>
+  <li>The LCD can only be turned off during vertical blanking, and VRAM is only fully free while it is off. <code>examples/gb.spk</code> has <code>lcd_off()</code> and <code>wait_vblank()</code>.</li>
+  <li>While the LCD is on, the CPU cannot reach VRAM while a line is being drawn: reads give <code>0xFF</code> and writes are lost. <code>vram_put()</code> in <code>examples/gb.spk</code> retries until the write sticks.</li>
+  <li>The screen's top left corner is at object coordinates <code>x = 8, y = 16</code>.</li>
+</ul>
+
+<h2>Developing Sprocket</h2>
+<pre><code>bash scripts/install-tools.sh   # RGBDS, mGBA, and the accuracy test ROMs, into tools/
+cargo test                      # everything, including both emulators
+cargo clippy -- -D warnings
+cargo fmt</code></pre>
+<p>Longer campaigns: <code>SPRK_EMU_FUZZ=N cargo test --release --test emulator random</code> runs N random programs in mGBA and the built-in emulator, and <code>SPRK_SHOTS=dir cargo test --test examples</code> saves each example's final screen as a PNG.</p>
+</main>
+</body>
+</html>

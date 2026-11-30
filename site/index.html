@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sprocket: a C-style language for the Game Boy</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header><div class="bar">
+  <a class="name" href="index.html">Sprocket</a>
+  <nav>
+    <a href="index.html" aria-current="page">Start</a>
+    <a href="language.html">Language</a>
+    <a href="tools.html">Tools</a>
+  </nav>
+</div></header>
+<main>
+
+<h1>Sprocket</h1>
+<p class="lead">A small C-style language and a Rust toolchain, <code>sprk</code>, that compiles straight to original Game Boy (DMG) ROMs and runs them in a built-in emulator.</p>
+
+<ul>
+  <li>Familiar syntax: braces, semicolons, <code>u8 lives = 3;</code>, structs, enums, pointers, arrays.</li>
+  <li>No undefined behavior: integers wrap, uninitialized variables are errors, narrowing needs a cast, out-of-bounds indexes trap.</li>
+  <li>Hardware as language features: registers and VRAM are typed globals placed with <code>at(addr)</code>, and <code>bits</code> types describe packed registers.</li>
+  <li>The compiler emits SM83 machine code itself. No assembler, no C compiler, no LLVM.</li>
+  <li>A built-in, deterministic emulator that passes Blargg's CPU and timing tests and dmg-acid2.</li>
+</ul>
+
+<h2>Install</h2>
+<p>You need a Rust toolchain. Then build from the repository:</p>
+<pre><code>git clone https://github.com/SpideyZac/sprocket.git
+cd sprocket
+cargo build --release
+# the binary is target/release/sprk</code></pre>
+<p>Windows, macOS, and Linux are supported. On Linux, <code>sprk run</code> needs an X11 display (XWayland works).</p>
+
+<h2>Hello, world</h2>
+<p>A program is one or more <code>.spk</code> files. This one writes "HI" to the background map using the helpers in <code>examples/gb.spk</code>; <a href="https://github.com/SpideyZac/sprocket/blob/master/examples/hello.spk"><code>examples/hello.spk</code></a> does the same from scratch.</p>
+<pre><code class="program">import "gb.spk";
+
+const u8 H[8] = {0x66, 0x66, 0x66, 0x7E, 0x66, 0x66, 0x66, 0x00};
+const u8 I[8] = {0x3C, 0x18, 0x18, 0x18, 0x18, 0x18, 0x3C, 0x00};
+
+void main() {
+    lcd_off();
+    put_glyph(1, H, Shade.Black);
+    put_glyph(2, I, Shade.Black);
+    clear_screen(0);
+    MAP[8][9] = 1;
+    MAP[8][10] = 2;
+    BGP = { .c0 = Shade.White, .c1 = Shade.Light, .c2 = Shade.Dark, .c3 = Shade.Black };
+    LCDC = { .lcd_on = true, .bg_on = true, .tiles_lo = true };
+}</code></pre>
+<p>Save it next to <code>examples/gb.spk</code> and run it:</p>
+<pre><code>sprk run hi.spk          # compile and play in a window
+sprk build hi.spk -O1    # write hi.gb for any emulator or a flash cartridge</code></pre>
+
+<h2>Examples</h2>
+<table>
+  <tr><th>File</th><th>Shows</th></tr>
+  <tr><td><code>hello.spk</code></td><td>Tiles, the background map, palettes, <code>bits</code> registers.</td></tr>
+  <tr><td><code>gb.spk</code></td><td>A module of hardware registers and helpers the others import: vblank waits, the joypad, safe VRAM writes.</td></tr>
+  <tr><td><code>bounce.spk</code></td><td>A sprite with fixed-point physics; press A to kick the ball.</td></tr>
+  <tr><td><code>life.spk</code></td><td>Conway's Game of Life with double-buffered background maps and a decimal counter.</td></tr>
+  <tr><td><code>snake.spk</code></td><td>A complete game: enums, <code>switch</code>, structs, a ring buffer, and a random number generator.</td></tr>
+</table>
+<p>Every example is compiled and played in the built-in emulator by the test suite, so they stay working.</p>
+
+<h2>Status</h2>
+<p>Done: the compiler core, control flow, structs, enums, register allocation, static frame allocation, constant folding, dead code removal, peephole optimization (<code>-O1</code>), and the built-in emulator with <code>sprk run</code>.</p>
+<p>Next: interrupts, the asset pipeline, sprites and sound in the standard library, then a larger optimizer, tooling, and bank switching. See <code>PROJECT.md</code> for the full plan.</p>
+
+<footer>Sprocket is licensed under Apache-2.0.</footer>
+</main>
+</body>
+</html>

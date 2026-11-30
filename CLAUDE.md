@@ -8,7 +8,7 @@ Sprocket: a C-style language and Rust toolchain (`sprk`) that compiles to origin
 - Commit messages: short Conventional Commits one-liners (`feat: ...`, `fix: ...`). No body.
 - Commit frequently, after every change big or small.
 - Comments only where code isn't self-explanatory. No obvious comments, no section banners (`// ---- vars ----`).
-- Keep docs small. No large README or `docs/` folders.
+- Keep docs small. No large README or `docs/` folders; user documentation lives in the small static `site/`.
 - External tools (assemblers, emulators, etc.) install into `tools/`, which is gitignored. Add them via `scripts/install-tools.sh` (pinned versions and SHA-256), never system-wide.
 - Everything must work on Windows, macOS, and Linux: code, scripts, and tests. Scripts are bash (Git Bash on Windows). CI (`.github/workflows/ci.yml`) runs all three.
 - Finish everything. No partial features, no known gaps, no "deferred" or "left for later", no bugs left behind. If a task exposes a gap or bug anywhere, even outside the task, fix it in the same session. Never end a report with a list of open problems.
@@ -22,7 +22,7 @@ Sprocket: a C-style language and Rust toolchain (`sprk`) that compiles to origin
 - No heap, no recursion by default: locals live at static addresses, frames overlaid by call graph.
 - Optimizations must never change observable behavior.
 - Keep dependencies minimal and pinned.
-- Current milestone: 2 (real programs: control flow, structs, enums, register allocation, static frame allocation, folding, dead code, peephole).
+- Current milestone: 3 (built-in emulator: CPU, PPU, timers, a minifb window, accuracy test ROMs, `sprk run`). Sound is milestone 4.
 
 ## Syntax decisions (not in PROJECT.md)
 
@@ -63,14 +63,16 @@ Sprocket: a C-style language and Rust toolchain (`sprk`) that compiles to origin
 - `build` turns sema's `Program` plus the AST into the mid-level `ir`: per-function CFGs over 8- and 16-bit virtual registers (not SSA). Scalar locals are registers; aggregates and address-taken locals get static frame slots. `interp` runs the IR and is the reference for what compiled code must do, including the order of hardware accesses.
 - `load` reads the root file and its imports (paths relative to the importer) → `sema` checks all files together, then runs `escape`. Diagnostics carry a file index.
 - Imports bring in the imported file's `public` items, not transitively. A file's own items shadow imports; a name imported from two files is an error only when used.
-- `codegen` turns the IR into a 32 KiB ROM (no banking yet). `-O0` (default) gives every virtual register its own RAM bytes. `-O1` runs `opt` (constant folding along feasible edges, power-of-two strength reduction, dead code, CFG cleanup), `regalloc` (homes in `B`-`E`/`BC`/`DE` or shared frame bytes; `A` and `HL` stay scratch; registers live across calls and runtime routines go to memory), fuses compare-and-branch, lays blocks out for fallthrough, drops functions `main` never reaches, then `peephole` and `jr` relaxation. Frames overlap by call graph (`ir::Module::frame_offsets`). Multiply, divide and run-time shifts call 32-bit runtime routines in high RAM scratch. `sm83` encodes instructions (checked against `rgbasm`).
+- `codegen` turns the IR into a 32 KiB ROM (no banking yet). `-O0` (default) gives every virtual register its own RAM bytes. `-O1` runs `opt` (constant folding along feasible edges, power-of-two strength reduction, dead code, CFG cleanup), `regalloc` (homes in `B`-`E`/`BC`/`DE` or shared frame bytes; `A` and `HL` stay scratch; registers live across calls and runtime routines go to memory), fuses compare-and-branch, lays blocks out for fallthrough, drops functions `main` never reaches, then `peephole` and `jr` relaxation. Frames overlap by call graph (`ir::Module::frame_offsets`). Multiply, divide and run-time shifts call 32-bit runtime routines in high RAM scratch (`build` scales array indexes by power-of-two element sizes with a shift, so indexing avoids them). `sm83` encodes instructions (checked against `rgbasm`).
 - `main` takes no parameters and returns `void` or a scalar; after it returns the CPU idles. A trap also idles. `Options::test_dump` builds an MBC1 cartridge whose exit saves WRAM, VRAM, OAM, IO and the result to battery RAM (`codegen::Dump`).
-- `tests/emulator.rs` runs test ROMs in mGBA (audio/video sync off; Linux under `xvfb-run`) at `-O0` and `-O1` and checks result, globals and hardware state against `interp` on the unoptimized IR. `examples/hello.spk` is hello world.
-- `scripts/install-tools.sh`: installs `tools/rgbds` (reference assembler and `rgbfix` header check) and `tools/mgba` (external emulator: `mgba-sdl.exe` on Windows, `mGBA.app` on macOS, the AppImage extracted to `app/AppRun` on Linux).
+- `tests/emulator.rs` runs test ROMs in mGBA (audio/video sync off; Linux under `xvfb-run`) and the built-in emulator at `-O0` and `-O1` and checks result, globals and hardware state against `interp` on the unoptimized IR.
+- `emu` is the built-in DMG emulator: `cpu` (SM83; every memory access is one machine cycle through `bus`), `bus` (memory map, serial, joypad, OAM DMA, sound registers without sound), `ppu` (mode timing, whole lines drawn at the end of mode 3), `timer`, `cart` (plain, MBC1, MBC5). No boot ROM: it starts in the post-boot state. `src/window.rs` (binary only) is `sprk run`: minifb, paced to 59.7 fps. `tests/accuracy.rs` runs Blargg `cpu_instrs`, `instr_timing`, `mem_timing` (verdict over serial) and `dmg-acid2` (pixel match against the reference PNG).
+- `examples/`: programs plus `gb.spk`, the hardware module they import. `tests/examples.rs` plays each one in `emu` at both levels and checks the screen; every example needs a test there. `site/` is the static documentation website (deployed by `.github/workflows/pages.yml`); its `<code class="program">` blocks must compile (tested).
+- `scripts/install-tools.sh`: installs `tools/rgbds` (reference assembler and `rgbfix` header check), `tools/mgba` (external emulator: `mgba-sdl.exe` on Windows, `mGBA.app` on macOS, the AppImage extracted to `app/AppRun` on Linux), and `tools/test-roms` (accuracy ROMs).
 
 ## Commands
 
 - `cargo build`, `cargo test`, `cargo clippy -- -D warnings`, `cargo fmt`
-- `sprk build file.spk [-o out.gb] [-O0|-O1]`
+- `sprk build file.spk [-o out.gb] [-O0|-O1]`, `sprk run file.spk|file.gb [-O0|-O1]`
 - `bash scripts/install-tools.sh` (needed by `cargo test`; Linux also needs Xvfb and the libraries listed in CI)
-- `SPRK_FUZZ_SEEDS=N cargo test --release --test fuzz` runs a longer fuzz campaign. `SPRK_EMU_FUZZ=N cargo test --release --test emulator random` runs N random programs in mGBA against the interpreter. `SPRK_OPT_FUZZ=N cargo test --release --test emulator optimize_like` checks N random programs' optimized IR against the original in the interpreter.
+- `SPRK_FUZZ_SEEDS=N cargo test --release --test fuzz` runs a longer fuzz campaign. `SPRK_EMU_FUZZ=N cargo test --release --test emulator random` runs N random programs in mGBA and the built-in emulator against the interpreter. `SPRK_SHOTS=dir cargo test --test examples` saves example screens as PNGs. `SPRK_OPT_FUZZ=N cargo test --release --test emulator optimize_like` checks N random programs' optimized IR against the original in the interpreter.

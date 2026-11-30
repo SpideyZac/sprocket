@@ -103,6 +103,41 @@ fn every_example_is_tested() {
     }
 }
 
+/// Every `<code class="program">` block on the documentation site compiles, with `gb.spk`
+/// importable beside it.
+#[test]
+fn site_programs_compile() {
+    let site = Path::new(env!("CARGO_MANIFEST_DIR")).join("site");
+    let gb = std::fs::read_to_string(examples().join("gb.spk")).unwrap();
+    let mut count = 0;
+    for page in std::fs::read_dir(site).unwrap() {
+        let path = page.unwrap().path();
+        let html = std::fs::read_to_string(&path).unwrap();
+        for block in html.split("<code class=\"program\">").skip(1) {
+            let src = block.split("</code>").next().unwrap();
+            let src = src
+                .replace("&lt;", "<")
+                .replace("&gt;", ">")
+                .replace("&amp;", "&");
+            let (files, diags) = load::load_mem(&[("main.spk", &src), ("gb.spk", &gb)]);
+            assert!(diags.is_empty(), "{}:\n{src}\n{diags:#?}", path.display());
+            let (program, diags) = sema::check(&files);
+            let msgs: Vec<_> = diags.iter().map(|(_, d)| &d.message).collect();
+            assert!(msgs.is_empty(), "{}:\n{src}\n{msgs:#?}", path.display());
+            let module = build::build(&files, &program);
+            for opt in [OptLevel::O0, OptLevel::O1] {
+                let options = Options {
+                    opt,
+                    ..Options::default()
+                };
+                codegen::compile(&module, &options).unwrap_or_else(|e| panic!("{src}\n{e}"));
+            }
+            count += 1;
+        }
+    }
+    assert!(count >= 5, "found only {count} programs");
+}
+
 #[test]
 fn hello() {
     play("hello.spk", |gb, _| {

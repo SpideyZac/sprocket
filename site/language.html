@@ -1,0 +1,196 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sprocket language guide</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header><div class="bar">
+  <a class="name" href="index.html">Sprocket</a>
+  <nav>
+    <a href="index.html">Start</a>
+    <a href="language.html" aria-current="page">Language</a>
+    <a href="tools.html">Tools</a>
+  </nav>
+</div></header>
+<main>
+
+<h1>Language guide</h1>
+<p class="lead">Sprocket reads like C. This page covers what it has, and where it deliberately differs.</p>
+
+<h2>Types</h2>
+<table>
+  <tr><th>Type</th><th>Meaning</th></tr>
+  <tr><td><code>u8 i8 u16 i16</code></td><td>Unsigned and signed integers. Arithmetic wraps.</td></tr>
+  <tr><td><code>bool</code></td><td><code>true</code> or <code>false</code>. Conditions must be <code>bool</code>.</td></tr>
+  <tr><td><code>fixI_F</code></td><td>Signed fixed point with <code>I</code> integer bits (including the sign) and <code>F</code> fraction bits; <code>I + F</code> is 8 or 16. For example <code>fix8_8</code> or <code>fix4_4</code>.</td></tr>
+  <tr><td><code>T name[N]</code></td><td>Fixed-size arrays, nested like C: <code>u8 grid[4][8];</code>. Indexes are checked; out of bounds traps.</td></tr>
+  <tr><td><code>T*</code></td><td>Pointers. No pointer arithmetic; <code>.</code> reaches through them. <code>u8[3]* p</code> points to a whole array.</td></tr>
+  <tr><td><code>struct</code>, <code>enum</code>, <code>bits</code></td><td>Records, named variants stored as <code>u8</code>, and packed bit fields.</td></tr>
+</table>
+
+<h2>Variables and constants</h2>
+<pre><code>u8 lives = 3;              // a global, starts at 3
+const u8 MAX_ENEMIES = 8;  // a constant, folded at compile time
+u16 score;                 // globals without an initializer start at zero
+
+void f() {
+    u8 x = lives + 1;
+    u8 grid[4][8] = {};    // = {} zero-fills an array or struct
+    u8 row[3] = {1, 2, 3};
+}</code></pre>
+<ul>
+  <li>Locals must be assigned before they are read; the compiler proves it or reports an error.</li>
+  <li>Global initializers must be constant. <code>&amp;g</code>, <code>&amp;g.f</code>, and <code>&amp;g[3]</code> of a global are constants.</li>
+  <li>Decimal literals cannot start with <code>0</code>: <code>010</code> is an error, not octal. Use <code>0x</code> and <code>0b</code> for hex and binary.</li>
+  <li>String literals are byte arrays: <code>const u8 MSG[5] = "HELLO";</code>.</li>
+</ul>
+
+<h2>Conversions and arithmetic</h2>
+<ul>
+  <li>Implicit conversions only widen: <code>u8</code> to <code>u16</code> or <code>i16</code>, and <code>i8</code> to <code>i16</code>. Mixed <code>u8</code> and <code>i8</code> operands meet at <code>i16</code>.</li>
+  <li>Narrowing needs a cast, written C-style for built-in scalar types: <code>(u8)x</code>, <code>(fix8_8)n</code>.</li>
+  <li>Integer literals have no type of their own; they must fit the type they meet.</li>
+  <li>Arithmetic happens in the operands' common type, or in the expected type (an initializer, assignment target, argument, or return) when the operands widen to it. It wraps.</li>
+  <li><code>x / 0</code> is all ones and <code>x % 0</code> is <code>x</code>. Signed division truncates toward zero.</li>
+  <li>Shifting by the width or more gives 0, or all sign bits for a signed <code>&gt;&gt;</code>.</li>
+  <li>Fixed-point <code>*</code> and <code>/</code> keep full precision, then round down (<code>*</code>) or toward zero (<code>/</code>), then wrap.</li>
+  <li>Evaluation is left to right: operands, arguments, then an assignment's target before its value.</li>
+</ul>
+
+<h2>Functions and control flow</h2>
+<pre><code class="program">u8 count = 0;
+
+u8 clamp(u8 v, u8 hi) {
+    if (v &gt; hi) {
+        return hi;
+    }
+    return v;
+}
+
+void main() {
+    for (u8 i = 0; i &lt; 10; i++) {
+        if (i == 3) { continue; }
+        count += clamp(i, 6);
+    }
+    u8 n = 0;
+    while (n &lt; 5) { n++; }
+    do { n--; } while (n != 0);
+}</code></pre>
+<ul>
+  <li>Assignment, compound assignment, <code>x++</code>, and <code>x--</code> are statements, not expressions. There is no prefix <code>++</code>.</li>
+  <li><code>c ? a : b</code> is an expression.</li>
+  <li>There is no recursion: every function's locals live at fixed addresses, and functions that are never active together share them.</li>
+  <li><code>main</code> takes no parameters and returns <code>void</code> or a scalar. When it returns, the CPU idles.</li>
+</ul>
+
+<h3>switch</h3>
+<pre><code class="program">enum Dir { Up, Down, Left, Right }
+
+i8 dx(Dir d) {
+    switch (d) {
+        case Dir.Left: return -1;
+        case Dir.Right: return 1;
+        case Dir.Up, Dir.Down: return 0;
+    }
+}
+
+void main() {
+    i8 x = dx(Dir.Left);
+}</code></pre>
+<p>Cases list one or more values and never fall through. A switch over an enum must handle every variant or have a <code>default:</code>. <code>break</code> leaves the switch.</p>
+
+<h2>Structs and enums</h2>
+<pre><code class="program">struct Player { u8 x; u8 y; i8 vx; }
+
+enum State { Idle, Walking, Jumping }
+enum Speed { Slow = 1, Fast = (u8)Speed.Slow + 3 }
+
+Player p = {80, 72, 0};
+State s = State.Idle;
+
+void step(Player* q) {
+    q.x += 1;                 // `.` reaches through pointers; `-&gt;` is an error
+}
+
+void main() {
+    step(&amp;p);
+    p = {10, 20, -1};         // a whole struct at once
+    Player copy = p;
+}</code></pre>
+<p>Enum variants are written <code>Type.Variant</code>, are stored as <code>u8</code>, and may use the variants above them. A closing <code>}</code> of a struct or enum takes an optional <code>;</code>.</p>
+
+<h2>Pointers</h2>
+<ul>
+  <li>Pointers can be passed, dereferenced, and compared. There is no pointer arithmetic; use arrays.</li>
+  <li>A pointer cannot outlive the local it points to. A function cannot return one that may point to its own locals, and storing a pointer in a global (or through another pointer) needs one that points only to globals.</li>
+  <li>Taking <code>&amp;x</code> of a possibly unassigned local zeroes it at its declaration.</li>
+</ul>
+
+<h2>Hardware</h2>
+<p>Memory-mapped hardware is ordinary typed data placed at an address with <code>at</code>. Every access to it happens exactly as written: one access per source access, in order, never removed.</p>
+<pre><code class="program">enum Shade { White, Light, Dark, Black }
+
+bits Lcdc: u8 {
+    bool bg_on; bool obj_on; bool tall_objs; bool bg_map_hi;
+    bool tiles_lo; bool win_on; bool win_map_hi; bool lcd_on;
+}
+bits Palette: u8 { Shade c0 : 2; Shade c1 : 2; Shade c2 : 2; Shade c3 : 2; }
+
+Lcdc LCDC at(0xFF40);
+u8 LY at(0xFF44);
+Palette BGP at(0xFF47);
+u8 MAP[32][32] at(0x9800);
+
+void fill(io u8[32][32]* map, u8 t) {
+    for (u8 y = 0; y &lt; 32; y++) {
+        for (u8 x = 0; x &lt; 32; x++) {
+            map[y][x] = t;
+        }
+    }
+}
+
+void main() {
+    while (LY != 144) {}      // the LCD may only be turned off in vblank
+    LCDC.lcd_on = false;      // one read and one write of LCDC
+    fill(&amp;MAP, 0);
+    BGP = { .c0 = Shade.White, .c3 = Shade.Black };  // omitted fields are 0
+    LCDC = { .lcd_on = true, .bg_on = true };
+}</code></pre>
+<ul>
+  <li><code>at</code> places globals in VRAM, cartridge RAM, OAM, IO registers, or IE. Only types where every bit pattern is valid can live there, without an initializer.</li>
+  <li><code>bits</code> packs fields from bit 0 up into a <code>u8</code> or <code>u16</code>; the widths must add up exactly. Fields are <code>bool</code>, <code>u8</code>/<code>u16</code> with a width, or an enum with a variant for every value of its width. Mark fields <code>readonly</code> or <code>writeonly</code>; padding is named <code>_</code>.</li>
+  <li><code>&amp;</code> of an <code>at</code> global is an <code>io T*</code>, and accesses through it are just as exact. A plain <code>T*</code> converts to <code>io T*</code>, never back.</li>
+</ul>
+
+<h2>Modules</h2>
+<pre><code>// player.spk
+public struct Player { u8 x; u8 y; }
+public Player player_new() { Player p = {80, 72}; return p; }
+u8 helper() { return 1; }   // private to player.spk
+
+// main.spk
+import "player.spk";
+void main() { Player p = player_new(); }</code></pre>
+<p>Each file is a module. <code>import</code> paths are relative to the importing file, and bring in only the <code>public</code> items of that file. A file's own items shadow imported ones; a name defined by two imported files is an error only where it is used.</p>
+
+<h2>For C programmers</h2>
+<table>
+  <tr><th>C</th><th>Sprocket</th></tr>
+  <tr><td>Undefined overflow, uninitialized reads</td><td>Overflow wraps; reading an unassigned local is a compile error.</td></tr>
+  <tr><td>Implicit narrowing</td><td>Needs a cast.</td></tr>
+  <tr><td><code>if (x)</code> on integers</td><td>Conditions must be <code>bool</code>: <code>if (x != 0)</code>.</td></tr>
+  <tr><td><code>x = y = 0</code>, <code>a[i++]</code></td><td>Assignments and <code>++</code> are statements.</td></tr>
+  <tr><td><code>p-&gt;x</code>, <code>p + 1</code></td><td><code>p.x</code>; no pointer arithmetic.</td></tr>
+  <tr><td>Switch fallthrough</td><td>None; list values with <code>case A, B:</code>.</td></tr>
+  <tr><td><code>#include</code>, headers</td><td><code>import "file.spk";</code> and <code>public</code>.</td></tr>
+  <tr><td>Octal <code>010</code></td><td>An error.</td></tr>
+  <tr><td>Operator precedence</td><td>As in C, so <code>a &amp; MASK != 0</code> still needs parentheses.</td></tr>
+</table>
+
+<p><code>union</code> and <code>asm</code> are reserved for later milestones.</p>
+</main>
+</body>
+</html>
