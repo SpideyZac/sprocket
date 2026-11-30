@@ -234,6 +234,7 @@ fn run_everywhere(module: &Module) -> Vec<Run> {
                         &Options {
                             test_dump: true,
                             opt,
+                            listing: false,
                         },
                     )
                     .expect("compiles");

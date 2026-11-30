@@ -24,6 +24,8 @@ pub struct Options {
     /// machine's memory there (see [`Dump`]).
     pub test_dump: bool,
     pub opt: OptLevel,
+    /// Keep an assembly listing of the ROM in [`Rom::listing`].
+    pub listing: bool,
 }
 
 pub struct Rom {
@@ -34,6 +36,21 @@ pub struct Rom {
     pub report: Report,
     pub usage: Usage,
     pub debug: DebugMap,
+    /// The code as assembly, with its source positions, when [`Options::listing`] asks.
+    pub listing: Option<Vec<Listing>>,
+}
+
+/// A line of an assembly listing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Listing {
+    Label(String),
+    /// The next instructions are this statement's.
+    Pos(SrcPos),
+    Code {
+        addr: u16,
+        bytes: Vec<u8>,
+        text: String,
+    },
 }
 
 /// Where the source went in the ROM and RAM, for the debugger, the profiler, and the editor.
@@ -43,11 +60,13 @@ pub struct DebugMap {
     pub lines: Vec<(u16, SrcPos)>,
     /// The code, in address order: each function's and the rest.
     pub code: Vec<(std::ops::Range<u16>, Code)>,
-    /// Per IR function: each register's address, at `-O0` only (optimized code keeps registers
-    /// in CPU registers and shares memory between them).
-    pub vregs: Vec<Vec<u16>>,
+    /// Per IR function: each register's address. Only at `-O0`: optimized code keeps registers
+    /// in CPU registers and shares memory between them.
+    pub vregs: Option<Vec<Vec<u16>>>,
     /// Per IR function: each slot's address.
     pub slots: Vec<Vec<u16>>,
+    /// Named addresses: functions, runtime routines, and globals, in address order.
+    pub symbols: Vec<(u16, String)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -114,7 +133,12 @@ const DMA_CODE: [u8; 8] = [0xE0, 0x46, 0x3E, 0x28, 0x3D, 0x20, 0xFD, 0xC9];
 /// Where the CPU jumps for each interrupt, in the order of [`ir::Interrupt::ALL`].
 const VECTORS: u16 = 0x40;
 
-type Linked = (Vec<u8>, HashMap<u32, u16>, Vec<(u16, SrcPos)>);
+type Linked = (
+    Vec<u8>,
+    HashMap<u32, u16>,
+    Vec<(u16, SrcPos)>,
+    Option<Vec<Listing>>,
+);
 
 /// The DMG boot ROM checks these bytes at 0x104.
 const LOGO: [u8; 48] = [
@@ -815,7 +839,42 @@ pub fn compile(m: &ir::Module, opts: &Options) -> Result<Rom, String> {
             WRAM_END - u32::from(WRAM)
         ));
     }
-    let (bytes, addrs, lines) = g.link(opts)?;
+    let mut names: HashMap<u32, String> = HashMap::new();
+    for (f, func) in m.fns.iter().enumerate() {
+        if live[f] {
+            names.insert(g.fn_labels[f].0, func.name.clone());
+        }
+    }
+    let rt = &g.rt;
+    for (l, n) in [
+        (rt.memcpy, "memcpy"),
+        (rt.memset, "memset"),
+        (rt.mul32, "mul32"),
+        (rt.sdiv32, "sdiv32"),
+        (rt.shl32, "shl32"),
+        (rt.shr32, "shr32"),
+        (rt.sar32, "sar32"),
+        (rt.trap, "trap"),
+        (rt.exit, "exit"),
+    ] {
+        names.insert(l.0, n.into());
+    }
+    for (i, l) in g.outlined.iter().enumerate() {
+        names.insert(l.0, format!("shared_{i}"));
+    }
+    for (l, int) in g.vectors.iter().zip(ir::Interrupt::ALL) {
+        if let Some(l) = l {
+            names.insert(l.0, format!("{}_entry", int.name()));
+        }
+    }
+    for (w, global) in g.global_at.iter().zip(&m.globals) {
+        if let Word::Label(l, _) = w {
+            names.insert(l.0, global.name.clone());
+        }
+    }
+    names.insert(image_label.0, "ram_image".into());
+    names.insert(hram_label.0, "hram_image".into());
+    let (bytes, addrs, lines, listing) = g.link(opts, &names)?;
     let mut usage = Usage {
         rom: u32::from(addrs[&hram_label.0]) + (hram_frames - hram_start),
         code: vec![0; m.fns.len()],
@@ -898,7 +957,7 @@ pub fn compile(m: &ir::Module, opts: &Options) -> Result<Rom, String> {
             Word::Label(l, off) => addrs[&l.0].wrapping_add(off),
         })
         .collect();
-    let vregs = if opts.opt == OptLevel::O0 {
+    let vregs = (opts.opt == OptLevel::O0).then(|| {
         g.homes
             .iter()
             .map(|h| {
@@ -910,9 +969,18 @@ pub fn compile(m: &ir::Module, opts: &Options) -> Result<Rom, String> {
                     .collect()
             })
             .collect()
-    } else {
-        vec![Vec::new(); m.fns.len()]
-    };
+    });
+    let mut symbols: Vec<(u16, String)> = names
+        .iter()
+        .map(|(l, n)| (addrs[l], n.clone()))
+        .chain([(CODE_START as u16, "start".to_string())])
+        .collect();
+    for ((w, &at), global) in g.global_at.iter().zip(&globals).zip(&m.globals) {
+        if matches!(w, Word::Abs(_)) && at != 0 {
+            symbols.push((at, global.name.clone()));
+        }
+    }
+    symbols.sort();
     Ok(Rom {
         bytes,
         globals,
@@ -923,7 +991,9 @@ pub fn compile(m: &ir::Module, opts: &Options) -> Result<Rom, String> {
             code,
             vregs,
             slots: g.slot_at,
+            symbols,
         },
+        listing,
     })
 }
 
@@ -973,24 +1043,59 @@ impl Gen<'_> {
 
     /// Lays out the items from `CODE_START`, then builds the whole ROM.
     /// Builds the ROM, and gives each label's address.
-    /// The ROM image, each label's address, and each source position's.
-    fn link(&self, opts: &Options) -> Result<Linked, String> {
+    /// The ROM image, each label's address, each source position's, and the listing if asked.
+    fn link(&self, opts: &Options, names: &HashMap<u32, String>) -> Result<Linked, String> {
         let (addrs, long) = self.layout();
         let mut lines = Vec::new();
+        let mut listing = opts
+            .listing
+            .then(|| vec![Listing::Label("start".into())]);
         let resolve = |l: Label| addrs[&l.0];
+        // An address operand as an address, followed by the name it has, if any.
+        let show = |op: Op| match op.word() {
+            Some(Word::Label(l, off)) => {
+                let text = op
+                    .with_word(Word::Abs(resolve(l).wrapping_add(off)))
+                    .to_string();
+                match (names.get(&l.0), off) {
+                    (Some(n), 0) => format!("{text} ; {n}"),
+                    (Some(n), off) => format!("{text} ; {n}+{off}"),
+                    (None, _) => text,
+                }
+            }
+            _ => op.to_string(),
+        };
         let mut code = Vec::new();
         for (item, &long) in self.items.iter().zip(&long) {
+            let start = code.len();
+            let at = (CODE_START + start) as u16;
+            let mut text = None;
             match item {
-                Item::Label(_) => {}
-                Item::Loc(p) => lines.push(((CODE_START + code.len()) as u16, *p)),
-                Item::Op(op) => op.encode(&resolve, &mut code),
+                Item::Label(l) => {
+                    if let (Some(out), Some(n)) = (&mut listing, names.get(&l.0)) {
+                        out.push(Listing::Label(n.clone()));
+                    }
+                }
+                Item::Loc(p) => {
+                    lines.push((at, *p));
+                    if let Some(out) = &mut listing {
+                        out.push(Listing::Pos(*p));
+                    }
+                }
+                Item::Op(op) => {
+                    op.encode(&resolve, &mut code);
+                    text = Some(show(*op));
+                }
                 Item::Jump(cc, l) => {
-                    let at = CODE_START + code.len();
+                    let jump = Op::Jp(*cc, Word::Label(*l, 0));
                     if long {
-                        Op::Jp(*cc, Word::Label(*l, 0)).encode(&resolve, &mut code);
+                        jump.encode(&resolve, &mut code);
+                        text = Some(show(jump));
                     } else {
-                        let off = jr_offset(at, resolve(*l)).expect("layout checked the range");
+                        let off = jr_offset(usize::from(at), resolve(*l))
+                            .expect("layout checked the range");
                         Op::Jr(*cc, off).encode(&resolve, &mut code);
+                        text = Some(show(jump).replacen("jp", "jr", 1));
                     }
                 }
                 Item::Bytes(b) => code.extend(b),
@@ -1000,6 +1105,23 @@ impl Gen<'_> {
                         Word::Label(l, off) => resolve(l).wrapping_add(off),
                     };
                     code.extend(v.to_le_bytes());
+                }
+            }
+            let Some(out) = &mut listing else { continue };
+            if let Some(text) = text {
+                out.push(Listing::Code {
+                    addr: at,
+                    bytes: code[start..].to_vec(),
+                    text,
+                });
+            } else {
+                for (i, chunk) in code[start..].chunks(8).enumerate() {
+                    let bytes: Vec<String> = chunk.iter().map(|b| format!("${b:02X}")).collect();
+                    out.push(Listing::Code {
+                        addr: at + 8 * i as u16,
+                        bytes: chunk.to_vec(),
+                        text: format!("db {}", bytes.join(", ")),
+                    });
                 }
             }
         }
@@ -1038,7 +1160,7 @@ impl Gen<'_> {
         rom[0x14D] = check;
         let sum = rom.iter().fold(0u16, |s, &b| s.wrapping_add(u16::from(b)));
         rom[0x14E..0x150].copy_from_slice(&sum.to_be_bytes());
-        Ok((rom, addrs, lines))
+        Ok((rom, addrs, lines, listing))
     }
 
     /// Places the items: each label's address, and which jumps take the long form. When

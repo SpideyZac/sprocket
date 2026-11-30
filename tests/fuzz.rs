@@ -220,7 +220,12 @@ fn run_all(module: &sprk::ir::Module) {
         .unwrap_or_else(|e| panic!("optimized: {e}\n{optimized}"));
     for test_dump in [false, true] {
         for opt in OptLevel::ALL {
-            let _ = sprk::codegen::compile(module, &sprk::codegen::Options { test_dump, opt });
+            let options = sprk::codegen::Options {
+                test_dump,
+                opt,
+                listing: test_dump,
+            };
+            let _ = sprk::codegen::compile(module, &options);
         }
     }
     for (i, f) in module.fns.iter().enumerate() {

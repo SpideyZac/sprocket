@@ -178,6 +178,28 @@ fn pair_of(r: R8) -> u8 {
 }
 
 impl Op {
+    /// The address operand, if the instruction has one.
+    pub fn word(&self) -> Option<Word> {
+        match *self {
+            Op::LdAAbs(w) | Op::StAAbs(w) | Op::Ld16(_, w) | Op::StSp(w) => Some(w),
+            Op::Jp(_, w) | Op::Call(_, w) => Some(w),
+            _ => None,
+        }
+    }
+
+    /// The instruction with its address operand replaced.
+    pub fn with_word(self, w: Word) -> Op {
+        match self {
+            Op::LdAAbs(_) => Op::LdAAbs(w),
+            Op::StAAbs(_) => Op::StAAbs(w),
+            Op::Ld16(r, _) => Op::Ld16(r, w),
+            Op::StSp(_) => Op::StSp(w),
+            Op::Jp(c, _) => Op::Jp(c, w),
+            Op::Call(c, _) => Op::Call(c, w),
+            op => op,
+        }
+    }
+
     /// The register pairs this instruction changes, flags counting as `AF`. `SP` and the code
     /// a call or jump goes to are not included.
     pub fn writes(&self) -> u8 {

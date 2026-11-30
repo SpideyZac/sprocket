@@ -3,8 +3,8 @@
 use std::path::PathBuf;
 use std::process::Command;
 
-fn program() -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("sprk-cli-{}", std::process::id()));
+fn program(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("sprk-cli-{tag}-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("game.spk");
     std::fs::write(
@@ -31,7 +31,7 @@ fn sprk(args: &[&str]) -> (bool, String, String) {
 
 #[test]
 fn build_reports_and_size_prints() {
-    let path = program();
+    let path = program("build");
     let src = path.to_str().unwrap();
     let rom = path.with_extension("gb");
     let (ok, out, err) = sprk(&["build", src, "-O2", "--report"]);
@@ -88,4 +88,25 @@ fn repository_sources_are_formatted() {
     args.extend(dirs.iter().map(String::as_str));
     let (ok, out, err) = sprk(&args);
     assert!(ok, "run `sprk fmt` on these:\n{out}{err}");
+}
+
+#[test]
+fn disasm_and_symbols() {
+    let path = program("disasm");
+    let src = path.to_str().unwrap();
+    let (ok, out, err) = sprk(&["disasm", src]);
+    assert!(ok, "{err}");
+    assert!(out.starts_with("start:\n"), "{out}");
+    assert!(out.contains("\nbump:\n    ; "), "{out}");
+    assert!(out.contains("game.spk:2: u8 bump(u8 v) { return v + 1; }"), "{out}");
+    assert!(out.contains("call $"), "{out}");
+    let (ok, out, _) = sprk(&["disasm", src, "-O2"]);
+    assert!(ok);
+    assert!(!out.contains("\nbump:"), "inlined:\n{out}");
+    let (ok, _, err) = sprk(&["build", src]);
+    assert!(ok, "{err}");
+    let sym = std::fs::read_to_string(path.with_extension("sym")).unwrap();
+    assert!(sym.contains(" main\n") && sym.contains(" score\n"), "{sym}");
+    assert!(sym.lines().skip(1).all(|l| l.starts_with("00:")), "{sym}");
+    let _ = std::fs::remove_dir_all(path.parent().unwrap());
 }

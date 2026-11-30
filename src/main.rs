@@ -4,7 +4,7 @@ mod window;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use sprk::codegen::{OptLevel, Options, Rom};
+use sprk::codegen::{Listing, OptLevel, Options, Rom};
 use sprk::ir::Module;
 use sprk::load::SourceFile;
 
@@ -12,6 +12,7 @@ const USAGE: &str = "usage: sprk check <file.spk>
        sprk build <file.spk> [-o <out.gb>] [-O<level>] [--report] [--test-dump]
        sprk run <file.spk | file.gb> [-O<level>]
        sprk size <file.spk> [-O<level>]
+       sprk disasm <file.spk> [-O<level>]
        sprk bench [dir] [--check | --save]
        sprk fmt [--check] <file.spk | dir>...
 levels: -O0 (default), -O1, -O2, -Os, -Oz, -Ocycles";
@@ -26,6 +27,7 @@ fn main() -> ExitCode {
         [cmd, path, rest @ ..] if cmd == "build" => build(path, rest),
         [cmd, path, rest @ ..] if cmd == "run" => run(path, rest),
         [cmd, path, rest @ ..] if cmd == "size" => size(path, rest),
+        [cmd, path, rest @ ..] if cmd == "disasm" => disasm(path, rest),
         [cmd, rest @ ..] if cmd == "bench" => bench(rest),
         [cmd, rest @ ..] if cmd == "fmt" => fmt(rest),
         _ => usage(),
@@ -117,7 +119,8 @@ fn build(path: &str, rest: &[String]) -> ExitCode {
             print!("{}", rom.report);
         }
     }
-    match std::fs::write(&out, rom.bytes) {
+    let sym = out.with_extension("sym");
+    match std::fs::write(&out, rom.bytes).and_then(|()| std::fs::write(&sym, symbols(&rom.debug))) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             eprintln!("error: cannot write {}: {err}", out.display());
@@ -302,4 +305,58 @@ fn spk_files(path: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
         }
     }
     Ok(())
+}
+
+/// A symbol file in the format BGB, SameBoy, mGBA, and Emulicious read.
+fn symbols(debug: &sprk::codegen::DebugMap) -> String {
+    let mut out = String::from("; sprk symbols\n");
+    for (addr, name) in &debug.symbols {
+        out.push_str(&format!("00:{addr:04X} {name}\n"));
+    }
+    out
+}
+
+/// Prints the compiled code as assembly, with the source lines it comes from.
+fn disasm(path: &str, rest: &[String]) -> ExitCode {
+    let mut opts = Options {
+        listing: true,
+        ..Options::default()
+    };
+    if !rest.iter().all(|a| opt_flag(a, &mut opts)) {
+        return usage();
+    }
+    let Some((rom, _, files)) = compile(path, &opts) else {
+        return ExitCode::FAILURE;
+    };
+    let lines: Vec<sprk::debug::Lines> = files
+        .iter()
+        .map(|f| sprk::debug::Lines::new(&f.src))
+        .collect();
+    let mut shown = None;
+    for item in rom.listing.expect("asked for a listing") {
+        match item {
+            Listing::Label(name) => {
+                println!("{name}:");
+                shown = None;
+            }
+            Listing::Pos(p) => {
+                let file = p.file as usize;
+                let line = lines[file].line(p.at);
+                if shown == Some((file, line)) {
+                    continue;
+                }
+                shown = Some((file, line));
+                let src = &files[file].src;
+                let start = lines[file].start(line).unwrap_or(0) as usize;
+                let text = src[start..].lines().next().unwrap_or("").trim();
+                let name = files[file].path.display().to_string().replace('\\', "/");
+                println!("    ; {name}:{}: {text}", line + 1);
+            }
+            Listing::Code { addr, bytes, text } => {
+                let hex: Vec<String> = bytes.iter().map(|b| format!("{b:02X}")).collect();
+                println!("    {addr:04X}  {:<9} {text}", hex.join(" "));
+            }
+        }
+    }
+    ExitCode::SUCCESS
 }
