@@ -1,10 +1,14 @@
+mod window;
+
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use sprk::codegen::{OptLevel, Options};
 use sprk::load::SourceFile;
 
 const USAGE: &str = "usage: sprk check <file.spk>
-       sprk build <file.spk> [-o <out.gb>] [-O0 | -O1] [--test-dump]";
+       sprk build <file.spk> [-o <out.gb>] [-O0 | -O1] [--test-dump]
+       sprk run <file.spk | file.gb> [-O0 | -O1]";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -14,6 +18,7 @@ fn main() -> ExitCode {
             None => ExitCode::FAILURE,
         },
         [cmd, path, rest @ ..] if cmd == "build" => build(path, rest),
+        [cmd, path, rest @ ..] if cmd == "run" => run(path, rest),
         _ => usage(),
     }
 }
@@ -52,9 +57,31 @@ fn check(path: &str) -> Option<(Vec<SourceFile>, sprk::sema::Program)> {
     }
 }
 
+/// Checks and compiles a program to ROM bytes, printing any errors.
+fn compile(path: &str, opts: &Options) -> Option<Vec<u8>> {
+    let (files, program) = check(path)?;
+    let module = sprk::build::build(&files, &program);
+    match sprk::codegen::compile(&module, opts) {
+        Ok(rom) => Some(rom.bytes),
+        Err(msg) => {
+            eprintln!("error: {msg}");
+            None
+        }
+    }
+}
+
+fn opt_flag(arg: &str, opts: &mut Options) -> bool {
+    match arg {
+        "-O0" => opts.opt = OptLevel::O0,
+        "-O1" => opts.opt = OptLevel::O1,
+        _ => return false,
+    }
+    true
+}
+
 fn build(path: &str, rest: &[String]) -> ExitCode {
     let mut out = PathBuf::from(path).with_extension("gb");
-    let mut opts = sprk::codegen::Options::default();
+    let mut opts = Options::default();
     let mut i = 0;
     while i < rest.len() {
         match rest[i].as_str() {
@@ -63,26 +90,50 @@ fn build(path: &str, rest: &[String]) -> ExitCode {
                 i += 1;
             }
             "--test-dump" => opts.test_dump = true,
-            "-O0" => opts.opt = sprk::codegen::OptLevel::O0,
-            "-O1" => opts.opt = sprk::codegen::OptLevel::O1,
+            arg if opt_flag(arg, &mut opts) => {}
             _ => return usage(),
         }
         i += 1;
     }
-    let Some((files, program)) = check(path) else {
+    let Some(rom) = compile(path, &opts) else {
         return ExitCode::FAILURE;
     };
-    let module = sprk::build::build(&files, &program);
-    match sprk::codegen::compile(&module, &opts) {
-        Ok(rom) => match std::fs::write(&out, rom.bytes) {
-            Ok(()) => ExitCode::SUCCESS,
+    match std::fs::write(&out, rom) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("error: cannot write {}: {err}", out.display());
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Runs a ROM, or a program compiled on the fly, in the built-in emulator.
+fn run(path: &str, rest: &[String]) -> ExitCode {
+    let mut opts = Options::default();
+    if !rest.iter().all(|a| opt_flag(a, &mut opts)) {
+        return usage();
+    }
+    let p = Path::new(path);
+    let rom = if p.extension().is_some_and(|e| e == "gb") {
+        match std::fs::read(p) {
+            Ok(rom) => rom,
             Err(err) => {
-                eprintln!("error: cannot write {}: {err}", out.display());
-                ExitCode::FAILURE
+                eprintln!("error: cannot read {path}: {err}");
+                return ExitCode::FAILURE;
             }
-        },
-        Err(msg) => {
-            eprintln!("error: {msg}");
+        }
+    } else {
+        match compile(path, &opts) {
+            Some(rom) => rom,
+            None => return ExitCode::FAILURE,
+        }
+    };
+    let name = p.file_name().map_or(path.into(), |n| n.to_string_lossy());
+    eprintln!("{}", window::CONTROLS);
+    match window::run(&format!("sprk: {name}"), rom, &p.with_extension("sav")) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("error: {err}");
             ExitCode::FAILURE
         }
     }

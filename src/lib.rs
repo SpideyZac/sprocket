@@ -2,6 +2,7 @@ pub mod ast;
 pub mod build;
 pub mod codegen;
 pub mod diag;
+pub mod emu;
 pub mod escape;
 pub mod interp;
 pub mod ir;
