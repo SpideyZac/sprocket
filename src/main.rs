@@ -31,8 +31,7 @@ fn usage() -> ExitCode {
 
 /// Loads and checks a program, printing any diagnostics.
 fn check(path: &str) -> Option<(Vec<SourceFile>, sprk::sema::Program)> {
-    let (files, mut diags) = match sprk::load::load(Path::new(path), |p| std::fs::read_to_string(p))
-    {
+    let (files, mut diags) = match sprk::load::load(Path::new(path), |p| std::fs::read(p)) {
         Ok(loaded) => loaded,
         Err(err) => {
             eprintln!("error: cannot read {path}: {err}");

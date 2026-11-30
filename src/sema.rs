@@ -465,6 +465,8 @@ struct Checker<'a> {
     builtin_calls: Vec<Vec<(Builtin, Span)>>,
     /// Per function: the interrupt it handles.
     handles: Vec<Option<Interrupt>>,
+    /// Converted assets by file and call position, so each converts once.
+    assets: HashMap<(usize, usize), Val>,
     diags: Vec<FileDiagnostic>,
 }
 
@@ -501,6 +503,7 @@ impl<'a> Checker<'a> {
             calls: Vec::new(),
             builtin_calls: Vec::new(),
             handles: Vec::new(),
+            assets: HashMap::new(),
             diags: Vec::new(),
         };
         for (file, source) in files.iter().enumerate() {
@@ -1432,11 +1435,15 @@ impl<'a> Checker<'a> {
             ExprKind::Str(s) if !s.is_empty() => Some(s.len() as i64),
             // The literal reports its own error.
             ExprKind::Str(_) => return Ty::Error,
+            _ if asset_path(init).is_some() => match self.check_expr(init, None).ty {
+                Ty::Array(_, n) => Some(i64::from(n)),
+                _ => return Ty::Error,
+            },
             _ => {
                 let help =
                     "write the length, or initialize with a list such as `{1, 2}`, or a string";
                 self.error_help(
-                    "only an initializer list or a string literal can give an array its length",
+                    "only an initializer list, a string, or an asset can give an array its length",
                     init.span.clone(),
                     help,
                 );
@@ -2396,6 +2403,10 @@ impl<'a> Checker<'a> {
                         let b = Builtin::from_name(name).expect("checked by the guard");
                         return self.builtin_call(b, args, span);
                     }
+                    Ok(None) if AssetKind::from_name(name).is_some() => {
+                        let kind = AssetKind::from_name(name).expect("checked by the guard");
+                        return self.asset_call(kind, args, span);
+                    }
                     Ok(Some(_)) => {
                         self.error(format!("`{name}` is not a function"), f.span.clone());
                         None
@@ -2448,6 +2459,126 @@ impl<'a> Checker<'a> {
         v.res = Some(Res::Fn(id));
         self.calls[self.current_fn].push((id, v.span.clone()));
         v
+    }
+
+    /// `tiles`, `tileset`, or `tilemap`: converts the named file into a constant array.
+    fn asset_call(&mut self, kind: AssetKind, args: &[Expr], span: Span) -> Val {
+        let key = (self.file, span.start);
+        if let Some(v) = self.assets.get(&key) {
+            return v.clone();
+        }
+        let vals: Vec<Val> = args.iter().map(|a| self.check_expr(a, None)).collect();
+        let v = match self.convert_asset(kind, args, &vals) {
+            Ok((ty, value)) => match self.limit_size(ty, &span) {
+                Ty::Error => Val::error(span),
+                ty => Val::temp(ty, Some(value), span),
+            },
+            Err(Some(msg)) => {
+                self.error(msg, span.clone());
+                Val::error(span)
+            }
+            Err(None) => Val::error(span),
+        };
+        self.assets.insert(key, v.clone());
+        v
+    }
+
+    /// The asset's type and value. `Err(None)` means an error was already reported.
+    fn convert_asset(
+        &mut self,
+        kind: AssetKind,
+        args: &[Expr],
+        vals: &[Val],
+    ) -> Result<(Ty, Const), Option<String>> {
+        let name = kind.name();
+        let Some(ExprKind::Str(path)) = args.first().map(|a| &a.kind) else {
+            let usage = match kind {
+                AssetKind::Tiles => "`tiles(\"sheet.png\")` or `tiles(\"sheet.png\", 16)`",
+                AssetKind::Tileset => "`tileset(\"background.png\")`",
+                AssetKind::Tilemap => {
+                    "`tilemap(\"background.png\")` or `tilemap(\"level.tmx\", \"layer\")`"
+                }
+            };
+            return Err(Some(format!(
+                "`{name}` takes a file path string, as in {usage}"
+            )));
+        };
+        let is_tmx = path.to_ascii_lowercase().ends_with(".tmx");
+        let max_args = match kind {
+            AssetKind::Tiles => 2,
+            AssetKind::Tileset => 1,
+            AssetKind::Tilemap if is_tmx => 2,
+            AssetKind::Tilemap => 1,
+        };
+        if args.len() > max_args {
+            let msg = format!("too many arguments to `{name}`");
+            self.error(msg, args[max_args].span.clone());
+            return Err(None);
+        }
+        let is_png = path.to_ascii_lowercase().ends_with(".png");
+        if kind == AssetKind::Tilemap && !is_tmx && !is_png {
+            return Err(Some(format!(
+                "`tilemap` reads `.png` images and Tiled `.tmx` maps, not `{path}`"
+            )));
+        }
+        let data = match self.files[self.file].assets.get(path) {
+            Some(Ok(d)) => d,
+            Some(Err(e)) => return Err(Some(format!("cannot read `{path}`: {e}"))),
+            None => return Err(Some(format!("cannot read `{path}`"))),
+        };
+        let fail = |e: String| Some(format!("`{path}`: {e}"));
+        let tiles = |t: Vec<crate::asset::Tile>| {
+            let n = t.len() as u16;
+            let value = t
+                .iter()
+                .map(|tile| Const::List(tile.iter().map(|&b| Const::Int(i64::from(b))).collect()))
+                .collect();
+            let ty = Ty::Array(Box::new(Ty::Array(Box::new(Ty::U8), 16)), n);
+            (ty, Const::List(value))
+        };
+        let map = |m: Vec<Vec<u8>>| {
+            let (h, w) = (m.len() as u16, m[0].len() as u16);
+            let value = m
+                .iter()
+                .map(|row| Const::List(row.iter().map(|&b| Const::Int(i64::from(b))).collect()))
+                .collect();
+            let ty = Ty::Array(Box::new(Ty::Array(Box::new(Ty::U8), w)), h);
+            (ty, Const::List(value))
+        };
+        match kind {
+            AssetKind::Tiles => {
+                let height = match args.get(1) {
+                    None => 8,
+                    Some(h) => match vals[1].int() {
+                        Some(n @ (8 | 16)) => n as usize,
+                        _ => {
+                            let msg = "the tile height must be 8 or 16";
+                            self.error(msg, h.span.clone());
+                            return Err(None);
+                        }
+                    },
+                };
+                crate::asset::tiles(data, height).map(tiles).map_err(fail)
+            }
+            AssetKind::Tileset => crate::asset::tile_image(data)
+                .map(|(set, _)| tiles(set))
+                .map_err(fail),
+            AssetKind::Tilemap if is_tmx => {
+                let layer = match args.get(1).map(|a| &a.kind) {
+                    None => None,
+                    Some(ExprKind::Str(l)) => Some(l.as_str()),
+                    Some(_) => {
+                        let msg = "the layer must be a string naming a tile layer";
+                        self.error(msg, args[1].span.clone());
+                        return Err(None);
+                    }
+                };
+                crate::asset::tmx(data, layer).map(map).map_err(fail)
+            }
+            AssetKind::Tilemap => crate::asset::tile_image(data)
+                .map(|(_, m)| map(m))
+                .map_err(fail),
+        }
     }
 
     fn builtin_call(&mut self, b: Builtin, args: &[Expr], span: Span) -> Val {
@@ -3416,6 +3547,115 @@ mod tests {
         }
     }
 
+    /// Checks in-memory files, sources and assets; the first is the root.
+    fn check_bytes(files: &[(&str, &[u8])]) -> (Program, Vec<String>) {
+        let (loaded, diags) = crate::load::load_mem_bytes(files);
+        assert!(diags.is_empty(), "load errors: {diags:#?}");
+        let (p, d) = check(&loaded);
+        (p, d.into_iter().map(|(_, d)| d.message).collect())
+    }
+
+    fn bytes_of(c: &Const) -> Vec<u8> {
+        match c {
+            Const::Int(v) => vec![*v as u8],
+            Const::List(items) => items.iter().flat_map(bytes_of).collect(),
+            Const::Addr { .. } => panic!("an address"),
+        }
+    }
+
+    #[test]
+    fn assets() {
+        use crate::asset::tests::{blocks, solid};
+        // Two tiles across, two down: black, white / white, black.
+        let png = blocks(2, 2, |x, y| if x == y { '3' } else { '.' });
+        let tmx = "<map orientation=\"orthogonal\" tilewidth=\"8\" tileheight=\"8\">\
+            <tileset firstgid=\"1\"/><layer name=\"a\" width=\"3\" height=\"1\">\
+            <data encoding=\"csv\">1,2,3</data></layer></map>";
+        let src = "import \"gfx/g.spk\";
+            const u8 SHEET[][16] = tiles(\"art.png\");
+            const u8 TALL[4][16] = tiles(\"art.png\", 16);
+            const u8 SET[][16] = tileset(\"art.png\");
+            const u8 MAP[][2] = tilemap(\"art.png\");
+            const u8 LEVEL[][3] = tilemap(\"level.tmx\", \"a\");
+            u8 f() { u8 t[][16] = tiles(\"art.png\"); return t[3][0] + SHEET[0][0] + G[0][0]; }";
+        let (p, errs) = check_bytes(&[
+            ("main.spk", src.as_bytes()),
+            ("art.png", &png),
+            ("level.tmx", tmx.as_bytes()),
+            ("gfx/g.spk", b"public const u8 G[][16] = tiles(\"g.png\");"),
+            ("gfx/g.png", &blocks(1, 1, |_, _| '1')),
+        ]);
+        assert_eq!(errs, Vec::<String>::new());
+        let value = |name: &str| {
+            let g = p.globals.iter().find(|g| g.name == name).unwrap();
+            bytes_of(g.init.as_ref().unwrap())
+        };
+        let cat = |ts: &[Tile]| ts.iter().flatten().copied().collect::<Vec<u8>>();
+        use crate::asset::Tile;
+        assert_eq!(
+            value("SHEET"),
+            cat(&[solid(3), solid(0), solid(0), solid(3)])
+        );
+        assert_eq!(
+            value("TALL"),
+            cat(&[solid(3), solid(0), solid(0), solid(3)])
+        );
+        assert_eq!(value("SET"), cat(&[solid(3), solid(0)]));
+        assert_eq!(value("MAP"), [0, 1, 1, 0]);
+        assert_eq!(value("LEVEL"), [0, 1, 2]);
+        assert_eq!(value("G"), cat(&[solid(1)]));
+
+        let fails_with = |src: &str, want: &str| {
+            let (_, errs) = check_bytes(&[
+                ("main.spk", src.as_bytes()),
+                ("art.png", &png),
+                ("bad.png", b"GIF89a"),
+            ]);
+            assert!(
+                errs.iter().any(|e| e == want),
+                "expected {want:?}, got {errs:?}"
+            );
+        };
+        fails_with(
+            "const u8 A[][16] = tiles(\"nope.png\");",
+            "cannot read `nope.png`: not found",
+        );
+        fails_with(
+            "const u8 A[][16] = tiles(\"bad.png\");",
+            "`bad.png`: not a PNG file",
+        );
+        fails_with(
+            "const u8 A[][16] = tiles(1);",
+            "`tiles` takes a file path string, as in `tiles(\"sheet.png\")` or `tiles(\"sheet.png\", 16)`",
+        );
+        fails_with(
+            "const u8 A[][16] = tiles(\"art.png\", 12);",
+            "the tile height must be 8 or 16",
+        );
+        fails_with(
+            "const u8 A[][16] = tileset(\"art.png\", 8);",
+            "too many arguments to `tileset`",
+        );
+        fails_with(
+            "const u8 A[][2] = tilemap(\"art.png\", \"x\");",
+            "too many arguments to `tilemap`",
+        );
+        fails_with(
+            "const u8 A[][2] = tilemap(\"art.bmp\");",
+            "`tilemap` reads `.png` images and Tiled `.tmx` maps, not `art.bmp`",
+        );
+        fails_with(
+            "const u8 A[3][16] = tiles(\"art.png\");",
+            "expected `u8[3][16]`, found `u8[4][16]`",
+        );
+        // A program's own function hides the asset one.
+        let (_, errs) = check_bytes(&[(
+            "main.spk",
+            b"u8 tiles(u8 x) { return x; } u8 f() { return tiles(3); }",
+        )]);
+        assert_eq!(errs, Vec::<String>::new());
+    }
+
     #[test]
     fn inferred_array_lengths() {
         ok("const u8 T[] = {1, 2, 3};
@@ -3441,7 +3681,7 @@ mod tests {
         );
         fails(
             "const u8 B[2] = {1, 2}; const u8 a[] = B;",
-            "only an initializer list or a string literal can give an array its length",
+            "only an initializer list, a string, or an asset can give an array its length",
         );
         fails("u8 a[2][] = {{1}, {2}};", "this array needs a length");
         fails("struct S { u8 a[]; }", "this array needs a length");

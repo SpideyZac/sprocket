@@ -165,6 +165,19 @@ void main() {
   <li><code>&amp;</code> of an <code>at</code> global is an <code>io T*</code>, and accesses through it are just as exact. A plain <code>T*</code> converts to <code>io T*</code>, never back.</li>
 </ul>
 
+<h2>Assets</h2>
+<pre><code>const u8 HERO[][16] = tiles("hero.png");         // every 8x8 tile, in reading order
+const u8 TALL[][16] = tiles("hero.png", 16);     // 8x16 blocks: top tile, then bottom
+const u8 BG_TILES[][16] = tileset("title.png");  // the image's distinct tiles
+const u8 BG_MAP[][20] = tilemap("title.png");    // indexes into tileset("title.png")
+const u8 LEVEL[][32] = tilemap("level1.tmx");    // a Tiled map's tile layer</code></pre>
+<ul>
+  <li>Asset functions turn a file into constant data at compile time. Paths are relative to the file that names them.</li>
+  <li>Images are PNGs whose sides are multiples of 8. Each color becomes the shade nearest its brightness, from 0 (lightest) to 3 (darkest); fully transparent pixels are color 0, which objects show as transparent. A fifth color, two colors with the same shade, or a partly transparent pixel is an error.</li>
+  <li><code>tileset</code> and <code>tilemap</code> of the same image agree; an image with more than 256 distinct tiles is an error.</li>
+  <li>Tiled maps must be orthogonal with 8x8 tiles. A tile's index is its number within its tileset, and empty cells are 0. With several tile layers, name one: <code>tilemap("level1.tmx", "Ground")</code>. Layers saved as CSV, XML, or Base64 (plain, zlib, or gzip) all work, and infinite maps cover all their chunks.</li>
+</ul>
+
 <h2>Interrupts</h2>
 <pre><code class="program">bits Ints: u8 { bool vblank; bool stat; bool timer; bool serial; bool joypad; u8 _ : 3; }
 Ints IE at(0xFFFF);

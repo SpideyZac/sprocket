@@ -286,3 +286,203 @@ pub struct BitField {
     /// The `: width`; `bool` fields may leave it out.
     pub width: Option<Expr>,
 }
+
+/// Calls `f` on every expression in the module, outermost first, types' array lengths included.
+pub fn walk_exprs(module: &Module, f: &mut impl FnMut(&Expr)) {
+    fn ty(t: &Type, f: &mut impl FnMut(&Expr)) {
+        match &t.kind {
+            TypeKind::Pointer(inner) | TypeKind::Io(inner) => ty(inner, f),
+            TypeKind::Array(el, len) => {
+                ty(el, f);
+                if let Some(len) = len {
+                    expr(len, f);
+                }
+            }
+            TypeKind::Void | TypeKind::Named(_) | TypeKind::Error => {}
+        }
+    }
+    fn var(v: &VarDecl, f: &mut impl FnMut(&Expr)) {
+        ty(&v.ty, f);
+        for e in v.init.iter().chain(&v.at) {
+            expr(e, f);
+        }
+    }
+    fn expr(e: &Expr, f: &mut impl FnMut(&Expr)) {
+        f(e);
+        match &e.kind {
+            ExprKind::Unary(_, x) | ExprKind::Field(x, _) | ExprKind::Designated(_, x) => {
+                expr(x, f)
+            }
+            ExprKind::Cast(t, x) => {
+                ty(t, f);
+                expr(x, f);
+            }
+            ExprKind::Binary(_, a, b) | ExprKind::Index(a, b) => {
+                expr(a, f);
+                expr(b, f);
+            }
+            ExprKind::Ternary(a, b, c) => {
+                for x in [a, b, c] {
+                    expr(x, f);
+                }
+            }
+            ExprKind::Call(callee, args) => {
+                expr(callee, f);
+                for a in args {
+                    expr(a, f);
+                }
+            }
+            ExprKind::InitList(items) => {
+                for x in items {
+                    expr(x, f);
+                }
+            }
+            ExprKind::Int(_)
+            | ExprKind::Bool(_)
+            | ExprKind::Str(_)
+            | ExprKind::Name(_)
+            | ExprKind::Error => {}
+        }
+    }
+    fn stmt(s: &Stmt, f: &mut impl FnMut(&Expr)) {
+        match &s.kind {
+            StmtKind::Var(v) => var(v, f),
+            StmtKind::Expr(e) => expr(e, f),
+            StmtKind::Assign { target, value, .. } => {
+                expr(target, f);
+                expr(value, f);
+            }
+            StmtKind::IncDec { target, .. } => expr(target, f),
+            StmtKind::If { cond, then, els } => {
+                expr(cond, f);
+                stmt(then, f);
+                if let Some(e) = els {
+                    stmt(e, f);
+                }
+            }
+            StmtKind::While { cond, body } | StmtKind::DoWhile { body, cond } => {
+                expr(cond, f);
+                stmt(body, f);
+            }
+            StmtKind::For {
+                init,
+                cond,
+                step,
+                body,
+            } => {
+                for s in init.iter().chain(step) {
+                    stmt(s, f);
+                }
+                if let Some(c) = cond {
+                    expr(c, f);
+                }
+                stmt(body, f);
+            }
+            StmtKind::Switch { scrutinee, cases } => {
+                expr(scrutinee, f);
+                for c in cases {
+                    for p in &c.patterns {
+                        expr(p, f);
+                    }
+                    for s in &c.body {
+                        stmt(s, f);
+                    }
+                }
+            }
+            StmtKind::Return(e) => {
+                if let Some(e) = e {
+                    expr(e, f);
+                }
+            }
+            StmtKind::Block(b) => {
+                for s in &b.stmts {
+                    stmt(s, f);
+                }
+            }
+            StmtKind::Break | StmtKind::Continue | StmtKind::Error => {}
+        }
+    }
+    for item in &module.items {
+        match &item.kind {
+            ItemKind::Import(_) => {}
+            ItemKind::Fn(d) => {
+                ty(&d.ret, f);
+                for p in &d.params {
+                    ty(&p.ty, f);
+                }
+                for s in &d.body.stmts {
+                    stmt(s, f);
+                }
+            }
+            ItemKind::Struct(s) => {
+                for p in &s.fields {
+                    ty(&p.ty, f);
+                }
+            }
+            ItemKind::Enum(e) => {
+                for v in &e.variants {
+                    if let Some(x) = &v.value {
+                        expr(x, f);
+                    }
+                }
+            }
+            ItemKind::Bits(b) => {
+                ty(&b.backing, f);
+                for field in &b.fields {
+                    ty(&field.ty, f);
+                    if let Some(w) = &field.width {
+                        expr(w, f);
+                    }
+                }
+            }
+            ItemKind::Global(v) => var(v, f),
+        }
+    }
+}
+
+/// Built-in functions that turn a file into constant data at compile time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AssetKind {
+    /// `tiles("sheet.png")` or `tiles("sheet.png", 16)`: every tile, in reading order.
+    Tiles,
+    /// `tileset("bg.png")`: the image's distinct tiles.
+    Tileset,
+    /// `tilemap("bg.png")` indexes `tileset` of the same image; `tilemap("level.tmx")` or
+    /// `tilemap("level.tmx", "layer")` reads a Tiled map.
+    Tilemap,
+}
+
+impl AssetKind {
+    pub fn from_name(name: &str) -> Option<AssetKind> {
+        Some(match name {
+            "tiles" => AssetKind::Tiles,
+            "tileset" => AssetKind::Tileset,
+            "tilemap" => AssetKind::Tilemap,
+            _ => return None,
+        })
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            AssetKind::Tiles => "tiles",
+            AssetKind::Tileset => "tileset",
+            AssetKind::Tilemap => "tilemap",
+        }
+    }
+}
+
+/// The file path of an asset call, if `e` is one: an asset function's name called with a string
+/// first.
+pub fn asset_path(e: &Expr) -> Option<(AssetKind, &str)> {
+    let ExprKind::Call(callee, args) = &e.kind else {
+        return None;
+    };
+    let ExprKind::Name(name) = &callee.kind else {
+        return None;
+    };
+    let kind = AssetKind::from_name(name)?;
+    match &args.first()?.kind {
+        ExprKind::Str(path) => Some((kind, path)),
+        _ => None,
+    }
+}

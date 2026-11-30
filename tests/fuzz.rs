@@ -180,7 +180,7 @@ fn check_all(src: &str) {
         "syntax tree is not lossless for:\n{src}"
     );
     let (files, mut diags) =
-        load::load(Path::new("main.spk"), |_| Ok(src.to_string())).expect("in memory");
+        load::load(Path::new("main.spk"), |_| Ok(src.as_bytes().to_vec())).expect("in memory");
     if diags.is_empty() {
         let (program, sema_diags) = sema::check(&files);
         diags = sema_diags;
@@ -243,7 +243,8 @@ fn run(module: &sprk::ir::Module, f: usize) -> Option<Run> {
 #[test]
 fn corpus_is_valid() {
     for src in CORPUS {
-        let (files, diags) = load::load(Path::new("main.spk"), |_| Ok(src.to_string())).unwrap();
+        let (files, diags) =
+            load::load(Path::new("main.spk"), |_| Ok(src.as_bytes().to_vec())).unwrap();
         assert!(diags.is_empty(), "{diags:?}");
         let (program, diags) = sema::check(&files);
         assert!(diags.is_empty(), "{diags:?}");

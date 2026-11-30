@@ -13,7 +13,7 @@ fn examples() -> PathBuf {
 
 fn rom(name: &str, opt: OptLevel) -> Vec<u8> {
     let path = examples().join(name);
-    let (files, diags) = load::load(&path, |p| std::fs::read_to_string(p)).unwrap();
+    let (files, diags) = load::load(&path, |p| std::fs::read(p)).unwrap();
     assert!(diags.is_empty(), "{name}: {diags:#?}");
     let (program, diags) = sema::check(&files);
     let msgs: Vec<_> = diags.iter().map(|(_, d)| &d.message).collect();
