@@ -133,6 +133,10 @@ impl Io for Hw {
             self.ly = (self.ly + 1) % 154;
             return self.ly;
         }
+        if addr == 0xFF00 {
+            // The selected button groups, and nothing pressed.
+            return 0xCF | self.trace.read(addr) & 0x30;
+        }
         self.trace.read(addr)
     }
 
@@ -158,6 +162,8 @@ fn readback_mask(addr: u16) -> u8 {
         0xFF41 => 0x78,
         // The hardware requests interrupts on its own schedule.
         0xFF0F => 0x00,
+        // The select bits read back; the button lines are the hardware's.
+        0xFF00 => 0x30,
         _ => panic!("no readback rule for {addr:#06X}; add one to `readback_mask`"),
     }
 }
@@ -750,6 +756,52 @@ fn oam_dma_with_interrupts_on() {
             assert_eq!(got, want, "{opt:?} {emu:?}: object {i}");
         }
     }
+}
+
+#[test]
+fn standard_library() {
+    let dump = check(
+        "import \"std/gb.spk\";
+        import \"std/math.spk\";
+        import \"std/collide.spk\";
+        import \"std/text.spk\";
+        import \"std/sprite.spk\";
+        import \"std/input.spk\";
+        u16 main() {
+            lcd_off();
+            font_load(128, Shade.Black);
+            print(2, 3, \"Hi!\");
+            u8 digits = print_u16(0, 5, 40960);
+            sprites_hide_all();
+            sprite_put(1, -4, 140, 7, FLIP_X);
+            sprite_move(2, 10, 20);
+            sprites_flush();
+            pad_update();
+            rand_seed(99);
+            u16 r = 0;
+            for (u8 i = 0; i < 20; i++) { r += rand_below(10); }
+            Rect a = {10, 10, 8, 8};
+            Rect b = {17, 17, 4, 4};
+            Rect c = {18, 10, 4, 4};
+            u16 hits = (u16)overlaps(&a, &b) + (u16)overlaps(&a, &c) * 2 + (u16)contains(&a, 17, 10) * 4;
+            return r * 16 + hits + (u16)(u8)sin(64) + (u16)(u8)cos(0) + digits + clamp_u8(9, 2, 5)
+                + (u16)abs_i16(-300) + (u16)pad_held;
+        }",
+    );
+    let map = |x: u16, y: u16| dump.byte(0x9800 + 32 * y + x);
+    let tile = |c: u8| 128 + c - 32;
+    assert_eq!(
+        [map(2, 3), map(3, 3), map(4, 3)],
+        [tile(b'H'), tile(b'i'), tile(b'!')]
+    );
+    assert_eq!(map(0, 5), tile(b'4'));
+    assert_eq!(map(4, 5), tile(b'0'));
+    assert_eq!(dump.byte(0xFE04), 156);
+    assert_eq!(dump.byte(0xFE05), 4);
+    assert_eq!(dump.byte(0xFE07), 0x20);
+    // `H` is `##...##.` on every row but the last: shade 3 sets both bit planes.
+    let h = 0x8000 + 16 * u16::from(tile(b'H'));
+    assert_eq!([dump.byte(h), dump.byte(h + 1)], [0b1100_0110; 2]);
 }
 
 #[test]

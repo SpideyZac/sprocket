@@ -1,0 +1,17 @@
+// The joypad, with the buttons that changed since the last update. Button bits are `RIGHT` to
+// `START` from `gb.spk`.
+
+import "gb.spk";
+
+// Held now, newly pressed, and newly released, as of the last `pad_update`.
+public u8 pad_held;
+public u8 pad_pressed;
+public u8 pad_released;
+
+// Reads the joypad. Call once per frame.
+public void pad_update() {
+    u8 now = read_pad();
+    pad_pressed = now & ~pad_held;
+    pad_released = pad_held & ~now;
+    pad_held = now;
+}

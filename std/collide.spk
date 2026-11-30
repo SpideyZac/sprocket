@@ -1,0 +1,13 @@
+// Collision tests between axis-aligned rectangles and points, in pixels.
+
+public struct Rect { i16 x; i16 y; u8 w; u8 h; }
+
+// Whether two rectangles share any pixel.
+public bool overlaps(Rect* a, Rect* b) {
+    return a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h;
+}
+
+// Whether pixel (`x`, `y`) is inside `r`.
+public bool contains(Rect* r, i16 x, i16 y) {
+    return x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h;
+}

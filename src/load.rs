@@ -37,7 +37,8 @@ pub fn load(
     let mut diags = Vec::new();
     let root = normalize(root);
     let src = text(read(&root)?)?;
-    add(&mut files, &mut keys, &mut diags, root, src);
+    let key = file_key(&root);
+    add(&mut files, &mut keys, &mut diags, key, root, src);
     let mut i = 0;
     while i < files.len() {
         read_assets(&mut files[i], &mut read);
@@ -76,7 +77,7 @@ pub fn load(
                 Some(j) => Some(j),
                 None => match if std { read_std(&path) } else { read(&path) }.and_then(text) {
                     Ok(src) => {
-                        let j = add(&mut files, &mut keys, &mut diags, path, src);
+                        let j = add(&mut files, &mut keys, &mut diags, key, path, src);
                         files[j].std = std;
                         Some(j)
                     }
@@ -98,13 +99,14 @@ fn add(
     files: &mut Vec<SourceFile>,
     keys: &mut Vec<PathBuf>,
     diags: &mut Vec<FileDiagnostic>,
+    key: PathBuf,
     path: PathBuf,
     src: String,
 ) -> usize {
     let (module, parse_diags) = parse_module(&src);
     let index = files.len();
     diags.extend(parse_diags.into_iter().map(|d| (index, d)));
-    keys.push(file_key(&path));
+    keys.push(key);
     files.push(SourceFile {
         path,
         src,
@@ -231,14 +233,16 @@ mod tests {
         let (files, diags) = load_mem(&[
             (
                 "game/main.spk",
-                "import \"std/gb.spk\"; import \"std/nope.spk\"; import \"std/../x.spk\";",
+                "import \"std/gb.spk\"; import \"std/nope.spk\"; import \"std/../x.spk\"; import \"std/text.spk\";",
             ),
             ("game/std/gb.spk", "this file on disk is not the library"),
         ]);
-        assert_eq!(files.len(), 2);
+        // `text.spk` imports `gb.spk` too: one copy of it loads.
+        assert_eq!(files.len(), 3);
         assert!(files[1].std);
+        assert_eq!(files[2].imports, [Some(1)]);
         assert_eq!(files[1].path, Path::new("std/gb.spk"));
-        assert_eq!(files[0].imports, [Some(1), None, None]);
+        assert_eq!(files[0].imports, [Some(1), None, None, Some(2)]);
         let msgs: Vec<&str> = diags.iter().map(|(_, d)| d.message.as_str()).collect();
         assert_eq!(
             msgs,

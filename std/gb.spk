@@ -19,19 +19,63 @@ public bits Palette: u8 { Shade c0 : 2; Shade c1 : 2; Shade c2 : 2; Shade c3 : 2
 // at y = 16, x = 8.
 public struct Obj { u8 y; u8 x; u8 tile; u8 flags; }
 
+// Bits of `Obj.flags`.
+public const u8 OBP1_PALETTE = 0x10;
+public const u8 FLIP_X = 0x20;
+public const u8 FLIP_Y = 0x40;
+public const u8 BEHIND_BG = 0x80;
+
+// `TAC`: the timer counts when `on`, at 4096, 262144, 65536, or 16384 Hz for `clock` 0 to 3.
+public bits Tac: u8 { u8 clock : 2; bool on; u8 _ : 5; }
+
 // Interrupt sources, as bits of `IE` (enabled) and `IF` (requested).
 public bits Ints: u8 { bool vblank; bool stat; bool timer; bool serial; bool joypad; u8 _ : 3; }
 
 public u8 P1 at(0xFF00);
+public u8 SB at(0xFF01);
+public u8 SC at(0xFF02);
+public u8 DIV at(0xFF04);
+public u8 TIMA at(0xFF05);
+public u8 TMA at(0xFF06);
+public Tac TAC at(0xFF07);
 public Ints IF at(0xFF0F);
 public Ints IE at(0xFFFF);
+
+// Sound: channel 1 (square with sweep), 2 (square), 3 (wave), 4 (noise), and control.
+public u8 NR10 at(0xFF10);
+public u8 NR11 at(0xFF11);
+public u8 NR12 at(0xFF12);
+public u8 NR13 at(0xFF13);
+public u8 NR14 at(0xFF14);
+public u8 NR21 at(0xFF16);
+public u8 NR22 at(0xFF17);
+public u8 NR23 at(0xFF18);
+public u8 NR24 at(0xFF19);
+public u8 NR30 at(0xFF1A);
+public u8 NR31 at(0xFF1B);
+public u8 NR32 at(0xFF1C);
+public u8 NR33 at(0xFF1D);
+public u8 NR34 at(0xFF1E);
+public u8 NR41 at(0xFF20);
+public u8 NR42 at(0xFF21);
+public u8 NR43 at(0xFF22);
+public u8 NR44 at(0xFF23);
+public u8 NR50 at(0xFF24);
+public u8 NR51 at(0xFF25);
+public u8 NR52 at(0xFF26);
+public u8 WAVE[16] at(0xFF30);
+
 public Lcdc LCDC at(0xFF40);
 public Stat STAT at(0xFF41);
 public u8 SCY at(0xFF42);
 public u8 SCX at(0xFF43);
 public u8 LY at(0xFF44);
+public u8 LYC at(0xFF45);
 public Palette BGP at(0xFF47);
 public Palette OBP0 at(0xFF48);
+public Palette OBP1 at(0xFF49);
+public u8 WY at(0xFF4A);
+public u8 WX at(0xFF4B);
 public u8 TILES[384][16] at(0x8000);
 public u8 MAP[32][32] at(0x9800);
 public u8 MAP_HI[32][32] at(0x9C00);

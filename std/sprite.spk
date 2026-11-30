@@ -1,0 +1,32 @@
+// Sprites through a copy of OAM in work RAM: change `shadow_oam` (or use the helpers) at any
+// time, then call `sprites_flush` once per frame during vblank to show the changes all at once.
+
+import "gb.spk";
+
+public Obj shadow_oam[40];
+
+// Puts sprite `i` with its top left corner at screen pixel (`x`, `y`), which may be partly
+// off screen.
+public void sprite_put(u8 i, i16 x, i16 y, u8 tile, u8 flags) {
+    shadow_oam[i] = {(u8)(y + 16), (u8)(x + 8), tile, flags};
+}
+
+public void sprite_move(u8 i, i16 x, i16 y) {
+    shadow_oam[i].y = (u8)(y + 16);
+    shadow_oam[i].x = (u8)(x + 8);
+}
+
+public void sprite_hide(u8 i) {
+    shadow_oam[i].y = 0;
+}
+
+public void sprites_hide_all() {
+    for (u8 i = 0; i < 40; i++) {
+        shadow_oam[i].y = 0;
+    }
+}
+
+// Copies `shadow_oam` to OAM, in about 160 machine cycles. Call during vblank.
+public void sprites_flush() {
+    oam_dma(&shadow_oam);
+}

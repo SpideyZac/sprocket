@@ -244,6 +244,18 @@ import "player.spk";
 void main() { Player p = player_new(); }</code></pre>
 <p>Each file is a module. <code>import</code> paths are relative to the importing file, and bring in only the <code>public</code> items of that file. Paths starting <code>std/</code> name the standard library built into <code>sprk</code>, such as <code>import "std/gb.spk";</code> for the hardware registers. A file's own items shadow imported ones; a name defined by two imported files is an error only where it is used.</p>
 
+<h2>Standard library</h2>
+<p>Built into <code>sprk</code> and written in Sprocket; import what you use, and functions you never call cost nothing.</p>
+<table>
+  <tr><th>Module</th><th>Has</th></tr>
+  <tr><td><code>std/gb.spk</code></td><td>Every hardware register as typed data (<code>LCDC</code>, <code>STAT</code>, palettes, scrolling, the window, the timer, sound, <code>IE</code>/<code>IF</code>), <code>TILES</code>, <code>MAP</code>, <code>OAM</code>, and <code>wait_vblank</code>, <code>lcd_off</code>, <code>read_pad</code>, <code>put_glyph</code>, <code>clear_screen</code>, <code>vram_put</code>.</td></tr>
+  <tr><td><code>std/sprite.spk</code></td><td><code>shadow_oam</code>, <code>sprite_put</code>, <code>sprite_move</code>, <code>sprite_hide</code>, <code>sprites_hide_all</code>, and <code>sprites_flush</code> (OAM DMA, once per vblank).</td></tr>
+  <tr><td><code>std/input.spk</code></td><td><code>pad_update</code> and the buttons <code>pad_held</code>, <code>pad_pressed</code>, <code>pad_released</code>.</td></tr>
+  <tr><td><code>std/text.spk</code></td><td>An 8x8 ASCII font: <code>font_load</code>, <code>print(x, y, "TEXT")</code>, <code>print_u16</code>.</td></tr>
+  <tr><td><code>std/math.spk</code></td><td><code>rand</code>, <code>rand_below</code>, <code>rand_seed</code>, <code>sin</code>/<code>cos</code> (256 steps per turn), min, max, clamp, and abs.</td></tr>
+  <tr><td><code>std/collide.spk</code></td><td><code>Rect</code>, <code>overlaps</code>, <code>contains</code>.</td></tr>
+</table>
+
 <h2>For C programmers</h2>
 <table>
   <tr><th>C</th><th>Sprocket</th></tr>
