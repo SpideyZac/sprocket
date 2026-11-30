@@ -57,8 +57,11 @@ impl State {
         self.a.extend(f);
     }
 
+    /// `HL` moved by `by`; `H` and `L` hold new values.
     fn step_hl(&mut self, by: i16) {
-        self.hl = self.hl.map(|w| add(w, by));
+        let hl = self.hl.map(|w| add(w, by));
+        self.forget_pair(R16::Hl);
+        self.hl = hl;
     }
 }
 
@@ -138,7 +141,10 @@ fn effect(op: Op, s: &mut State) {
                 s.set_a(None);
             }
         }
-        Ld16(R16::Hl, w) => s.hl = Some(w),
+        Ld16(R16::Hl, w) => {
+            s.forget_pair(R16::Hl);
+            s.hl = Some(w);
+        }
         Ld16(p, _) | Inc16(p) | Dec16(p) if p != R16::Hl => s.forget_pair(p),
         Inc16(_) => s.step_hl(1),
         Dec16(_) => s.step_hl(-1),
@@ -298,6 +304,32 @@ mod tests {
         );
     }
 
+    /// Regression: `ld l, a` made `A` equal `L`, and loading `HL` must end that.
+    #[test]
+    fn moving_hl_changes_l() {
+        for change in [
+            Op::Ld16(R16::Hl, abs(0xC000)),
+            Op::Inc16(R16::Hl),
+            Op::Dec16(R16::Hl),
+            Op::StA(Ind::HlInc),
+            Op::AddHl(R16::De),
+            Op::Pop(Stk::Hl),
+        ] {
+            let items = vec![
+                Item::Op(Op::Ld16(R16::Hl, abs(0xC100))),
+                Item::Op(Op::Ld(R8::L, R8::A)),
+                Item::Op(Op::Ld(R8::H, R8::A)),
+                Item::Op(change),
+                Item::Op(Op::Ld(R8::A, R8::L)),
+                Item::Op(Op::Ld(R8::A, R8::H)),
+            ];
+            let out = ops(items);
+            assert!(
+                out.ends_with(&["ld a, l".into(), "ld a, h".into()]),
+                "{change}: {out:?}"
+            );
+        }
+    }
     #[test]
     fn jumps_to_the_next_instruction_go() {
         let items = vec![
