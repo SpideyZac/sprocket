@@ -16,6 +16,8 @@ pub enum NodeKind {
     Field,
     Enum,
     Variant,
+    Bits,
+    BitField,
     VarDecl,
     ArraySuffix,
     /// `at(addr)` on a global.
@@ -53,6 +55,8 @@ pub enum NodeKind {
     FieldAccess,
     Cast,
     InitList,
+    /// `.name = value` in an initializer list.
+    Designator,
 }
 
 impl NodeKind {
@@ -71,6 +75,7 @@ impl NodeKind {
                 | FieldAccess
                 | Cast
                 | InitList
+                | Designator
         )
     }
 

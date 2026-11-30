@@ -30,6 +30,7 @@ pub enum ItemKind {
     Fn(FnDecl),
     Struct(StructDecl),
     Enum(EnumDecl),
+    Bits(BitsDecl),
     Global(VarDecl),
 }
 
@@ -177,6 +178,8 @@ pub enum ExprKind {
     Cast(Type, Box<Expr>),
     /// `{a, b, c}`, only valid as an initializer.
     InitList(Vec<Expr>),
+    /// `.name = value`, only valid in an initializer list for a `bits` type.
+    Designated(Ident, Box<Expr>),
     Error,
 }
 
@@ -225,4 +228,28 @@ pub fn fixed_point_parts(name: &str) -> Option<(u8, u8)> {
             .filter(|_| !s.starts_with('0') || s == "0")
     };
     Some((parse(int)?, parse(frac)?))
+}
+
+/// `bits Name: backing { fields }`: named bit fields packed into an integer, from bit 0 up.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BitsDecl {
+    pub name: Ident,
+    pub backing: Type,
+    pub fields: Vec<BitField>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FieldAccess {
+    ReadWrite,
+    ReadOnly,
+    WriteOnly,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct BitField {
+    pub access: FieldAccess,
+    pub ty: Type,
+    pub name: Ident,
+    /// The `: width`; `bool` fields may leave it out.
+    pub width: Option<Expr>,
 }

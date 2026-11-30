@@ -43,6 +43,17 @@ const CORPUS: &[&str] = &[
      u8 LCDC at(0xFF40);
      u8 MAP[32][32] at(0x9800);
      void k(u8 t) { LCDC |= 0x80; MAP[t][31 - t % 32] = LCDC; }",
+    "enum Mode { HBlank, VBlank, Search, Transfer }
+     bits Stat: u8 { readonly Mode mode : 2; readonly bool lyc; u8 ints : 4; u8 _ : 1; }
+     bits Wide: u16 { u16 lo : 12; writeonly u8 hi : 4; }
+     Stat STAT at(0xFF41);
+     Wide w = { .lo = 7 };
+     void m(u8 n) {
+         if (STAT.mode != Mode.VBlank && !STAT.lyc) { STAT.ints += n; }
+         w = { .lo = (u16)n, .hi = 3 };
+         Stat s = STAT;
+         u8 r = (u8)s;
+     }",
 ];
 
 const INSERTS: &[&str] = &[

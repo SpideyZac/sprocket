@@ -61,9 +61,19 @@ struct Builder<'a> {
 }
 
 impl Builder<'_> {
+    fn width(&self, ty: &Ty) -> Width {
+        match ty {
+            Ty::U8 | Ty::I8 | Ty::Bool | Ty::Enum(_) => Width::W8,
+            Ty::Fix(i, f) if i + f == 8 => Width::W8,
+            Ty::Bits(id) if self.program.bits[*id].backing == Ty::U8 => Width::W8,
+            _ => Width::W16,
+        }
+    }
+
     fn size(&self, ty: &Ty) -> u16 {
         match ty {
             Ty::U8 | Ty::I8 | Ty::Bool | Ty::Enum(_) => 1,
+            Ty::Bits(_) => self.width(ty).bytes(),
             Ty::Fix(i, f) => u16::from(i + f) / 8,
             Ty::U16 | Ty::I16 | Ty::Ptr(_) => 2,
             Ty::Array(el, n) => self.size(el) * n,
@@ -107,7 +117,7 @@ impl Builder<'_> {
             (_, Const::Int(v)) => {
                 let v = *v as u16;
                 out.bytes.push(v as u8);
-                if width(ty) == Width::W16 {
+                if self.width(ty) == Width::W16 {
                     out.bytes.push((v >> 8) as u8);
                 }
             }
@@ -132,14 +142,6 @@ impl Builder<'_> {
     }
 }
 
-fn width(ty: &Ty) -> Width {
-    match ty {
-        Ty::U8 | Ty::I8 | Ty::Bool | Ty::Enum(_) => Width::W8,
-        Ty::Fix(i, f) if i + f == 8 => Width::W8,
-        _ => Width::W16,
-    }
-}
-
 fn is_signed(ty: &Ty) -> bool {
     matches!(ty, Ty::I8 | Ty::I16 | Ty::Fix(..))
 }
@@ -159,6 +161,35 @@ fn frac(ty: &Ty) -> u8 {
 enum Place {
     Reg(VReg),
     Mem(Addr, bool),
+    /// Bits `pos..pos + len` of a value of the `bits` type `backing`.
+    Field {
+        whole: Whole,
+        backing: usize,
+        pos: u8,
+        len: u8,
+    },
+}
+
+#[derive(Clone, Copy)]
+enum Whole {
+    Reg(VReg),
+    Mem(Addr, bool),
+}
+
+impl Whole {
+    fn place(self) -> Place {
+        match self {
+            Whole::Reg(r) => Place::Reg(r),
+            Whole::Mem(a, v) => Place::Mem(a, v),
+        }
+    }
+}
+
+fn unsigned(w: Width) -> Ty {
+    match w {
+        Width::W8 => Ty::U8,
+        Width::W16 => Ty::U16,
+    }
 }
 
 struct Loop {
@@ -227,14 +258,14 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                         ..
                     },
                     _,
-                ) => Param::Scalar(s, width(ty)),
-                Place::Mem(..) => unreachable!("locals live in slots"),
+                ) => Param::Scalar(s, self.width(ty)),
+                Place::Mem(..) | Place::Field { .. } => unreachable!("locals live in slots"),
             });
         }
         let ret = match &info.ret {
             Ty::Void => Ret::Void,
             t if is_agg(t) => Ret::Mem(self.b.size(t)),
-            t => Ret::Value(width(t)),
+            t => Ret::Value(self.width(t)),
         };
         for stmt in &decl.body.stmts {
             self.stmt(stmt);
@@ -371,6 +402,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                     exprs.extend(args);
                 }
                 ExprKind::InitList(items) => exprs.extend(items),
+                ExprKind::Designated(_, v) => exprs.push(v),
                 _ => {}
             }
         }
@@ -406,10 +438,14 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
             let size = self.b.size(ty);
             Place::Mem(self.slot(size), false)
         } else {
-            Place::Reg(self.vreg(width(ty)))
+            Place::Reg(self.vreg(self.width(ty)))
         };
         self.locals.push(place);
         place
+    }
+
+    fn width(&self, ty: &Ty) -> Width {
+        self.b.width(ty)
     }
 
     fn vreg(&mut self, w: Width) -> VReg {
@@ -498,19 +534,17 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
             } => {
                 let place = self.place(target);
                 let ty = &self.info(target).ty;
-                let old = self.read(place, ty);
-                let r = self.operand(*op, value);
-                let new = self.arith(*op, ty, old, r);
-                self.write(place, ty, new);
+                self.update(place, ty, |fb, old| {
+                    let r = fb.operand(*op, value);
+                    fb.arith(*op, ty, old, r)
+                });
             }
             StmtKind::IncDec { target, inc } => {
                 let place = self.place(target);
                 let ty = &self.info(target).ty;
-                let old = self.read(place, ty);
                 let op = if *inc { BinOp::Add } else { BinOp::Sub };
                 let one = Operand::Imm(1 << frac(ty));
-                let new = self.arith(op, ty, old, one);
-                self.write(place, ty, new);
+                self.update(place, ty, |fb, old| fb.arith(op, ty, old, one));
             }
             StmtKind::If { cond, then, els } => {
                 let c = self.value(cond);
@@ -637,7 +671,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
 
     fn switch(&mut self, scrutinee: &Expr, cases: &[ast::Case]) {
         let ty = self.final_ty(scrutinee);
-        let w = width(ty);
+        let w = self.width(ty);
         let value = self.value(scrutinee);
         let end = self.new_block();
         let mut table = Vec::new();
@@ -742,10 +776,21 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
     }
 
     fn read(&mut self, place: Place, ty: &Ty) -> Operand {
+        let w = self.width(ty);
         match place {
+            Place::Field {
+                whole,
+                backing,
+                pos,
+                len,
+            } => {
+                let backing = &Ty::Bits(backing);
+                let v = self.read(whole.place(), backing);
+                self.extract(v, backing, pos, len, w)
+            }
             Place::Reg(r) => Operand::Reg(r),
             Place::Mem(addr, volatile) => {
-                let dst = self.vreg(width(ty));
+                let dst = self.vreg(w);
                 self.emit(Inst::Load {
                     dst,
                     addr,
@@ -758,14 +803,94 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
 
     fn write(&mut self, place: Place, ty: &Ty, v: Operand) {
         match place {
+            Place::Field {
+                whole,
+                backing,
+                pos,
+                len,
+            } => {
+                let backing = &Ty::Bits(backing);
+                let old = self.read(whole.place(), backing);
+                let new = self.insert(old, backing, pos, len, v, ty);
+                self.write(whole.place(), backing, new);
+            }
             Place::Reg(dst) => self.emit(Inst::Copy { dst, src: v }),
             Place::Mem(addr, volatile) => self.emit(Inst::Store {
-                width: width(ty),
+                width: self.width(ty),
                 addr,
                 src: v,
                 volatile,
             }),
         }
+    }
+
+    /// Reads the place, computes its new value with `f`, and writes it back. A bit field's
+    /// whole value is read once and written once.
+    fn update(&mut self, place: Place, ty: &Ty, f: impl FnOnce(&mut Self, Operand) -> Operand) {
+        match place {
+            Place::Field {
+                whole,
+                backing,
+                pos,
+                len,
+            } => {
+                let backing = &Ty::Bits(backing);
+                let w = self.width(ty);
+                let old_whole = self.read(whole.place(), backing);
+                let old = self.extract(old_whole, backing, pos, len, w);
+                let new = f(self, old);
+                let new_whole = self.insert(old_whole, backing, pos, len, new, ty);
+                self.write(whole.place(), backing, new_whole);
+            }
+            _ => {
+                let old = self.read(place, ty);
+                let new = f(self, old);
+                self.write(place, ty, new);
+            }
+        }
+    }
+
+    /// Bits `pos..pos + len` of `whole`, as a value of width `w`.
+    fn extract(&mut self, whole: Operand, backing: &Ty, pos: u8, len: u8, w: Width) -> Operand {
+        use crate::ir::BinOp as I;
+        let bw = self.width(backing);
+        let shifted = if pos == 0 {
+            whole
+        } else {
+            self.binary(I::ShrU, bw, whole, Operand::Imm(u16::from(pos)))
+        };
+        let mask = ((1u32 << len) - 1) as u16;
+        let v = if u32::from(pos) + u32::from(len) == bw.bits() && pos > 0 {
+            shifted
+        } else {
+            self.binary(I::And, bw, shifted, Operand::Imm(mask))
+        };
+        self.resize(v, backing, w)
+    }
+
+    /// `whole` with bits `pos..pos + len` replaced by the low bits of `v`, of type `ty`.
+    fn insert(
+        &mut self,
+        whole: Operand,
+        backing: &Ty,
+        pos: u8,
+        len: u8,
+        v: Operand,
+        ty: &Ty,
+    ) -> Operand {
+        use crate::ir::BinOp as I;
+        let bw = self.width(backing);
+        let mask = ((1u32 << len) - 1) as u16;
+        let v = self.resize(v, &unsigned(self.width(ty)), bw);
+        let v = self.binary(I::And, bw, v, Operand::Imm(mask));
+        let v = if pos == 0 {
+            v
+        } else {
+            self.binary(I::Shl, bw, v, Operand::Imm(u16::from(pos)))
+        };
+        let keep = !(mask << pos) & bw.mask();
+        let kept = self.binary(I::And, bw, whole, Operand::Imm(keep));
+        self.binary(I::Or, bw, kept, v)
     }
 
     /// The memory an aggregate-valued expression lives in, making a temporary if needed.
@@ -776,7 +901,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
             | ExprKind::Index(..)
             | ExprKind::Unary(UnaryOp::Deref, _) => match self.place(e) {
                 Place::Mem(addr, volatile) => (addr, volatile),
-                Place::Reg(_) => unreachable!("aggregates live in memory"),
+                Place::Reg(_) | Place::Field { .. } => unreachable!("aggregates live in memory"),
             },
             _ => {
                 let ty = self.final_ty(e).clone();
@@ -814,6 +939,9 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                 ),
                 Res::Fn(_) => unreachable!("functions are not values"),
             },
+            ExprKind::Field(base, field) if self.bits_of(base).is_some() => {
+                self.bit_field(base, field)
+            }
             ExprKind::Field(base, field) => {
                 let (addr, volatile, id) = match &self.info(base).ty {
                     Ty::Ptr(inner) => {
@@ -905,6 +1033,53 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
         }
     }
 
+    /// The `bits` type of a field access's base, through a pointer or not.
+    fn bits_of(&self, base: &Expr) -> Option<usize> {
+        match &self.info(base).ty {
+            Ty::Bits(id) => Some(*id),
+            Ty::Ptr(inner) => match **inner {
+                Ty::Bits(id) => Some(id),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    fn bit_field(&mut self, base: &Expr, field: &ast::Ident) -> Place {
+        let id = self.bits_of(base).expect("checked by the caller");
+        let whole = match (&self.info(base).ty, &base.kind) {
+            (Ty::Ptr(_), _) => Whole::Mem(self.pointee(base), false),
+            (
+                _,
+                ExprKind::Name(_)
+                | ExprKind::Field(..)
+                | ExprKind::Index(..)
+                | ExprKind::Unary(UnaryOp::Deref, _),
+            ) => match self.place(base) {
+                Place::Reg(r) => Whole::Reg(r),
+                Place::Mem(addr, volatile) => Whole::Mem(addr, volatile),
+                Place::Field { .. } => unreachable!("bit fields are not bits types"),
+            },
+            _ => {
+                let v = self.value(base);
+                let r = self.vreg(self.width(&Ty::Bits(id)));
+                self.emit(Inst::Copy { dst: r, src: v });
+                Whole::Reg(r)
+            }
+        };
+        let f = self.program.bits[id]
+            .fields
+            .iter()
+            .find(|f| f.name == field.name)
+            .expect("sema checked the field");
+        Place::Field {
+            whole,
+            backing: id,
+            pos: f.pos,
+            len: f.len,
+        }
+    }
+
     /// The address a pointer-valued expression holds.
     fn pointee(&mut self, p: &Expr) -> Addr {
         match self.value(p) {
@@ -925,14 +1100,14 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
         }
         let v = self.value_raw(e);
         match &info.converted {
-            Some(to) => self.resize(v, &info.ty, width(to)),
+            Some(to) => self.resize(v, &info.ty, self.width(to)),
             None => v,
         }
     }
 
     fn constant(&mut self, c: &Const, ty: &Ty) -> Operand {
         match c {
-            Const::Int(v) => Operand::Imm(*v as u16 & width(ty).mask()),
+            Const::Int(v) => Operand::Imm(*v as u16 & self.width(ty).mask()),
             Const::Addr { global, offset } => {
                 let dst = self.vreg(Width::W16);
                 self.emit(Inst::AddrOf {
@@ -950,7 +1125,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
 
     /// Extends or truncates an integer of type `from` to width `to`.
     fn resize(&mut self, v: Operand, from: &Ty, to: Width) -> Operand {
-        let op = match (width(from), to) {
+        let op = match (self.width(from), to) {
             (a, b) if a == b => return v,
             (Width::W8, _) if is_signed(from) => Conv::Sext,
             (Width::W8, _) => Conv::Zext,
@@ -1009,7 +1184,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
             BinOp::Shr => I::ShrU,
             _ => unreachable!("not an arithmetic operator"),
         };
-        self.binary(op, width(ty), a, b)
+        self.binary(op, self.width(ty), a, b)
     }
 
     fn value_raw(&mut self, e: &Expr) -> Operand {
@@ -1026,13 +1201,15 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                 let dst = self.vreg(Width::W16);
                 match self.place(x) {
                     Place::Mem(addr, _) => self.emit(Inst::AddrOf { dst, addr }),
-                    Place::Reg(_) => unreachable!("address-taken locals live in memory"),
+                    Place::Reg(_) | Place::Field { .. } => {
+                        unreachable!("address-taken locals live in memory")
+                    }
                 }
                 Operand::Reg(dst)
             }
             ExprKind::Unary(op, x) => {
                 let v = self.value(x);
-                let dst = self.vreg(width(ty));
+                let dst = self.vreg(self.width(ty));
                 match op {
                     UnaryOp::Neg => self.emit(Inst::Unary {
                         op: UnOp::Neg,
@@ -1093,7 +1270,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                     BinOp::Gt => (if s { CmpOp::LtS } else { CmpOp::LtU }, b, a),
                     _ => (if s { CmpOp::LeS } else { CmpOp::LeU }, b, a),
                 };
-                self.cmp(op, width(oty), a, b)
+                self.cmp(op, self.width(oty), a, b)
             }
             ExprKind::Binary(op, l, r) => {
                 let a = self.value(l);
@@ -1101,7 +1278,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                 self.arith(*op, ty, a, b)
             }
             ExprKind::Ternary(c, a, b) => {
-                let dst = self.vreg(width(ty));
+                let dst = self.vreg(self.width(ty));
                 let cond = self.value(c);
                 let a_b = self.new_block();
                 let b_b = self.new_block();
@@ -1122,7 +1299,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                 Operand::Reg(dst)
             }
             ExprKind::Call(_, args) => {
-                let dst = self.vreg(width(ty));
+                let dst = self.vreg(self.width(ty));
                 self.call(e, args, Some(Dest::Reg(dst)));
                 Operand::Reg(dst)
             }
@@ -1134,8 +1311,27 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
             ExprKind::Int(_)
             | ExprKind::Bool(_)
             | ExprKind::Str(_)
-            | ExprKind::InitList(_)
+            | ExprKind::Designated(..)
             | ExprKind::Error => unreachable!("constant or aggregate used as a scalar"),
+            ExprKind::InitList(items) => {
+                let mut acc = Operand::Imm(0);
+                for item in items {
+                    let ExprKind::Designated(name, v) = &item.kind else {
+                        unreachable!("sema checked bits initializers")
+                    };
+                    let Ty::Bits(id) = ty else {
+                        unreachable!("only bits initializers are scalars")
+                    };
+                    let f = self.program.bits[*id]
+                        .fields
+                        .iter()
+                        .find(|f| f.name == name.name)
+                        .expect("sema checked the field");
+                    let v = self.value(v);
+                    acc = self.insert(acc, ty, f.pos, f.len, v, &f.ty);
+                }
+                acc
+            }
         }
     }
 
@@ -1143,12 +1339,12 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
     /// fraction bits (rounding down), then wrap.
     fn cast(&mut self, v: Operand, from: &Ty, to: &Ty) -> Operand {
         if *to == Ty::Bool {
-            let w = width(from);
+            let w = self.width(from);
             return self.cmp(CmpOp::Ne, w, v, Operand::Imm(0));
         }
         let (ff, tf) = (frac(from), frac(to));
-        let fw = width(from);
-        let tw = width(to);
+        let fw = self.width(from);
+        let tw = self.width(to);
         if tf >= ff {
             let v = self.resize(v, from, tw);
             if tf == ff {
@@ -1221,6 +1417,7 @@ fn has_call(e: &Expr) -> bool {
         ExprKind::Binary(_, l, r) | ExprKind::Index(l, r) => has_call(l) || has_call(r),
         ExprKind::Ternary(c, a, b) => has_call(c) || has_call(a) || has_call(b),
         ExprKind::InitList(items) => items.iter().any(has_call),
+        ExprKind::Designated(_, v) => has_call(v),
         _ => false,
     }
 }

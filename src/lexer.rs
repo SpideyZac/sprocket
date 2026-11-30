@@ -36,6 +36,9 @@ pub enum TokenKind {
     KwFalse,
     KwAsm,
     KwAt,
+    KwBits,
+    KwReadonly,
+    KwWriteonly,
 
     LParen,
     RParen,
@@ -394,6 +397,9 @@ fn keyword(text: &str) -> Option<TokenKind> {
         "false" => KwFalse,
         "asm" => KwAsm,
         "at" => KwAt,
+        "bits" => KwBits,
+        "readonly" => KwReadonly,
+        "writeonly" => KwWriteonly,
         _ => return None,
     })
 }

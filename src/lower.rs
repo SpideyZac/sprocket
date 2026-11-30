@@ -88,6 +88,26 @@ impl Cx<'_> {
                     })
                     .collect(),
             }),
+            N::Bits => ItemKind::Bits(BitsDecl {
+                name: self.ident(node),
+                backing: self.ty(node),
+                fields: node
+                    .nodes()
+                    .filter(|n| n.kind == N::BitField)
+                    .map(|f| BitField {
+                        access: if f.token(T::KwReadonly).is_some() {
+                            FieldAccess::ReadOnly
+                        } else if f.token(T::KwWriteonly).is_some() {
+                            FieldAccess::WriteOnly
+                        } else {
+                            FieldAccess::ReadWrite
+                        },
+                        ty: self.ty(f),
+                        name: self.ident(f),
+                        width: f.nodes().find(|n| n.kind.is_expr()).map(|e| self.expr(e)),
+                    })
+                    .collect(),
+            }),
             N::VarDecl => ItemKind::Global(self.var_decl(node)),
             _ => return None,
         };
@@ -352,6 +372,7 @@ impl Cx<'_> {
                     .map(|e| self.expr(e))
                     .collect(),
             ),
+            N::Designator => ExprKind::Designated(self.ident(node), boxed(0)),
             _ => ExprKind::Error,
         };
         self.new_expr(kind, span)

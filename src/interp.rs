@@ -780,4 +780,79 @@ mod tests {
             Err(Error::OutOfFuel)
         );
     }
+
+    const HW: &str = "enum Mode { HBlank, VBlank, Search, Transfer }
+        bits Lcdc: u8 {
+            bool bg_on; bool obj_on; bool tall; bool bg_map;
+            bool tiles; bool win_on; bool win_map; bool lcd_on;
+        }
+        bits Stat: u8 { readonly Mode mode : 2; readonly bool lyc; u8 ints : 4; u8 _ : 1; }
+        Lcdc LCDC at(0xFF40);
+        Stat STAT at(0xFF41);
+        ";
+
+    #[test]
+    fn registers_are_typed() {
+        use Access::*;
+        let src = format!(
+            "{HW} void main() {{
+                LCDC = {{ .lcd_on = true, .bg_on = true }};
+                LCDC.obj_on = true;
+                if (STAT.mode == Mode.HBlank) {{ STAT.ints = 9; }}
+                STAT.ints++;
+            }}"
+        );
+        assert_eq!(
+            trace(&src),
+            [
+                Write(0xFF40, 0x81),
+                Read(0xFF40, 0x81),
+                Write(0xFF40, 0x83),
+                Read(0xFF41, 0),
+                Read(0xFF41, 0),
+                Write(0xFF41, 9 << 3),
+                Read(0xFF41, 9 << 3),
+                Write(0xFF41, 10 << 3),
+            ]
+        );
+    }
+
+    #[test]
+    fn bit_fields_in_variables() {
+        let src = "enum Pal { White, Light, Dark, Black }
+            bits Bgp: u8 { Pal c0 : 2; Pal c1 : 2; Pal c2 : 2; Pal c3 : 2; }
+            bits Wide: u16 { u16 lo : 12; u8 hi : 4; }
+            u16 main(u8 h) {
+                Bgp p = { .c1 = Pal.Light, .c3 = Pal.Black };
+                p.c2 = Pal.Dark;
+                Wide w = { .lo = 4095, .hi = h };
+                w.hi += 1;
+                w.lo++;
+                Bgp* q = &p;
+                q.c0 = q.c3;
+                return (u16)(u8)p * 256 + (u16)w.hi * 16 + w.lo;
+            }";
+        assert_eq!(ret(src, &[15]), 0b11_10_01_11 * 256);
+        assert_eq!(ret(src, &[3]), 0b11_10_01_11 * 256 + 4 * 16);
+    }
+
+    #[test]
+    fn bit_field_folding_matches_run_time() {
+        let src = format!(
+            "{HW} const Lcdc C = {{ .tiles = true, .win_map = true }};
+            Lcdc v = {{ .tiles = true, .win_map = true }};
+            u16 folded() {{ return (u16)(u8)C * 4 + (u16)C.tiles * 2 + (u16)C.win_on; }}
+            u16 computed() {{ return (u16)(u8)v * 4 + (u16)v.tiles * 2 + (u16)v.win_on; }}"
+        );
+        let module = compile(&src);
+        let mut interp = Interp::new(&module, Trace::default()).unwrap();
+        let folded = interp
+            .call(module.fn_named("folded").unwrap(), &[])
+            .unwrap();
+        let computed = interp
+            .call(module.fn_named("computed").unwrap(), &[])
+            .unwrap();
+        assert_eq!(folded, Some(0x50 * 4 + 2));
+        assert_eq!(folded, computed);
+    }
 }

@@ -28,7 +28,7 @@ Sprocket: a C-style language and Rust toolchain (`sprk`) that compiles to origin
 - `.` reaches through pointers; `->` is a parse error with a hint.
 - C-style casts `(T)x` only for built-in scalar types (`u8 i8 u16 i16 bool fixI_F`).
 - A statement starting `T x` or `T* x` is a declaration.
-- Arrays use C declarators: `u8 grid[4][8];`. Initializer lists `{1, 2}` only after `=`.
+- Arrays use C declarators: `u8 grid[4][8];`. Initializer lists `{1, 2}` only after `=` (in a declaration or a plain assignment).
 - `switch` cases: `case A, B:` and `default:`; no fallthrough.
 - `struct`/`enum` closing `}` takes an optional `;`.
 - Enum variants are written `Dir.Up`. Enums are stored as `u8`; values must fit.
@@ -48,6 +48,7 @@ Sprocket: a C-style language and Rust toolchain (`sprk`) that compiles to origin
 - `x / 0` is all ones and `x % 0` is `x`. Signed division truncates toward zero. Shift amounts are read as unsigned; shifting by the width or more gives 0 (or all sign bits for signed `>>`).
 - Fixed-point `*` and `/` keep full precision, then round down (`*`) or toward zero (`/`), then wrap.
 - An out-of-bounds array index traps.
+- `bits Name: u8 { bool a; Mode m : 2; readonly u8 n : 3; u8 _ : 2; }` packs fields from bit 0 up into a `u8` or `u16`; widths must add up exactly. Fields are `bool`, `u8`/`u16` with a width, or an enum with a variant for every value of its width. `readonly`/`writeonly` are enforced. Setting one field is one read and one write of the whole value, and an error if the type has write-only fields. `x = { .a = true };` sets the whole value, omitted fields 0. A constant too wide for a field is an error; a run-time value wraps to the width.
 
 ## Layout
 

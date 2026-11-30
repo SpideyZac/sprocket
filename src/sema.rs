@@ -21,6 +21,7 @@ pub fn check(files: &[SourceFile]) -> (Program, Vec<FileDiagnostic>) {
 pub struct Program {
     pub structs: Vec<StructInfo>,
     pub enums: Vec<EnumInfo>,
+    pub bits: Vec<BitsInfo>,
     pub globals: Vec<GlobalInfo>,
     pub fns: Vec<FnInfo>,
     /// Per file, indexed by `ExprId`. `None` for expressions sema never evaluated, such as the
@@ -40,6 +41,25 @@ pub struct EnumInfo {
     pub name: String,
     pub file: usize,
     pub variants: Vec<(String, i64)>,
+}
+
+#[derive(Debug, Clone)]
+pub struct BitsInfo {
+    pub name: String,
+    /// `u8` or `u16`.
+    pub backing: Ty,
+    /// From bit 0 up, padding included.
+    pub fields: Vec<BitFieldInfo>,
+}
+
+#[derive(Debug, Clone)]
+pub struct BitFieldInfo {
+    /// `_` for padding.
+    pub name: String,
+    pub ty: Ty,
+    pub pos: u8,
+    pub len: u8,
+    pub access: FieldAccess,
 }
 
 #[derive(Debug)]
@@ -107,6 +127,8 @@ pub enum Ty {
     Struct(usize),
     /// Enums are stored as `u8`.
     Enum(usize),
+    /// Stored as its backing `u8` or `u16`.
+    Bits(usize),
     /// An untyped integer constant; takes the type its context needs.
     IntLit,
     Error,
@@ -237,6 +259,15 @@ enum Place {
     Const,
 }
 
+/// How a place expression is used.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Use {
+    Read,
+    Write,
+    /// Compound assignment, `++`, and `--`.
+    ReadWrite,
+}
+
 #[derive(Debug, Clone)]
 struct Val {
     ty: Ty,
@@ -247,6 +278,8 @@ struct Val {
     res: Option<Res>,
     /// The expression this came from, if any.
     id: Option<ExprId>,
+    /// For a field of a `bits` value: the bits type and the field's index.
+    bits_field: Option<(usize, usize)>,
 }
 
 impl Val {
@@ -258,6 +291,7 @@ impl Val {
             span,
             res: None,
             id: None,
+            bits_field: None,
         }
     }
 
@@ -299,6 +333,7 @@ struct Sig {
 enum Def {
     Struct(usize),
     Enum(usize),
+    Bits(usize),
     Global(usize),
     Fn(usize),
 }
@@ -365,6 +400,8 @@ struct Checker<'a> {
     structs: Vec<Slot<Vec<(String, Ty)>>>,
     enum_decls: Vec<&'a EnumDecl>,
     enums: Vec<Slot<Vec<i64>>>,
+    bits_decls: Vec<&'a BitsDecl>,
+    bits: Vec<Slot<BitsInfo>>,
     /// Values of the variants defined so far in each enum being resolved.
     enum_partial: HashMap<usize, Vec<i64>>,
     global_decls: Vec<&'a VarDecl>,
@@ -397,6 +434,8 @@ impl<'a> Checker<'a> {
             structs: Vec::new(),
             enum_decls: Vec::new(),
             enums: Vec::new(),
+            bits_decls: Vec::new(),
+            bits: Vec::new(),
             enum_partial: HashMap::new(),
             global_decls: Vec::new(),
             globals: Vec::new(),
@@ -436,6 +475,11 @@ impl<'a> Checker<'a> {
                     cx.struct_decls.push(s);
                     cx.structs.push(Slot::Todo);
                     (&s.name, Def::Struct(cx.structs.len() - 1))
+                }
+                ItemKind::Bits(b) => {
+                    cx.bits_decls.push(b);
+                    cx.bits.push(Slot::Todo);
+                    (&b.name, Def::Bits(cx.bits.len() - 1))
                 }
                 ItemKind::Enum(e) => {
                     cx.enum_decls.push(e);
@@ -509,6 +553,9 @@ impl<'a> Checker<'a> {
         }
         for i in 0..self.enums.len() {
             self.enum_values(i);
+        }
+        for i in 0..self.bits.len() {
+            self.bits_layout(i);
         }
         for i in 0..self.globals.len() {
             self.global(i);
@@ -585,6 +632,9 @@ impl<'a> Checker<'a> {
                 }
             })
             .collect();
+        let bits = (0..self.bits.len())
+            .map(|id| self.bits_layout(id))
+            .collect();
         let globals = (0..self.globals.len())
             .map(|id| {
                 let g = self.global(id);
@@ -613,6 +663,7 @@ impl<'a> Checker<'a> {
         Program {
             structs,
             enums,
+            bits,
             globals,
             fns,
             exprs: std::mem::take(&mut self.exprs),
@@ -698,6 +749,7 @@ impl<'a> Checker<'a> {
             }
             Ty::Struct(id) => self.struct_decls[*id].name.name.clone(),
             Ty::Enum(id) => self.enum_decls[*id].name.name.clone(),
+            Ty::Bits(id) => self.bits_decls[*id].name.name.clone(),
             Ty::IntLit => "integer literal".into(),
             Ty::Error => "{error}".into(),
         }
@@ -738,6 +790,134 @@ impl<'a> Checker<'a> {
         self.structs[id] = Slot::Done(fields.clone());
         self.limit_size(Ty::Struct(id), &decl.name.span);
         fields
+    }
+
+    fn bits_layout(&mut self, id: usize) -> BitsInfo {
+        self.in_file_of(Def::Bits(id), |cx| cx.bits_layout_in(id))
+    }
+
+    fn bits_layout_in(&mut self, id: usize) -> BitsInfo {
+        let decl = self.bits_decls[id];
+        let mut info = BitsInfo {
+            name: decl.name.name.clone(),
+            backing: Ty::U8,
+            fields: Vec::new(),
+        };
+        match &self.bits[id] {
+            Slot::Done(info) => return info.clone(),
+            Slot::Busy => {
+                self.cycle_error(&decl.name);
+                return info;
+            }
+            Slot::Todo => {}
+        }
+        self.bits[id] = Slot::Busy;
+        match self.resolve_ty(&decl.backing) {
+            t @ (Ty::U8 | Ty::U16) => info.backing = t,
+            Ty::Error => {}
+            t => {
+                let msg = format!(
+                    "a bits type is backed by `u8` or `u16`, not {}",
+                    self.describe(&t)
+                );
+                self.error(msg, decl.backing.span.clone());
+            }
+        }
+        let total = info.backing.bits();
+        let mut pos = 0u32;
+        for field in &decl.fields {
+            let ty = self.value_ty(&field.ty);
+            let name = &field.name.name;
+            if name != "_" && info.fields.iter().any(|f| f.name == *name) {
+                let msg = format!("duplicate field `{name}`");
+                self.error(msg, field.name.span.clone());
+            }
+            let width = match &field.width {
+                Some(e) => self.const_int(e),
+                None => None,
+            };
+            let max = match &ty {
+                Ty::Bool => 1,
+                Ty::U8 | Ty::Enum(_) => 8,
+                Ty::U16 => 16,
+                Ty::Error => 0,
+                t => {
+                    let msg = format!(
+                        "a bit field is `bool`, `u8`, `u16`, or an enum, not {}",
+                        self.describe(t)
+                    );
+                    self.error(msg, field.ty.span.clone());
+                    0
+                }
+            };
+            let len = match (&ty, width, &field.width) {
+                (_, _, _) if max == 0 => 0,
+                (Ty::Bool, None, None) => 1,
+                (_, None, None) => {
+                    let msg = format!("field `{name}` needs a width, such as `: 2`");
+                    self.error(msg, field.name.span.clone());
+                    0
+                }
+                (_, None, Some(_)) => 0,
+                (_, Some(w), Some(e)) => {
+                    if !(1..=max).contains(&w) {
+                        let msg = format!(
+                            "a `{}` field is 1 to {max} bits wide, not {w}",
+                            self.show(&ty)
+                        );
+                        self.error(msg, e.span.clone());
+                        0
+                    } else {
+                        w as u32
+                    }
+                }
+                (_, Some(_), None) => unreachable!("a width comes from an expression"),
+            };
+            if let (Ty::Enum(e), 1..) = (&ty, len) {
+                self.check_enum_field(*e, len, field);
+            }
+            info.fields.push(BitFieldInfo {
+                name: name.clone(),
+                ty,
+                pos: pos.min(255) as u8,
+                len: len as u8,
+                access: field.access,
+            });
+            pos += len;
+        }
+        if pos != total {
+            let msg = format!(
+                "`{}` has {total} bits, but its fields use {pos}",
+                decl.name.name
+            );
+            let help = if pos < total {
+                format!("pad the rest with `u8 _ : {};`", total - pos)
+            } else {
+                "remove or narrow fields".to_string()
+            };
+            self.error_help(msg, decl.name.span.clone(), help);
+        }
+        self.bits[id] = Slot::Done(info.clone());
+        info
+    }
+
+    /// An enum field must have a variant for every value its bits can hold, since hardware
+    /// can put any of them there.
+    fn check_enum_field(&mut self, id: usize, len: u32, field: &BitField) {
+        let values = self.enum_values(id);
+        let count = 1i64 << len;
+        let name = &self.enum_decls[id].name.name;
+        if let Some(v) = values.iter().find(|&&v| v >= count) {
+            let msg = format!("`{name}` has the value {v}, which does not fit in {len} bits");
+            self.error(msg, field.ty.span.clone());
+        } else if let Some(missing) = (0..count).find(|v| !values.contains(v)) {
+            let msg = format!(
+                "`{name}` needs a variant for every {len}-bit value, but has none for {missing}"
+            );
+            let help =
+                "hardware can put any bit pattern in a field, so every value must mean something";
+            self.error_help(msg, field.ty.span.clone(), help);
+        }
     }
 
     fn enum_values(&mut self, id: usize) -> Vec<i64> {
@@ -880,6 +1060,7 @@ impl<'a> Checker<'a> {
         match ty {
             Ty::Array(el, _) => self.any_bits_valid(el, outer),
             Ty::Struct(id) if outer.contains(id) => true,
+            Ty::Bits(_) => true,
             Ty::Struct(id) => {
                 outer.push(*id);
                 let ok = self
@@ -991,6 +1172,7 @@ impl<'a> Checker<'a> {
                     match self.lookup_item(name, &ty.span) {
                         Ok(Some(Def::Struct(id))) => Ty::Struct(id),
                         Ok(Some(Def::Enum(id))) => Ty::Enum(id),
+                        Ok(Some(Def::Bits(id))) => Ty::Bits(id),
                         Ok(Some(_)) => {
                             self.error(format!("`{name}` is not a type"), ty.span.clone());
                             Ty::Error
@@ -1255,7 +1437,12 @@ impl<'a> Checker<'a> {
                 self.check_expr(e, None);
             }
             StmtKind::Assign { target, op, value } => {
-                let t = self.check_expr(target, None);
+                let use_ = if op.is_some() {
+                    Use::ReadWrite
+                } else {
+                    Use::Write
+                };
+                let t = self.target(target, use_);
                 self.require_mut(&t);
                 let v = match op {
                     None => self.check_expr(value, Some(&t.ty)),
@@ -1268,10 +1455,13 @@ impl<'a> Checker<'a> {
                         self.binary(*op, l, r, Some(&t.ty), value.span.clone())
                     }
                 };
-                self.coerce(&v, &t.ty);
+                let c = self.coerce(&v, &t.ty);
+                if op.is_none() {
+                    self.check_field_fits(&t, c.as_ref(), &value.span);
+                }
             }
             StmtKind::IncDec { target, inc } => {
-                let t = self.check_expr(target, None);
+                let t = self.target(target, Use::ReadWrite);
                 if self.require_mut(&t) && !t.ty.is_numeric() {
                     let op = if *inc { "++" } else { "--" };
                     let msg = format!("cannot apply `{op}` to `{}`", self.show(&t.ty));
@@ -1356,6 +1546,28 @@ impl<'a> Checker<'a> {
                 self.scopes.pop();
             }
             StmtKind::Error => {}
+        }
+    }
+
+    /// Checks the target of an assignment, `++`, or `--`.
+    fn target(&mut self, target: &Expr, use_: Use) -> Val {
+        let ExprKind::Field(base, field) = &target.kind else {
+            return self.check_expr(target, None);
+        };
+        let mut v = self.field(base, field, target.span.clone(), use_);
+        self.record(target, &mut v);
+        v
+    }
+
+    /// Reports a constant too wide for the bit field `t` it is stored in.
+    fn check_field_fits(&mut self, t: &Val, value: Option<&Const>, span: &Span) {
+        let (Some((id, i)), Some(Const::Int(n))) = (t.bits_field, value) else {
+            return;
+        };
+        let f = &self.bits_layout(id).fields[i];
+        if (*n >> f.len) != 0 {
+            let msg = format!("{n} does not fit in the {}-bit field `{}`", f.len, f.name);
+            self.error(msg, span.clone());
         }
     }
 
@@ -1556,9 +1768,17 @@ impl<'a> Checker<'a> {
             }
             ExprKind::Call(f, args) => self.call(f, args, span),
             ExprKind::Index(base, index) => self.index(base, index, span),
-            ExprKind::Field(base, field) => self.field(base, field, span),
+            ExprKind::Field(base, field) => self.field(base, field, span, Use::Read),
             ExprKind::Cast(ty, x) => self.cast(ty, x, span),
             ExprKind::InitList(items) => self.init_list(items, expected, span),
+            ExprKind::Designated(_, value) => {
+                self.error(
+                    "`.field = value` only works in an initializer list for a `bits` type",
+                    span.clone(),
+                );
+                self.check_expr(value, None);
+                Val::error(span)
+            }
             ExprKind::Error => Val::error(span),
         }
     }
@@ -1601,7 +1821,7 @@ impl<'a> Checker<'a> {
                 self.error_help(msg, span.clone(), format!("call it: `{name}(...)`"));
                 Val::error(span)
             }
-            Some(Def::Struct(_) | Def::Enum(_)) => {
+            Some(Def::Struct(_) | Def::Enum(_) | Def::Bits(_)) => {
                 self.error(format!("`{name}` is a type, not a value"), span.clone());
                 Val::error(span)
             }
@@ -1668,6 +1888,10 @@ impl<'a> Checker<'a> {
                 let v = self.check_expr(x, None);
                 match v.place {
                     _ if v.ty == Ty::Error => Val::error(span),
+                    _ if v.bits_field.is_some() => {
+                        self.error("cannot take the address of a bit field", span.clone());
+                        Val::error(span)
+                    }
                     Place::Mut if self.placed_root(x) => {
                         let help = "a plain pointer would let reads and writes through it be optimized away";
                         self.error_help(
@@ -2021,7 +2245,59 @@ impl<'a> Checker<'a> {
         Val::error(span)
     }
 
-    fn field(&mut self, base: &Expr, field: &Ident, span: Span) -> Val {
+    /// A field of a `bits` value, checked against how it is used.
+    fn bit_field(
+        &mut self,
+        id: usize,
+        place: Place,
+        base: &Val,
+        field: &Ident,
+        use_: Use,
+        span: Span,
+    ) -> Val {
+        let info = self.bits_layout(id);
+        let found = info
+            .fields
+            .iter()
+            .position(|f| f.name == field.name && f.name != "_");
+        let Some(i) = found else {
+            let msg = format!("`{}` has no field `{}`", info.name, field.name);
+            self.error(msg, field.span.clone());
+            return Val::error(span);
+        };
+        let f = &info.fields[i];
+        let reads = use_ != Use::Write;
+        let writes = use_ != Use::Read;
+        if reads && f.access == FieldAccess::WriteOnly {
+            let msg = format!("`{}` is write-only", f.name);
+            self.error(msg, field.span.clone());
+        }
+        if writes && f.access == FieldAccess::ReadOnly {
+            let msg = format!("`{}` is read-only", f.name);
+            self.error(msg, field.span.clone());
+        } else if writes
+            && let Some(w) = info
+                .fields
+                .iter()
+                .find(|f| f.access == FieldAccess::WriteOnly)
+        {
+            let msg = format!(
+                "cannot assign one field of `{}`: setting it reads the others back, and `{}` is write-only",
+                info.name, w.name
+            );
+            let help = "assign the whole value, e.g. `x = { .field = value };`";
+            self.error_help(msg, span.clone(), help);
+        }
+        let value = base.int().map(|v| {
+            let n = (v >> f.pos) & ((1 << f.len) - 1);
+            Const::Int(n)
+        });
+        let mut v = Val::at(f.ty.clone(), value, place, span);
+        v.bits_field = Some((id, i));
+        v
+    }
+
+    fn field(&mut self, base: &Expr, field: &Ident, span: Span, use_: Use) -> Val {
         if let ExprKind::Name(name) = &base.kind
             && self.lookup_local(name).is_none()
             && let Some(Def::Enum(id)) = self.peek_item(name)
@@ -2052,6 +2328,17 @@ impl<'a> Checker<'a> {
             };
         }
         let b = self.check_expr(base, None);
+        let bits = match &b.ty {
+            Ty::Bits(id) => Some((*id, b.place)),
+            Ty::Ptr(inner) => match **inner {
+                Ty::Bits(id) => Some((id, Place::Mut)),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some((id, place)) = bits {
+            return self.bit_field(id, place, &b, field, use_, span);
+        }
         let (id, place) = match &b.ty {
             Ty::Struct(id) => (*id, b.place),
             Ty::Ptr(inner) if matches!(**inner, Ty::Struct(_)) => {
@@ -2089,7 +2376,8 @@ impl<'a> Checker<'a> {
         if to == Ty::Error || v.ty == Ty::Error {
             return Val::error(span);
         }
-        let scalar = v.ty.is_numeric() || matches!(v.ty, Ty::Bool | Ty::Enum(_) | Ty::IntLit);
+        let scalar =
+            v.ty.is_numeric() || matches!(v.ty, Ty::Bool | Ty::Enum(_) | Ty::Bits(_) | Ty::IntLit);
         if !scalar {
             let msg = format!(
                 "cannot cast {} to `{}`",
@@ -2118,6 +2406,9 @@ impl<'a> Checker<'a> {
     }
 
     fn init_list(&mut self, items: &[Expr], expected: Option<&Ty>, span: Span) -> Val {
+        if let Some(Ty::Bits(id)) = expected {
+            return self.bits_init(*id, items, span);
+        }
         if let (true, Some(ty @ (Ty::Array(..) | Ty::Struct(_)))) = (items.is_empty(), expected) {
             return match self.zero(ty) {
                 Some(value) => Val::temp(ty.clone(), Some(value), span),
@@ -2187,11 +2478,62 @@ impl<'a> Checker<'a> {
 }
 
 impl Checker<'_> {
+    /// `{ .field = value, ... }` for a `bits` type. Fields left out are 0.
+    fn bits_init(&mut self, id: usize, items: &[Expr], span: Span) -> Val {
+        let info = self.bits_layout(id);
+        let mut value = Some(0i64);
+        let mut seen = Vec::new();
+        for item in items {
+            let ExprKind::Designated(name, e) = &item.kind else {
+                self.error_help(
+                    format!("`{}` fields must be named", info.name),
+                    item.span.clone(),
+                    "write `.field = value`",
+                );
+                self.check_expr(item, None);
+                value = None;
+                continue;
+            };
+            let found = info
+                .fields
+                .iter()
+                .position(|f| f.name == name.name && f.name != "_");
+            let Some(i) = found else {
+                let msg = format!("`{}` has no field `{}`", info.name, name.name);
+                self.error(msg, name.span.clone());
+                self.check_expr(e, None);
+                value = None;
+                continue;
+            };
+            let f = &info.fields[i];
+            if seen.contains(&i) {
+                let msg = format!("field `{}` is given twice", f.name);
+                self.error(msg, name.span.clone());
+            }
+            seen.push(i);
+            if f.access == FieldAccess::ReadOnly {
+                let msg = format!("`{}` is read-only", f.name);
+                self.error(msg, name.span.clone());
+            }
+            let v = self.check_expr(e, Some(&f.ty));
+            let c = self.coerce(&v, &f.ty);
+            let mut t = Val::temp(f.ty.clone(), None, span.clone());
+            t.bits_field = Some((id, i));
+            self.check_field_fits(&t, c.as_ref(), &e.span);
+            value = match (value, c.and_then(|c| c.int())) {
+                (Some(acc), Some(n)) => Some(acc | ((n & ((1 << f.len) - 1)) << f.pos)),
+                _ => None,
+            };
+        }
+        Val::temp(Ty::Bits(id), value.map(Const::Int), span)
+    }
+
     /// Size in bytes, saturating. A struct still being resolved counts as 0 bytes; it is either
     /// complete before anything needs its real size, or contains itself, which is reported elsewhere.
     fn size_of(&mut self, ty: &Ty, outer: &mut Vec<usize>) -> u32 {
         match ty {
             Ty::U8 | Ty::I8 | Ty::Bool | Ty::Enum(_) => 1,
+            Ty::Bits(id) => self.bits_layout(*id).backing.bits() / 8,
             Ty::Fix(..) => ty.bits() / 8,
             Ty::U16 | Ty::I16 | Ty::Ptr(_) => 2,
             Ty::Array(el, n) => self.size_of(el, outer).saturating_mul(u32::from(*n)),
@@ -2993,5 +3335,141 @@ mod tests {
             "cannot take the address of a global placed at an address",
         );
         ok("struct S { u8 a; } S s; void f(S* p) { u8* q = &p.a; }");
+    }
+
+    const LCDC: &str = "enum ObjSize { Small, Tall }
+        enum Mode { HBlank, VBlank, Search, Transfer }
+        bits Lcdc: u8 {
+            bool bg_on; bool obj_on; ObjSize obj_size : 1; bool bg_map;
+            bool tiles; bool win_on; bool win_map; bool lcd_on;
+        }
+        bits Stat: u8 { readonly Mode mode : 2; readonly bool lyc; u8 ints : 4; u8 _ : 1; }
+        bits Sweep: u8 { writeonly u8 shift : 3; bool down; u8 time : 3; u8 _ : 1; }
+        Lcdc LCDC at(0xFF40);
+        Stat STAT at(0xFF41);
+        Sweep NR10 at(0xFF10);
+        ";
+
+    fn ok_hw(src: &str) {
+        ok(&format!("{LCDC}{src}"));
+    }
+
+    fn fails_hw(src: &str, expected: &str) {
+        fails(&format!("{LCDC}{src}"), expected);
+    }
+
+    #[test]
+    fn bits_layouts() {
+        ok_hw("");
+        ok("bits W: u16 { u16 lo : 12; u8 hi : 4; }");
+        fails(
+            "bits B: u8 { bool a; }",
+            "`B` has 8 bits, but its fields use 1",
+        );
+        fails(
+            "bits B: u8 { u8 a : 5; u8 b : 4; }",
+            "`B` has 8 bits, but its fields use 9",
+        );
+        fails(
+            "bits B: i8 { u8 a : 8; }",
+            "a bits type is backed by `u8` or `u16`, not `i8`",
+        );
+        fails(
+            "bits B: u8 { u8 a; }",
+            "field `a` needs a width, such as `: 2`",
+        );
+        fails(
+            "bits B: u8 { u8 a : 9; }",
+            "a `u8` field is 1 to 8 bits wide, not 9",
+        );
+        fails(
+            "bits B: u8 { bool a : 2; u8 _ : 6; }",
+            "a `bool` field is 1 to 1 bits wide, not 2",
+        );
+        fails(
+            "bits B: u8 { i8 a : 8; }",
+            "a bit field is `bool`, `u8`, `u16`, or an enum, not `i8`",
+        );
+        fails(
+            "enum E { A, B, C } bits B: u8 { E e : 2; u8 _ : 6; }",
+            "`E` needs a variant for every 2-bit value, but has none for 3",
+        );
+        fails(
+            "enum E { A, B = 4 } bits B: u8 { E e : 1; u8 _ : 7; }",
+            "`E` has the value 4, which does not fit in 1 bits",
+        );
+        fails(
+            "bits B: u8 { bool a; bool a; u8 _ : 6; }",
+            "duplicate field `a`",
+        );
+        ok("bits B: u8 { u8 _ : 4; u8 _ : 4; }");
+    }
+
+    #[test]
+    fn bit_field_access() {
+        ok_hw(
+            "void f() {
+            LCDC = { .lcd_on = true, .obj_size = ObjSize.Tall };
+            LCDC.bg_on = true;
+            LCDC = {};
+            Mode m = STAT.mode;
+            bool on = LCDC.lcd_on && STAT.lyc;
+            STAT.ints = 3;
+            STAT.ints++;
+            NR10 = { .shift = 7, .down = true };
+            u8 raw = (u8)LCDC;
+            Lcdc copy = LCDC;
+            copy.win_on = true;
+            Lcdc* p = &copy;
+            p.win_map = copy == LCDC;
+        }",
+        );
+        fails_hw(
+            "void f() { STAT.mode = Mode.VBlank; }",
+            "`mode` is read-only",
+        );
+        fails_hw("void f() { STAT = { .lyc = true }; }", "`lyc` is read-only");
+        fails_hw("void f() { u8 s = NR10.shift; }", "`shift` is write-only");
+        fails_hw(
+            "void f() { NR10.down = true; }",
+            "cannot assign one field of `Sweep`: setting it reads the others back, and `shift` is write-only",
+        );
+        fails_hw("void f() { NR10.shift += 1; }", "`shift` is write-only");
+        fails_hw(
+            "void f() { STAT.ints = 16; }",
+            "16 does not fit in the 4-bit field `ints`",
+        );
+        fails_hw(
+            "void f() { NR10 = { .shift = 8 }; }",
+            "8 does not fit in the 3-bit field `shift`",
+        );
+        fails_hw(
+            "void f() { LCDC = { true }; }",
+            "`Lcdc` fields must be named",
+        );
+        fails_hw(
+            "void f() { LCDC = { .on = true }; }",
+            "`Lcdc` has no field `on`",
+        );
+        fails_hw(
+            "void f() { LCDC = { .bg_on = true, .bg_on = false }; }",
+            "field `bg_on` is given twice",
+        );
+        fails_hw("void f() { bool b = LCDC._; }", "`Lcdc` has no field `_`");
+        fails_hw(
+            "void f() { Lcdc l = {}; bool* p = &l.bg_on; }",
+            "cannot take the address of a bit field",
+        );
+        fails_hw(
+            "void f() { LCDC = 0x91; }",
+            "expected `Lcdc`, found an integer literal",
+        );
+        fails(
+            "struct S { u8 a; } S s = { .a = 1 };",
+            "`.field = value` only works in an initializer list for a `bits` type",
+        );
+        ok_hw(
+            "Lcdc on = { .lcd_on = true }; const Lcdc C = { .bg_on = true }; u8 a[(u8)C.bg_on + 1];",
+        );
     }
 }

@@ -80,7 +80,10 @@ fn is_sync(kind: T) -> bool {
 }
 
 fn is_item_start(kind: T) -> bool {
-    matches!(kind, T::KwImport | T::KwPublic | T::KwStruct | T::KwEnum)
+    matches!(
+        kind,
+        T::KwImport | T::KwPublic | T::KwStruct | T::KwEnum | T::KwBits
+    )
 }
 
 impl Parser<'_> {
@@ -292,6 +295,35 @@ impl Parser<'_> {
                 }
                 self.finish();
             }
+            Some(T::KwBits) => {
+                self.start_at(cp, N::Bits);
+                self.bump();
+                self.expect(T::Ident, "a bits type name");
+                self.expect(T::Colon, "`:` and the backing type");
+                self.ty();
+                if self.expect(T::LBrace, "`{`") {
+                    while !self.at(T::RBrace) && !self.at_eof() && !self.at_item_keyword() {
+                        let before = self.cur;
+                        self.start(N::BitField);
+                        if !self.eat(T::KwReadonly) {
+                            self.eat(T::KwWriteonly);
+                        }
+                        self.ty();
+                        self.expect(T::Ident, "a field name");
+                        if self.eat(T::Colon) {
+                            self.expr();
+                        }
+                        self.expect(T::Semi, "`;`");
+                        self.finish();
+                        if self.cur == before {
+                            self.bump_error();
+                        }
+                    }
+                    self.expect(T::RBrace, "`}`");
+                    self.eat(T::Semi);
+                }
+                self.finish();
+            }
             Some(T::KwConst) => {
                 self.start_at(cp, N::VarDecl);
                 self.var_decl_rest();
@@ -419,7 +451,16 @@ impl Parser<'_> {
         self.bump();
         while !self.at(T::RBrace) && !self.at_eof() {
             let before = self.cur;
-            self.initializer();
+            if self.at(T::Dot) {
+                self.start(N::Designator);
+                self.bump();
+                self.expect(T::Ident, "a field name");
+                self.expect(T::Eq, "`=`");
+                self.initializer();
+                self.finish();
+            } else {
+                self.initializer();
+            }
             if self.cur == before || !self.eat(T::Comma) {
                 break;
             }
@@ -547,8 +588,13 @@ impl Parser<'_> {
                 | T::ShrEq,
             ) => {
                 self.start_at(cp, N::Assign);
+                let plain = self.at(T::Eq);
                 self.bump();
-                self.expr();
+                if plain {
+                    self.initializer();
+                } else {
+                    self.expr();
+                }
             }
             Some(T::PlusPlus | T::MinusMinus) => {
                 self.start_at(cp, N::IncDec);
