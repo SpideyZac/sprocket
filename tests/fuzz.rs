@@ -130,6 +130,8 @@ const INSERTS: &[&str] = &[
     "é",
     "{}",
     "fix8_8",
+    "cycles(9) ",
+    "bytes(1) ",
     "fix0_0",
     "struct",
     "enum",

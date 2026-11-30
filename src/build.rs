@@ -298,6 +298,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
             blocks,
             interrupt: info.interrupt,
             hints: info.hints,
+            budget: info.budget.clone(),
             file: self.file,
             vars: self.vars,
         }

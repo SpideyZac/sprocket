@@ -113,3 +113,42 @@ fn disasm_and_symbols() {
     assert!(sym.lines().skip(1).all(|l| l.starts_with("00:")), "{sym}");
     let _ = std::fs::remove_dir_all(path.parent().unwrap());
 }
+
+#[test]
+fn budgets_and_limits() {
+    let dir = std::env::temp_dir().join(format!("sprk-budget-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("b.spk");
+    let src = "u8 t[8];
+cycles(CYCLES) bytes(100) void fill() {
+    for (u8 i = 0; i < 8; i++) {
+        t[i] = i;
+    }
+}
+void main() { fill(); }
+";
+    let p = path.to_str().unwrap();
+    std::fs::write(&path, src.replace("CYCLES", "5000")).unwrap();
+    let (ok, out, err) = sprk(&["size", p, "-O1"]);
+    assert!(ok, "{err}");
+    assert!(out.contains("Budgets\n  fill "), "{out}");
+    assert!(out.contains(" of 5000, bytes "), "{out}");
+    std::fs::write(&path, src.replace("CYCLES", "10")).unwrap();
+    let (ok, _, err) = sprk(&["build", p]);
+    assert!(!ok);
+    assert!(
+        err.contains("b.spk:2:1: error: a call of `fill` takes at least"),
+        "{err}"
+    );
+    std::fs::write(&path, src.replace("CYCLES", "5000")).unwrap();
+    let (ok, _, err) = sprk(&["build", p, "--max-ram=10"]);
+    assert!(!ok);
+    assert!(
+        err.contains("bytes of work RAM, over its limit of 10"),
+        "{err}"
+    );
+    let (ok, _, err) = sprk(&["build", p, "--max-rom=x"]);
+    assert!(!ok);
+    assert!(err.contains("usage:"), "{err}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

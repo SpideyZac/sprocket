@@ -678,12 +678,13 @@ pub fn run(f: &mut Function, level: OptLevel, report: &mut Report) -> bool {
     changed | (hoisted + counted + rotated > 0)
 }
 
-/// Bounds on how often loops go around: each loop header with the most times its back edges can
-/// be taken per entry into the loop, where a counter proves one. A loop qualifies when, every
+/// Bounds on how often loops go around: each loop header with the least and most times its back
+/// edges can be taken per entry into the loop, where a counter proves them. The least is 0
+/// unless the counter's test is the only way out (but for traps). A loop qualifies when, every
 /// iteration, a counter steps by a constant once and an exit test compares it with something
 /// the loop never changes, and the values it starts from and compares with are known closely
 /// enough to try them all.
-pub fn bounds(f: &Function) -> Vec<(usize, u32)> {
+pub fn bounds(f: &Function) -> Vec<(usize, u32, u32)> {
     let loops = find_loops(f);
     let idom = dominators(f);
     let preds = f.preds();
@@ -714,26 +715,41 @@ pub fn bounds(f: &Function) -> Vec<(usize, u32)> {
             });
         }
         let Some(entry) = entry else { continue };
-        let best = lp
-            .blocks()
-            .filter(|&b| once(b))
-            .filter_map(|b| exit_bound(f, lp, b, &entry, &once))
-            .min();
-        if let Some(n) = best {
-            out.push((lp.header, n));
+        // The blocks other than these the loop can leave from.
+        let exits_from = |b: usize| {
+            lp.blocks().filter(move |&x| x != b).any(|x| {
+                f.blocks[x].term.succs().iter().any(|s| {
+                    let t = &f.blocks[s.0 as usize];
+                    !lp.body[s.0 as usize] && !(t.is_empty() && matches!(t.term, Term::Trap(_)))
+                })
+            })
+        };
+        let mut best: Option<(u32, u32)> = None;
+        for b in lp.blocks().filter(|&b| once(b)) {
+            let Some((lo, hi)) = exit_bound(f, lp, b, &entry, &once) else {
+                continue;
+            };
+            let lo = if exits_from(b) { 0 } else { lo };
+            best = Some(match best {
+                Some((l, h)) => (l.max(lo), h.min(hi)),
+                None => (lo, hi),
+            });
+        }
+        if let Some((lo, hi)) = best {
+            out.push((lp.header, lo.min(hi), hi));
         }
     }
     out
 }
 
-/// The most back edges taken before block `b`'s exit test leaves the loop.
+/// The least and most back edges taken before block `b`'s exit test leaves the loop.
 fn exit_bound(
     f: &Function,
     lp: &Loop,
     b: usize,
     entry: &range::State,
     once: &dyn Fn(usize) -> bool,
-) -> Option<u32> {
+) -> Option<(u32, u32)> {
     let block = &f.blocks[b];
     let Term::Branch {
         cond: Operand::Reg(c),
@@ -755,27 +771,55 @@ fn exit_bound(
     else {
         return None;
     };
-    let (i, other, counter_left) = match (a, o) {
-        (Operand::Reg(i), other) if lp.writes(f, i) == 1 && lp.invariant(f, other) => {
-            (i, other, true)
+    // The counter, or a widened copy of it made just for the test (as a bounds check makes).
+    let counter = |o: Operand| -> Option<(VReg, Option<Conv>)> {
+        let r = o.reg()?;
+        if lp.writes(f, r) != 1 {
+            return None;
         }
-        (other, Operand::Reg(i)) if lp.writes(f, i) == 1 && lp.invariant(f, other) => {
-            (i, other, false)
+        if counter_step(f, lp, r).is_some() {
+            return Some((r, None));
         }
+        let Some(d) = block.insts[..at].iter().rposition(|x| x.def() == Some(r)) else {
+            return Some((r, None));
+        };
+        let (i, conv) = match block.insts[d] {
+            Inst::Conv {
+                op: op @ (Conv::Zext | Conv::Sext),
+                src: Operand::Reg(i),
+                ..
+            } => (i, Some(op)),
+            Inst::Copy {
+                src: Operand::Reg(i),
+                ..
+            } => (i, None),
+            _ => return Some((r, None)),
+        };
+        let kept = !block.insts[d + 1..at].iter().any(|x| x.def() == Some(i));
+        (kept && lp.writes(f, i) == 1).then_some((i, conv))
+    };
+    let ((i, conv), other, counter_left) = match (a, o) {
+        (a, other) if lp.invariant(f, other) && counter(a).is_some() => (counter(a)?, other, true),
+        (other, b) if lp.invariant(f, other) && counter(b).is_some() => (counter(b)?, other, false),
         _ => return None,
+    };
+    let seen = |v: u16| match conv {
+        Some(Conv::Sext) => v as u8 as i8 as i16 as u16,
+        _ => v,
     };
     let step = counter_step(f, lp, i)?;
     if !once(step.add.0) || step.by == 0 {
         return None;
     }
-    let mask = width.mask();
-    let values = |r: range::Range| {
-        let n = u32::from(r.hi.wrapping_sub(r.lo) & mask) + 1;
-        (n <= 256).then(|| (0..n).map(move |k| r.lo.wrapping_add(k as u16) & mask))
+    let iw = f.vregs[i.0 as usize];
+    let mask = iw.mask();
+    let values = |r: range::Range, w: Width| {
+        let n = u32::from(r.hi.wrapping_sub(r.lo) & w.mask()) + 1;
+        (n <= 256).then(move || (0..n).map(move |k| r.lo.wrapping_add(k as u16) & w.mask()))
     };
-    let starts = values(range::get(f, entry, Operand::Reg(i), width))?;
-    let others: Vec<u16> = values(range::get(f, entry, other, width))?.collect();
-    let mut worst = 0;
+    let starts = values(range::get(f, entry, Operand::Reg(i), iw), iw)?;
+    let others: Vec<u16> = values(range::get(f, entry, other, width), width)?.collect();
+    let (mut least, mut worst) = (u32::MAX, 0);
     // Trying every pair costs time; past this many steps the loop counts as unbounded.
     let mut budget = 1u32 << 22;
     for s in starts {
@@ -786,7 +830,11 @@ fn exit_bound(
                 let mut v = first;
                 let mut k = 0u32;
                 loop {
-                    let (x, y) = if counter_left { (v, n) } else { (n, v) };
+                    let (x, y) = if counter_left {
+                        (seen(v), n)
+                    } else {
+                        (n, seen(v))
+                    };
                     if (crate::interp::cmp(op, width, x, y) == 1) != stay {
                         break;
                     }
@@ -798,10 +846,11 @@ fn exit_bound(
                     v = v.wrapping_add(step.by) & mask;
                 }
                 worst = worst.max(k);
+                least = least.min(k);
             }
         }
     }
-    Some(worst)
+    Some((least, worst))
 }
 #[cfg(test)]
 mod tests {
@@ -842,7 +891,7 @@ mod tests {
         let m = crate::build::build(&files, &program);
         let get = |m: &Module| {
             let f = &m.fns[m.fn_named("main").unwrap().0];
-            let mut b: Vec<u32> = bounds(f).into_iter().map(|(_, n)| n).collect();
+            let mut b: Vec<u32> = bounds(f).into_iter().map(|b| b.2).collect();
             b.sort();
             b
         };
@@ -867,9 +916,13 @@ mod tests {
         let (program, _) = crate::sema::check(&files);
         let m = crate::build::build(&files, &program);
         let run = &m.fns[m.fn_named("run").unwrap().0];
-        assert_eq!(bounds(run).iter().map(|b| b.1).collect::<Vec<_>>(), [255]);
+        assert_eq!(bounds(run).iter().map(|b| b.2).collect::<Vec<_>>(), [255]);
         let down = "u8 g; void main() { u8 i = 10; while (i != 0) { g++; i--; } }";
         assert_eq!(main_bounds(down, OptLevel::O1).0, [10]);
+        // The bounds check on `digits[count]` bounds a loop that otherwise runs on `n`.
+        let checked = "u8 g; void main() { u16 n = (u16)g; u8 digits[5] = {}; u8 count = 0;
+            do { digits[count] = (u8)(n % 10); n /= 10; count++; } while (n != 0); g = digits[0]; }";
+        assert_eq!(main_bounds(checked, OptLevel::O1).0, [5]);
         let nested = "u8 g; void main() {
                 for (u8 i = 0; i < 4; i++) { for (u8 j = i; j < 6; j++) { g++; } }
             }";

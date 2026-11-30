@@ -184,6 +184,8 @@ pub enum Why {
     Wait(u16),
     /// Control goes somewhere the analysis cannot follow from here.
     Unknown(u16),
+    /// A copy or fill here runs for a length the analysis cannot see.
+    Length(u16),
 }
 
 impl Max {
@@ -357,7 +359,7 @@ impl<'a> Timing<'a> {
                         let n = if n == 0 { 0x10000 } else { u32::from(n) };
                         Some((per * n + extra, Max::Cycles(per * n + extra)))
                     }
-                    None => Some((per + extra, Max::Unbounded(Why::Unknown(at)))),
+                    None => Some((per + extra, Max::Unbounded(Why::Length(at)))),
                 },
             };
         }
@@ -366,7 +368,8 @@ impl<'a> Timing<'a> {
     }
 
     /// The value `BC` surely holds before instruction `i`: one `ld bc` earlier in the same
-    /// straight run of code, with nothing in between writing `B` or `C`.
+    /// straight run of code (or in a shared sequence it calls), with nothing after writing `B`
+    /// or `C`.
     fn known_bc(
         &self,
         insts: &[(u16, Inst)],
@@ -375,19 +378,57 @@ impl<'a> Timing<'a> {
     ) -> Option<u16> {
         let mut at = insts[i].0;
         for &(p, inst) in insts[..i].iter().rev() {
-            if p.wrapping_add(inst.len) != at || targets.contains(&at) || inst.flow != Flow::Next {
+            if p.wrapping_add(inst.len) != at || targets.contains(&at) {
                 return None;
             }
-            let op = self.byte(p);
-            let cb = self.byte(p.wrapping_add(1));
-            match op {
-                0x01 => return Some(u16::from_le_bytes([cb, self.byte(p.wrapping_add(2))])),
-                0x03 | 0x0B | 0x04..=0x06 | 0x0C..=0x0E | 0x40..=0x4F | 0xC1 => return None,
-                0xCB if cb & 7 < 2 && !(0x40..0x80).contains(&cb) => return None,
-                _ => at = p,
+            match inst.flow {
+                Flow::Next => match self.bc_write(p) {
+                    BcWrite::Set(n) => return Some(n),
+                    BcWrite::Other => return None,
+                    BcWrite::None => {}
+                },
+                Flow::Call {
+                    target,
+                    cond: false,
+                } if matches!(self.region_of(target), Some((_, Code::Shared))) => {
+                    // A shared sequence is straight code up to its `ret`.
+                    let mut last = BcWrite::None;
+                    let mut a = target;
+                    loop {
+                        let x = decode(a, |b| self.byte(b));
+                        match x.flow {
+                            Flow::Next => {}
+                            Flow::Ret { cond: false } => break,
+                            _ => return None,
+                        }
+                        match self.bc_write(a) {
+                            BcWrite::None => {}
+                            w => last = w,
+                        }
+                        a = a.wrapping_add(x.len);
+                    }
+                    match last {
+                        BcWrite::Set(n) => return Some(n),
+                        BcWrite::Other => return None,
+                        BcWrite::None => {}
+                    }
+                }
+                _ => return None,
             }
+            at = p;
         }
         None
+    }
+
+    /// What the instruction at `p` does to `BC`.
+    fn bc_write(&self, p: u16) -> BcWrite {
+        let cb = self.byte(p.wrapping_add(1));
+        match self.byte(p) {
+            0x01 => BcWrite::Set(u16::from_le_bytes([cb, self.byte(p.wrapping_add(2))])),
+            0x03 | 0x0B | 0x04..=0x06 | 0x0C..=0x0E | 0x40..=0x4F | 0xC1 => BcWrite::Other,
+            0xCB if cb & 7 < 2 && !(0x40..0x80).contains(&cb) => BcWrite::Other,
+            _ => BcWrite::None,
+        }
     }
 
     /// The code from `entry` within `range`. `rounds` bounds every loop in it, the least and the
@@ -488,7 +529,7 @@ impl<'a> Timing<'a> {
                 .debug
                 .loops
                 .iter()
-                .filter_map(|(a, n)| index.get(a).map(|&i| (i, (0, *n))))
+                .filter_map(|(a, lo, hi)| index.get(a).map(|&i| (i, (*lo, *hi))))
                 .collect(),
         };
         let Some(&start) = index.get(&entry) else {
@@ -501,6 +542,12 @@ impl<'a> Timing<'a> {
             insts[i].0
         })
     }
+}
+
+enum BcWrite {
+    None,
+    Set(u16),
+    Other,
 }
 
 /// The runtime routines' costs from the call's end through their `ret`, as `codegen` writes

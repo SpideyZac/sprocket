@@ -41,6 +41,9 @@ pub enum AttrKind {
     /// `optimize(name)`; the name is checked by sema.
     Optimize(Ident),
     FastRam,
+    /// `cycles(n)` or `bytes(n)`: the most a function may take. `None` when the limit is not a
+    /// plain number.
+    Budget(BudgetKind, Option<u64>),
 }
 
 impl AttrKind {
@@ -53,8 +56,25 @@ impl AttrKind {
             AttrKind::Cold => "cold",
             AttrKind::Optimize(_) => "optimize",
             AttrKind::FastRam => "fast_ram",
+            AttrKind::Budget(BudgetKind::Cycles, _) => "cycles",
+            AttrKind::Budget(BudgetKind::Bytes, _) => "bytes",
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BudgetKind {
+    /// Machine cycles for one call, or one interrupt.
+    Cycles,
+    /// Bytes of ROM for the function's code.
+    Bytes,
+}
+
+/// A function's budgets, each with where it was written.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Budget {
+    pub cycles: Option<(u32, Span)>,
+    pub bytes: Option<(u32, Span)>,
 }
 
 /// Whether the optimizer may, must, or must not inline a function's calls.

@@ -92,6 +92,8 @@ pub struct FnInfo {
     /// The interrupt this function handles.
     pub interrupt: Option<Interrupt>,
     pub hints: FnHints,
+    /// Its `cycles` and `bytes` budgets.
+    pub budget: Budget,
 }
 
 #[derive(Debug, Clone)]
@@ -481,6 +483,7 @@ struct Checker<'a> {
     dma_sources: std::collections::HashSet<usize>,
     /// Per function: its optimization attributes.
     fn_hints: Vec<FnHints>,
+    fn_budgets: Vec<Budget>,
     /// Per global: where it says `fast_ram`, if it does.
     fast_globals: Vec<Option<Span>>,
     /// Converted assets by file and call position, so each converts once.
@@ -523,6 +526,7 @@ impl<'a> Checker<'a> {
             handles: Vec::new(),
             dma_sources: Default::default(),
             fn_hints: Vec::new(),
+            fn_budgets: Vec::new(),
             fast_globals: Vec::new(),
             assets: HashMap::new(),
             diags: Vec::new(),
@@ -611,6 +615,7 @@ impl<'a> Checker<'a> {
     /// Checks an item's optimization attributes and records what they say.
     fn attrs(&mut self, item: &Item) {
         let mut hints = FnHints::default();
+        let mut budget = Budget::default();
         let mut fast = None;
         let mut seen: Vec<&'static str> = Vec::new();
         for attr in &item.attrs {
@@ -668,13 +673,31 @@ impl<'a> Checker<'a> {
                             "write `optimize(size)` or `optimize(speed)`",
                         ),
                     },
+                    AttrKind::Budget(kind, limit) => {
+                        let Some(n) = limit.and_then(|n| u32::try_from(n).ok()).filter(|&n| n > 0)
+                        else {
+                            self.error_help(
+                                format!("`{word}` needs a number from 1 to {}", u32::MAX),
+                                span,
+                                format!("write, say, `{word}(1000)`"),
+                            );
+                            continue;
+                        };
+                        match kind {
+                            BudgetKind::Cycles => budget.cycles = Some((n, span)),
+                            BudgetKind::Bytes => budget.bytes = Some((n, span)),
+                        }
+                    }
                     AttrKind::FastRam => unreachable!("handled above"),
                 },
                 _ => self.error(format!("only functions can be `{word}`"), span),
             }
         }
         match item.kind {
-            ItemKind::Fn(_) => self.fn_hints.push(hints),
+            ItemKind::Fn(_) => {
+                self.fn_hints.push(hints);
+                self.fn_budgets.push(budget);
+            }
             ItemKind::Global(_) => self.fast_globals.push(fast),
             _ => {}
         }
@@ -949,6 +972,7 @@ impl<'a> Checker<'a> {
                     locals: std::mem::take(&mut self.fn_locals[id]),
                     interrupt: self.handles[id],
                     hints: self.fn_hints[id],
+                    budget: self.fn_budgets[id].clone(),
                 }
             })
             .collect();

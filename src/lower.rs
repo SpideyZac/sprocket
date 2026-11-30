@@ -126,6 +126,18 @@ impl Cx<'_> {
                     T::KwCold => AttrKind::Cold,
                     T::KwOptimize => AttrKind::Optimize(self.ident(a)),
                     T::KwFastRam => AttrKind::FastRam,
+                    T::Ident => {
+                        let kind = match self.text(a.tokens().next()?) {
+                            "cycles" => BudgetKind::Cycles,
+                            _ => BudgetKind::Bytes,
+                        };
+                        let limit = a
+                            .nodes()
+                            .find(|n| n.kind == N::Literal)
+                            .and_then(|l| l.token(T::Int))
+                            .and_then(|t| parse_int(self.text(t)));
+                        AttrKind::Budget(kind, limit)
+                    }
                     _ => return None,
                 };
                 Some(Attr {

@@ -303,6 +303,8 @@ pub struct Function {
     pub hints: FnHints,
     /// The source file it comes from.
     pub file: usize,
+    /// Its `cycles` and `bytes` budgets, checked against the compiled code.
+    pub budget: crate::ast::Budget,
     /// Where its source variables live, for the debugger. Only kept unoptimized: the optimizer
     /// clears it.
     pub vars: Vec<Var>,

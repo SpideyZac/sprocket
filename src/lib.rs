@@ -1,6 +1,7 @@
 pub mod asset;
 pub mod ast;
 pub mod bench;
+pub mod budget;
 pub mod build;
 pub mod codegen;
 pub mod cost;

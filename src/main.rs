@@ -4,6 +4,7 @@ mod window;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use sprk::budget::Limits;
 use sprk::codegen::{Listing, OptLevel, Options, Rom};
 use sprk::ir::Module;
 use sprk::load::SourceFile;
@@ -15,7 +16,8 @@ const USAGE: &str = "usage: sprk check <file.spk>
        sprk disasm <file.spk> [-O<level>]
        sprk bench [dir] [--check | --save]
        sprk fmt [--check] <file.spk | dir>...
-levels: -O0 (default), -O1, -O2, -Os, -Oz, -Ocycles";
+levels: -O0 (default), -O1, -O2, -Os, -Oz, -Ocycles
+limits (build, run, size, disasm): --max-rom=N, --max-ram=N, --max-hram=N bytes";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -67,21 +69,39 @@ fn check(path: &str) -> Option<(Vec<SourceFile>, sprk::sema::Program)> {
     }
 }
 
-/// Checks and compiles a program, printing any errors. Also returns the IR and the files, for
-/// reports.
-fn compile(path: &str, opts: &Options) -> Option<(Rom, Module, Vec<SourceFile>)> {
+/// Checks and compiles a program, printing any errors and budget warnings. Also returns the IR
+/// and the files, for reports.
+fn compile(path: &str, opts: &Options, limits: &Limits) -> Option<(Rom, Module, Vec<SourceFile>)> {
     let (files, program) = check(path)?;
     let module = sprk::build::build(&files, &program);
-    match sprk::codegen::compile(&module, opts) {
-        Ok(rom) => Some((rom, module, files)),
+    let rom = match sprk::codegen::compile(&module, opts) {
+        Ok(rom) => rom,
         Err(msg) => {
             eprintln!("error: {msg}");
-            None
+            return None;
         }
+    };
+    let mut failed = false;
+    for (file, diag) in sprk::budget::check(&module, &files, &rom) {
+        let file = &files[file];
+        eprint!(
+            "{}",
+            diag.render(&file.path.display().to_string(), &file.src)
+        );
+        failed |= !diag.warning;
     }
+    for msg in limits.check(&rom.usage) {
+        eprintln!("error: {msg}");
+        failed = true;
+    }
+    (!failed).then_some((rom, module, files))
 }
 
-fn opt_flag(arg: &str, opts: &mut Options) -> bool {
+/// Reads an optimization level or a `--max-*` limit.
+fn opt_flag(arg: &str, opts: &mut Options, limits: &mut Limits) -> bool {
+    if let Some(ok) = limits.flag(arg) {
+        return ok;
+    }
     match OptLevel::from_flag(arg) {
         Some(level) => opts.opt = level,
         None => return false,
@@ -92,6 +112,7 @@ fn opt_flag(arg: &str, opts: &mut Options) -> bool {
 fn build(path: &str, rest: &[String]) -> ExitCode {
     let mut out = PathBuf::from(path).with_extension("gb");
     let mut opts = Options::default();
+    let mut limits = Limits::default();
     let mut report = false;
     let mut i = 0;
     while i < rest.len() {
@@ -102,12 +123,12 @@ fn build(path: &str, rest: &[String]) -> ExitCode {
             }
             "--test-dump" => opts.test_dump = true,
             "--report" => report = true,
-            arg if opt_flag(arg, &mut opts) => {}
+            arg if opt_flag(arg, &mut opts, &mut limits) => {}
             _ => return usage(),
         }
         i += 1;
     }
-    let Some((rom, _, _)) = compile(path, &opts) else {
+    let Some((rom, _, _)) = compile(path, &opts, &limits) else {
         return ExitCode::FAILURE;
     };
     if report {
@@ -132,10 +153,11 @@ fn build(path: &str, rest: &[String]) -> ExitCode {
 /// Prints where a program's ROM and RAM go.
 fn size(path: &str, rest: &[String]) -> ExitCode {
     let mut opts = Options::default();
-    if !rest.iter().all(|a| opt_flag(a, &mut opts)) {
+    let mut limits = Limits::default();
+    if !rest.iter().all(|a| opt_flag(a, &mut opts, &mut limits)) {
         return usage();
     }
-    let Some((rom, module, files)) = compile(path, &opts) else {
+    let Some((rom, module, files)) = compile(path, &opts, &limits) else {
         return ExitCode::FAILURE;
     };
     let names: Vec<String> = files
@@ -143,6 +165,7 @@ fn size(path: &str, rest: &[String]) -> ExitCode {
         .map(|f| f.path.display().to_string().replace('\\', "/"))
         .collect();
     print!("{}", rom.usage.table(&module, &names));
+    print!("{}", sprk::budget::report(&module, &rom));
     ExitCode::SUCCESS
 }
 
@@ -204,7 +227,8 @@ fn bench(rest: &[String]) -> ExitCode {
 /// Runs a ROM, or a program compiled on the fly, in the built-in emulator.
 fn run(path: &str, rest: &[String]) -> ExitCode {
     let mut opts = Options::default();
-    if !rest.iter().all(|a| opt_flag(a, &mut opts)) {
+    let mut limits = Limits::default();
+    if !rest.iter().all(|a| opt_flag(a, &mut opts, &mut limits)) {
         return usage();
     }
     let p = Path::new(path);
@@ -217,7 +241,7 @@ fn run(path: &str, rest: &[String]) -> ExitCode {
             }
         }
     } else {
-        match compile(path, &opts) {
+        match compile(path, &opts, &limits) {
             Some((rom, _, _)) => rom.bytes,
             None => return ExitCode::FAILURE,
         }
@@ -322,10 +346,11 @@ fn disasm(path: &str, rest: &[String]) -> ExitCode {
         listing: true,
         ..Options::default()
     };
-    if !rest.iter().all(|a| opt_flag(a, &mut opts)) {
+    let mut limits = Limits::default();
+    if !rest.iter().all(|a| opt_flag(a, &mut opts, &mut limits)) {
         return usage();
     }
-    let Some((rom, _, files)) = compile(path, &opts) else {
+    let Some((rom, _, files)) = compile(path, &opts, &limits) else {
         return ExitCode::FAILURE;
     };
     let lines: Vec<sprk::debug::Lines> = files

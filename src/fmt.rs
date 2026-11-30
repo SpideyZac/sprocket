@@ -410,6 +410,10 @@ mod tests {
             "optimize(size) inline void f() {}\n"
         );
         assert_eq!(fmt("u8 R at ( 0xFF40 ) ;"), "u8 R at(0xFF40);\n");
+        assert_eq!(
+            fmt("cycles ( 1140 )bytes(9) void f() {}"),
+            "cycles(1140) bytes(9) void f() {}\n"
+        );
         assert_eq!(fmt("u8[3] * p = &a;"), "u8[3]* p = &a;\n");
         assert_eq!(
             fmt("void f(){for(;;){x ++;}}"),

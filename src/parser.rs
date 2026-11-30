@@ -273,6 +273,19 @@ impl Parser<'_> {
                     self.expect(T::RParen, "`)`");
                     self.finish();
                 }
+                // `cycles` and `bytes` are names elsewhere; before `(` at the start of an item they
+                // can only be budgets.
+                Some(T::Ident)
+                    if matches!(self.text(0), "cycles" | "bytes")
+                        && self.nth(1) == Some(T::LParen) =>
+                {
+                    self.start(N::Attr);
+                    self.bump();
+                    self.bump();
+                    self.expr();
+                    self.expect(T::RParen, "`)`");
+                    self.finish();
+                }
                 _ => break,
             }
         }

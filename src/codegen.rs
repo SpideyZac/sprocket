@@ -67,9 +67,33 @@ pub struct DebugMap {
     pub slots: Vec<Vec<u16>>,
     /// Named addresses: functions, runtime routines, and globals, in address order.
     pub symbols: Vec<(u16, String)>,
-    /// Loop headers with the most times their back edges can be taken per entry, in address
-    /// order.
-    pub loops: Vec<(u16, u32)>,
+    /// Loop headers with the least and most times their back edges can be taken per entry, in
+    /// address order.
+    pub loops: Vec<(u16, u32, u32)>,
+}
+
+impl DebugMap {
+    /// The code `pc` is in, and where that code is.
+    pub fn code_at(&self, pc: u16) -> Option<(std::ops::Range<u16>, Code)> {
+        let i = self.code.partition_point(|(r, _)| r.start <= pc);
+        let (r, c) = self.code.get(i.checked_sub(1)?)?;
+        r.contains(&pc).then(|| (r.clone(), *c))
+    }
+
+    /// The statement `pc` is in: the last one starting at or before it in the same code, or the
+    /// first in that code when `pc` is before them all (a function's entry).
+    pub fn pos_at(&self, pc: u16) -> Option<SrcPos> {
+        let (range, _) = self.code_at(pc)?;
+        let i = self.lines.partition_point(|(a, _)| *a <= pc);
+        match i.checked_sub(1).map(|i| self.lines[i]) {
+            Some((a, p)) if range.contains(&a) => Some(p),
+            _ => self
+                .lines
+                .iter()
+                .find(|(a, _)| range.contains(a))
+                .map(|(_, p)| *p),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -235,8 +259,8 @@ struct Gen<'m> {
     uses_dma: bool,
     /// Subroutines `-Oz` made of repeated code.
     outlined: Vec<Label>,
-    /// Headers of loops with a known bound, and the bound.
-    loop_heads: Vec<(Label, u32)>,
+    /// Headers of loops with known bounds, and the bounds.
+    loop_heads: Vec<(Label, u32, u32)>,
 }
 
 /// Where a register lives, with frame offsets resolved to addresses.
@@ -989,10 +1013,10 @@ pub fn compile(m: &ir::Module, opts: &Options) -> Result<Rom, String> {
         }
     }
     symbols.sort();
-    let mut loops: Vec<(u16, u32)> = g
+    let mut loops: Vec<(u16, u32, u32)> = g
         .loop_heads
         .iter()
-        .map(|(l, n)| (addrs[&l.0], *n))
+        .map(|(l, lo, hi)| (addrs[&l.0], *lo, *hi))
         .collect();
     loops.sort();
     loops.dedup_by_key(|l| l.0);
@@ -1907,8 +1931,8 @@ impl Gen<'_> {
             Vec::new()
         };
         let block_labels: Vec<Label> = func.blocks.iter().map(|_| self.label()).collect();
-        for (h, n) in crate::loops::bounds(func) {
-            self.loop_heads.push((block_labels[h], n));
+        for (h, lo, hi) in crate::loops::bounds(func) {
+            self.loop_heads.push((block_labels[h], lo, hi));
         }
         let entry = self.fn_labels[f];
         self.at(entry);

@@ -7,6 +7,8 @@ pub struct Diagnostic {
     pub message: String,
     pub span: Span,
     pub help: Option<String>,
+    /// A warning: worth knowing, but the build goes on.
+    pub warning: bool,
 }
 
 impl Diagnostic {
@@ -15,6 +17,14 @@ impl Diagnostic {
             message: message.into(),
             span,
             help: None,
+            warning: false,
+        }
+    }
+
+    pub fn warning(message: impl Into<String>, span: Span) -> Self {
+        Diagnostic {
+            warning: true,
+            ..Diagnostic::error(message, span)
         }
     }
 
@@ -23,7 +33,8 @@ impl Diagnostic {
         self
     }
 
-    /// Renders as `path:line:col: error: msg`, followed by the source line and a caret underline.
+    /// Renders as `path:line:col: error: msg` (or `warning:`), then the source line and a caret
+    /// underline.
     pub fn render(&self, path: &str, src: &str) -> String {
         let start = self.span.start.min(src.len());
         let line_start = src[..start].rfind('\n').map_or(0, |i| i + 1);
@@ -39,7 +50,8 @@ impl Diagnostic {
             .max(1);
         let gutter = " ".repeat(line_no.to_string().len());
 
-        let mut out = format!("{path}:{line_no}:{col}: error: {}\n", self.message);
+        let kind = if self.warning { "warning" } else { "error" };
+        let mut out = format!("{path}:{line_no}:{col}: {kind}: {}\n", self.message);
         let _ = writeln!(out, "{gutter} |");
         let _ = writeln!(out, "{line_no} | {text}");
         let _ = writeln!(

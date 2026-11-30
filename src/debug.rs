@@ -4,7 +4,7 @@
 
 use std::ops::Range;
 
-use crate::codegen::{Code, Rom};
+use crate::codegen::{Code, DebugMap, Rom};
 use crate::ir::{Module, SrcPos, VarHome};
 use crate::lexer::{self, TokenKind as T};
 use crate::load::SourceFile;
@@ -83,9 +83,8 @@ pub struct Info {
     pub files: Vec<File>,
     pub fns: Vec<Function>,
     pub globals: Vec<Global>,
-    /// Where each statement's code starts, in address order.
-    pub lines: Vec<(u16, SrcPos)>,
-    pub code: Vec<(Range<u16>, Code)>,
+    /// Where the code is.
+    pub map: DebugMap,
     structs: Vec<Struct>,
     enums: Vec<Enum>,
     bits: Vec<BitsInfo>,
@@ -158,8 +157,7 @@ impl Info {
                 .collect(),
             fns,
             globals,
-            lines: rom.debug.lines.clone(),
-            code: rom.debug.code.clone(),
+            map: rom.debug.clone(),
             structs: program
                 .structs
                 .iter()
@@ -182,9 +180,7 @@ impl Info {
 
     /// What code `pc` is in.
     pub fn code_at(&self, pc: u16) -> Option<Code> {
-        let i = self.code.partition_point(|(r, _)| r.start <= pc);
-        let (r, c) = self.code.get(i.checked_sub(1)?)?;
-        r.contains(&pc).then_some(*c)
+        self.map.code_at(pc).map(|(_, c)| c)
     }
 
     /// The function `pc` is in.
@@ -195,20 +191,10 @@ impl Info {
         }
     }
 
-    /// The statement `pc` is in: the last one starting at or before it in its function, or the
-    /// function's header before the first.
+    /// The statement `pc` is in, if it is in a function.
     pub fn pos_at(&self, pc: u16) -> Option<SrcPos> {
-        let f = self.fn_at(pc)?;
-        let range = self.fns[f].code.clone()?;
-        let i = self.lines.partition_point(|(a, _)| *a <= pc);
-        match i.checked_sub(1).map(|i| self.lines[i]) {
-            Some((a, p)) if range.contains(&a) => Some(p),
-            _ => self
-                .lines
-                .iter()
-                .find(|(a, _)| range.contains(a))
-                .map(|(_, p)| *p),
-        }
+        self.fn_at(pc)?;
+        self.map.pos_at(pc)
     }
 
     /// The file and line (from 0) of a position.
@@ -228,7 +214,7 @@ impl Info {
     pub fn line_addrs(&self, file: usize, line: u32) -> Option<(u32, Vec<u16>)> {
         let lines = &self.files.get(file)?.lines;
         let mut best: Option<(u32, Vec<u16>)> = None;
-        for &(a, p) in &self.lines {
+        for &(a, p) in &self.map.lines {
             if p.file as usize != file || self.fn_at(a).is_none() {
                 continue;
             }
