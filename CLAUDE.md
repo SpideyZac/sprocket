@@ -8,7 +8,7 @@ Sprocket: a C-style language and Rust toolchain (`sprk`) that compiles to origin
 - Commit messages: short Conventional Commits one-liners (`feat: ...`, `fix: ...`). No body.
 - Commit frequently, after every change big or small.
 - Comments only where code isn't self-explanatory. No obvious comments, no section banners (`// ---- vars ----`).
-- Keep docs small. No large README or `docs/` folders; user documentation lives in the small static `site/`.
+- Keep docs small. No large README. User documentation is the small static website in `docs/`, nothing else.
 - External tools (assemblers, emulators, etc.) install into `tools/`, which is gitignored. Add them via `scripts/install-tools.sh` (pinned versions and SHA-256), never system-wide.
 - Everything must work on Windows, macOS, and Linux: code, scripts, and tests. Scripts are bash (Git Bash on Windows). CI (`.github/workflows/ci.yml`) runs all three.
 - Finish everything. No partial features, no known gaps, no "deferred" or "left for later", no bugs left behind. If a task exposes a gap or bug anywhere, even outside the task, fix it in the same session. Never end a report with a list of open problems.
@@ -67,7 +67,7 @@ Sprocket: a C-style language and Rust toolchain (`sprk`) that compiles to origin
 - `main` takes no parameters and returns `void` or a scalar; after it returns the CPU idles. A trap also idles. `Options::test_dump` builds an MBC1 cartridge whose exit saves WRAM, VRAM, OAM, IO and the result to battery RAM (`codegen::Dump`).
 - `tests/emulator.rs` runs test ROMs in mGBA (audio/video sync off; Linux under `xvfb-run`) and the built-in emulator at `-O0` and `-O1` and checks result, globals and hardware state against `interp` on the unoptimized IR.
 - `emu` is the built-in DMG emulator: `cpu` (SM83; every memory access is one machine cycle through `bus`), `bus` (memory map, serial, joypad, OAM DMA, sound registers without sound), `ppu` (mode timing, whole lines drawn at the end of mode 3), `timer`, `cart` (plain, MBC1, MBC5). No boot ROM: it starts in the post-boot state. `src/window.rs` (binary only) is `sprk run`: minifb, paced to 59.7 fps. `tests/accuracy.rs` runs Blargg `cpu_instrs`, `instr_timing`, `mem_timing` (verdict over serial) and `dmg-acid2` (pixel match against the reference PNG).
-- `examples/`: programs plus `gb.spk`, the hardware module they import. `tests/examples.rs` plays each one in `emu` at both levels and checks the screen; every example needs a test there. `site/` is the static documentation website (deployed by `.github/workflows/pages.yml`); its `<code class="program">` blocks must compile (tested).
+- `examples/`: programs plus `gb.spk`, the hardware module they import. `tests/examples.rs` plays each one in `emu` at both levels and checks the screen; every example needs a test there. `docs/` is the static documentation website (deployed by `.github/workflows/pages.yml`); its `<code class="program">` blocks must compile (tested).
 - `scripts/install-tools.sh`: installs `tools/rgbds` (reference assembler and `rgbfix` header check), `tools/mgba` (external emulator: `mgba-sdl.exe` on Windows, `mGBA.app` on macOS, the AppImage extracted to `app/AppRun` on Linux), and `tools/test-roms` (accuracy ROMs).
 
 ## Commands

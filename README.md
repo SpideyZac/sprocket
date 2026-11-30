@@ -1,6 +1,6 @@
 # Sprocket
 
-A small C-style language and toolchain that compiles to Game Boy (DMG) ROMs and runs them in a built-in emulator. Written in Rust. See `PROJECT.md` for the full spec and `site/` for the documentation website.
+A small C-style language and toolchain that compiles to Game Boy (DMG) ROMs and runs them in a built-in emulator. Written in Rust. See `PROJECT.md` for the full spec and `docs/` for the documentation website.
 
 Status: milestone 3 (built-in emulator and `sprk run`).
 

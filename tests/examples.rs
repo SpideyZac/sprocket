@@ -107,7 +107,7 @@ fn every_example_is_tested() {
 /// importable beside it.
 #[test]
 fn site_programs_compile() {
-    let site = Path::new(env!("CARGO_MANIFEST_DIR")).join("site");
+    let site = Path::new(env!("CARGO_MANIFEST_DIR")).join("docs");
     let gb = std::fs::read_to_string(examples().join("gb.spk")).unwrap();
     let mut count = 0;
     for page in std::fs::read_dir(site).unwrap() {
