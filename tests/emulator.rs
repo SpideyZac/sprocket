@@ -1,4 +1,4 @@
-//! Compiles programs to ROMs, runs them in mGBA, and checks that the machine ends up as the IR
+//! Compiles programs to ROMs, runs them in mGBA and the built-in emulator, and checks that the machine ends up as the IR
 //! interpreter says: same result, same globals, same hardware state.
 
 use std::path::{Path, PathBuf};
@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use sprk::codegen::{self, Dump, OptLevel, Options};
+use sprk::emu::{CLOCK_HZ, Gameboy};
 use sprk::interp::{self, Interp, Io, Trace};
 use sprk::ir::Module;
 use sprk::{build, load, sema};
@@ -151,17 +152,40 @@ fn readback_mask(addr: u16) -> u8 {
     }
 }
 
-/// Runs `main` in the interpreter, and in mGBA compiled at each optimization level, and checks
-/// they all agree. Returns the optimized ROM's dump.
+/// Runs a test ROM in the built-in emulator until it saves its dump.
+fn emulate_builtin(rom: &[u8]) -> Dump {
+    let mut gb = Gameboy::new(rom.to_vec()).expect("a valid ROM");
+    let limit = 120 * CLOCK_HZ;
+    loop {
+        gb.run_cycles(CLOCK_HZ / 60);
+        if let Some(dump) = Dump::parse(gb.bus.cart.ram()) {
+            return dump;
+        }
+        assert!(
+            gb.bus.cycles < limit,
+            "the ROM did not save its dump within 120 emulated seconds"
+        );
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Emulator {
+    Mgba,
+    Builtin,
+}
+
+/// Runs `main` in the interpreter, and compiled at each optimization level in mGBA and the
+/// built-in emulator, and checks they all agree. Returns the optimized ROM's dump.
 fn check(src: &str) -> Dump {
     let module = compile(src);
     let mut interp = Interp::new(&module, Hw::default()).expect("fits in memory");
     let main = module.fn_named("main").unwrap();
     let result = interp.call(main, &[]);
-    let runs: Vec<(OptLevel, codegen::Rom, Dump)> = std::thread::scope(|s| {
+    let runs: Vec<((OptLevel, Emulator), codegen::Rom, Dump)> = std::thread::scope(|s| {
         let jobs: Vec<_> = [OptLevel::O0, OptLevel::O1]
             .into_iter()
-            .map(|opt| {
+            .flat_map(|opt| [(opt, Emulator::Mgba), (opt, Emulator::Builtin)])
+            .map(|(opt, emu)| {
                 let module = &module;
                 s.spawn(move || {
                     let rom = codegen::compile(
@@ -172,8 +196,11 @@ fn check(src: &str) -> Dump {
                         },
                     )
                     .expect("compiles");
-                    let dump = emulate(&rom.bytes);
-                    (opt, rom, dump)
+                    let dump = match emu {
+                        Emulator::Mgba => emulate(&rom.bytes),
+                        Emulator::Builtin => emulate_builtin(&rom.bytes),
+                    };
+                    ((opt, emu), rom, dump)
                 })
             })
             .collect();
@@ -220,7 +247,7 @@ fn check(src: &str) -> Dump {
             );
         }
     }
-    runs.into_iter().last().expect("two runs").2
+    runs.into_iter().last().expect("four runs").2
 }
 
 #[test]
