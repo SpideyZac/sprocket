@@ -43,6 +43,7 @@ Sprocket: a C-style language and Rust toolchain (`sprk`) that compiles to origin
 - Nesting deeper than 128 levels (statements, expressions, operator chains, types) is an error, so no input can overflow the compiler's stack.
 - An untyped literal whose value is not constant (`c ? 1 : 2`, `1 << n`) takes the expected type, or is an error without one.
 - `= {}` zero-fills an array or struct (not one containing pointers or enums without a 0 variant). Otherwise initializer lists give every element or field.
+- `T name at(addr);` places a global in VRAM, cartridge RAM, OAM, IO or IE (not WRAM/HRAM). No initializer, not `const`, only types where every bit pattern is valid, no `&`. Every access to it is observable: one access per source access, in order, never removed.
 
 ## Layout
 

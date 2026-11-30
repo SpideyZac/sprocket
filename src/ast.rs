@@ -71,6 +71,8 @@ pub struct VarDecl {
     pub ty: Type,
     pub name: Ident,
     pub init: Option<Expr>,
+    /// The fixed address from `at(addr)`.
+    pub at: Option<Expr>,
 }
 
 #[derive(Debug, Clone, PartialEq)]

@@ -50,6 +50,8 @@ pub struct GlobalInfo {
     pub is_const: bool,
     /// The initial value; globals without an initializer start zeroed.
     pub init: Option<Const>,
+    /// The fixed hardware address from `at(addr)`. Every access to such a global is observable.
+    pub addr: Option<u16>,
 }
 
 #[derive(Debug)]
@@ -161,6 +163,15 @@ impl Ty {
         }
     }
 }
+
+/// Address ranges `at` can place globals in. WRAM and HRAM are left to the compiler.
+const HW_REGIONS: [(i64, i64, &str); 5] = [
+    (0x8000, 0x9FFF, "VRAM"),
+    (0xA000, 0xBFFF, "cartridge RAM"),
+    (0xFE00, 0xFE9F, "OAM"),
+    (0xFF00, 0xFF7F, "the IO registers"),
+    (0xFFFF, 0xFFFF, "IE"),
+];
 
 /// Lossless implicit conversions.
 fn widens(from: &Ty, to: &Ty) -> bool {
@@ -275,6 +286,7 @@ struct Global {
     ty: Ty,
     is_const: bool,
     value: Option<Const>,
+    addr: Option<u16>,
 }
 
 #[derive(Clone)]
@@ -582,6 +594,7 @@ impl<'a> Checker<'a> {
                     ty: g.ty,
                     is_const: g.is_const,
                     init: g.value,
+                    addr: g.addr,
                 }
             })
             .collect();
@@ -786,14 +799,19 @@ impl<'a> Checker<'a> {
                     ty: Ty::Error,
                     is_const: decl.is_const,
                     value: None,
+                    addr: None,
                 };
             }
             Slot::Todo => {}
         }
         self.globals[id] = Slot::Busy;
         let ty = self.value_ty(&decl.ty);
+        let addr = decl
+            .at
+            .as_ref()
+            .and_then(|at| self.placement(decl, at, &ty));
         let mut value = self.var_init(decl, &ty, "global initializers must be constant");
-        if decl.init.is_none() && !decl.is_const && ty != Ty::Error {
+        if decl.init.is_none() && !decl.is_const && decl.at.is_none() && ty != Ty::Error {
             value = self.zero(&ty);
             if value.is_none() {
                 let msg = format!("global `{}` needs an initializer", decl.name.name);
@@ -805,9 +823,74 @@ impl<'a> Checker<'a> {
             ty,
             is_const: decl.is_const,
             value,
+            addr,
         };
         self.globals[id] = Slot::Done(g.clone());
         g
+    }
+
+    /// Checks `at(addr)` on a global and returns the address.
+    fn placement(&mut self, decl: &VarDecl, at: &Expr, ty: &Ty) -> Option<u16> {
+        let addr = self.const_int(at)?;
+        if decl.is_const {
+            self.error("a constant cannot be placed at an address", at.span.clone());
+        }
+        if let Some(init) = &decl.init {
+            let help = "it names hardware memory, which the program does not initialize";
+            self.error_help(
+                "a global placed at an address cannot have an initializer",
+                init.span.clone(),
+                help,
+            );
+        }
+        if *ty == Ty::Error {
+            return None;
+        }
+        if !self.any_bits_valid(ty, &mut Vec::new()) {
+            let msg = format!("`{}` cannot be placed at an address", self.show(ty));
+            let help = "hardware memory can hold any bit pattern, so only integer and fixed-point data (and arrays and structs of them) can live there";
+            self.error_help(msg, decl.ty.span.clone(), help);
+            return None;
+        }
+        let size = i64::from(self.size_of(ty, &mut Vec::new()));
+        let region = HW_REGIONS
+            .iter()
+            .find(|(lo, hi, _)| (*lo..=*hi).contains(&addr));
+        match region {
+            Some((_, hi, _)) if addr + size - 1 <= *hi => Some(addr as u16),
+            Some((_, _, name)) => {
+                let msg = format!(
+                    "`{}` does not fit in {name} at {addr:#06X}: it is {size} bytes",
+                    decl.name.name
+                );
+                self.error(msg, at.span.clone());
+                None
+            }
+            None => {
+                let msg = format!("{addr:#06X} is not a hardware address");
+                let help = "`at` can place globals in VRAM (0x8000-0x9FFF), cartridge RAM (0xA000-0xBFFF), OAM (0xFE00-0xFE9F), IO registers (0xFF00-0xFF7F), or IE (0xFFFF)";
+                self.error_help(msg, at.span.clone(), help);
+                None
+            }
+        }
+    }
+
+    /// Whether every bit pattern is a valid value of `ty`.
+    fn any_bits_valid(&mut self, ty: &Ty, outer: &mut Vec<usize>) -> bool {
+        match ty {
+            Ty::Array(el, _) => self.any_bits_valid(el, outer),
+            Ty::Struct(id) if outer.contains(id) => true,
+            Ty::Struct(id) => {
+                outer.push(*id);
+                let ok = self
+                    .struct_fields(*id)
+                    .iter()
+                    .all(|(_, ty)| self.any_bits_valid(ty, outer));
+                outer.pop();
+                ok
+            }
+            t => t.is_numeric(),
+        }
     }
 
     /// Checks a variable's initializer against its type, returning its constant value if known.
@@ -1130,6 +1213,10 @@ impl<'a> Checker<'a> {
                 } else {
                     ""
                 };
+                if let Some(at) = &decl.at {
+                    let msg = "only globals can be placed at an address";
+                    self.error(msg, at.span.clone());
+                }
                 let value = self.var_init(decl, &ty, must_be_const);
                 let value = if decl.is_const { value } else { None };
                 let assigned = decl.init.is_some();
@@ -1581,6 +1668,15 @@ impl<'a> Checker<'a> {
                 let v = self.check_expr(x, None);
                 match v.place {
                     _ if v.ty == Ty::Error => Val::error(span),
+                    Place::Mut if self.placed_root(x) => {
+                        let help = "a plain pointer would let reads and writes through it be optimized away";
+                        self.error_help(
+                            "cannot take the address of a global placed at an address",
+                            span.clone(),
+                            help,
+                        );
+                        Val::error(span)
+                    }
                     Place::Mut => {
                         let value = self
                             .const_addr(x)
@@ -2148,6 +2244,24 @@ impl Checker<'_> {
                 self.locals[i].zeroed = true;
                 self.mark_assigned(i);
             }
+        }
+    }
+
+    /// Whether an already checked place is in a global placed with `at`, not reached through a pointer.
+    fn placed_root(&mut self, e: &Expr) -> bool {
+        let info = |cx: &Self, e: &Expr| cx.exprs[cx.file][e.id.0 as usize].clone();
+        match &e.kind {
+            ExprKind::Name(_) => match info(self, e).and_then(|i| i.res) {
+                Some(Res::Global(g)) => self.global(g).addr.is_some(),
+                _ => false,
+            },
+            ExprKind::Field(base, _) | ExprKind::Index(base, _) => {
+                matches!(
+                    info(self, base).map(|i| i.ty),
+                    Some(Ty::Struct(_) | Ty::Array(..))
+                ) && self.placed_root(base)
+            }
+            _ => false,
         }
     }
 
@@ -2842,5 +2956,42 @@ mod tests {
             "enum E { A = 255, B }",
             "enum value 256 does not fit in `u8`",
         );
+    }
+
+    #[test]
+    fn globals_placed_at_hardware_addresses() {
+        ok("u8 LCDC at(0xFF40); u8 MAP[32][32] at(0x9800); struct O { u8 y; u8 x; u8 t; u8 f; } O OAM[40] at(0xFE00); u8 IE at(0xFFFF);
+            void f(u8 i) { LCDC = 0x91; MAP[i][2] = LCDC; OAM[i].x = 8; }");
+        fails("u8 X at(0xC000);", "0xC000 is not a hardware address");
+        fails(
+            "u8 X[2] at(0xFF7F);",
+            "`X` does not fit in the IO registers at 0xFF7F: it is 2 bytes",
+        );
+        fails(
+            "bool X at(0xFF40);",
+            "`bool` cannot be placed at an address",
+        );
+        fails("u8* X at(0xFF40);", "`u8*` cannot be placed at an address");
+        fails(
+            "u8 X at(0xFF40) = 1;",
+            "a global placed at an address cannot have an initializer",
+        );
+        fails(
+            "const u8 X at(0xFF40) = 1;",
+            "a constant cannot be placed at an address",
+        );
+        fails(
+            "void f() { u8 x at(0xFF40); }",
+            "only globals can be placed at an address",
+        );
+        fails(
+            "u8 X at(0xFF40); u8* p = &X;",
+            "cannot take the address of a global placed at an address",
+        );
+        fails(
+            "u8 X[4] at(0x8000); void f() { u8* p = &X[1]; }",
+            "cannot take the address of a global placed at an address",
+        );
+        ok("struct S { u8 a; } S s; void f(S* p) { u8* q = &p.a; }");
     }
 }

@@ -18,6 +18,8 @@ pub enum NodeKind {
     Variant,
     VarDecl,
     ArraySuffix,
+    /// `at(addr)` on a global.
+    Placement,
 
     NamedType,
     PointerType,

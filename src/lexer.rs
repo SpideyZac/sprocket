@@ -35,6 +35,7 @@ pub enum TokenKind {
     KwTrue,
     KwFalse,
     KwAsm,
+    KwAt,
 
     LParen,
     RParen,
@@ -392,6 +393,7 @@ fn keyword(text: &str) -> Option<TokenKind> {
         "true" => KwTrue,
         "false" => KwFalse,
         "asm" => KwAsm,
+        "at" => KwAt,
         _ => return None,
     })
 }

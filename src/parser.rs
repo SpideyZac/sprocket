@@ -392,6 +392,14 @@ impl Parser<'_> {
 
     fn var_decl_tail(&mut self) {
         self.array_suffixes();
+        if self.at(T::KwAt) {
+            self.start(N::Placement);
+            self.bump();
+            self.expect(T::LParen, "`(`");
+            self.expr();
+            self.expect(T::RParen, "`)`");
+            self.finish();
+        }
         if self.eat(T::Eq) {
             self.initializer();
         }

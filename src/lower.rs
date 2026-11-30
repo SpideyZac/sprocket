@@ -166,6 +166,10 @@ impl Cx<'_> {
                 .nodes()
                 .find(|n| n.kind.is_expr())
                 .map(|e| self.expr(e)),
+            at: node
+                .nodes()
+                .find(|n| n.kind == N::Placement)
+                .map(|p| self.expr_child(p, 0)),
         }
     }
 
