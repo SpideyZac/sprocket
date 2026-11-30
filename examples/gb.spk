@@ -51,6 +51,10 @@ public void wait_vblank() {
 // Turns the LCD off, which the hardware only allows during vblank. VRAM and OAM can be filled
 // freely while it is off.
 public void lcd_off() {
+    // With the LCD off, LY stays 0 and vblank never comes.
+    if (!LCDC.lcd_on) {
+        return;
+    }
     wait_vblank();
     LCDC = {};
 }
@@ -87,5 +91,14 @@ public void clear_screen(u8 t) {
     }
     for (u8 i = 0; i < 40; i++) {
         OAM[i].y = 0;
+    }
+}
+
+// Writes one VRAM byte while the LCD may be on. A write while the LCD reads VRAM is lost, and a
+// read then gives 0xFF, so keep writing until the byte reads back. `t` must not be 0xFF.
+public void vram_put(io u8* p, u8 t) {
+    *p = t;
+    while (*p != t) {
+        *p = t;
     }
 }

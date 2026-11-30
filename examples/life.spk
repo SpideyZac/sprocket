@@ -27,24 +27,16 @@ const u8 DIGITS[10][8] = {
     {0x3C, 0x66, 0x66, 0x3E, 0x06, 0x0C, 0x38, 0x00},
 };
 
-// Writes one VRAM byte while the LCD is on. A write while the LCD reads VRAM is lost, and a read
-// then gives 0xFF, so keep writing until the byte reads back.
-void put(io u8* p, u8 t) {
-    *p = t;
-    while (*p != t) {
-        *p = t;
-    }
-}
 
 void draw(io u8[32][32]* map) {
     u16 g = generation;
     for (u8 i = 0; i < 4; i++) {
-        put(&map[0][3 - i], 2 + (u8)(g % 10));
+        vram_put(&map[0][3 - i], 2 + (u8)(g % 10));
         g /= 10;
     }
     for (u8 y = 0; y < H; y++) {
         for (u8 x = 0; x < W; x++) {
-            put(&map[y + 1][x], cells[y][x] ? 1 : 0);
+            vram_put(&map[y + 1][x], cells[y][x] ? 1 : 0);
         }
     }
 }

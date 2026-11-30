@@ -223,13 +223,10 @@ fn life() {
             while grids.len() <= g {
                 grids.push(step(grids.last().unwrap()));
             }
-            for y in 0..H {
-                for x in 0..W {
+            for (y, row) in grids[g].iter().enumerate() {
+                for (x, &want) in row.iter().enumerate() {
                     let alive = shade(gb, x * 8 + 3, (y + 1) * 8 + 3) == 3;
-                    assert_eq!(
-                        alive, grids[g][y][x],
-                        "{opt:?}: generation {g}, cell {x},{y}"
-                    );
+                    assert_eq!(alive, want, "{opt:?}: generation {g}, cell {x},{y}");
                 }
             }
             shown = Some(g);
@@ -238,6 +235,79 @@ fn life() {
             }
         }
         panic!("{opt:?}: only reached generation {shown:?}");
+    });
+}
+
+#[test]
+fn snake() {
+    /// Tile cells whose center has shade `s`.
+    fn cells(gb: &Gameboy, s: u8) -> Vec<(usize, usize)> {
+        (0..18)
+            .flat_map(|y| (0..20).map(move |x| (x, y)))
+            .filter(|&(x, y)| shade(gb, x * 8 + 3, y * 8 + 3) == s)
+            .collect()
+    }
+    play("snake.spk", |gb, opt| {
+        // The game is ready once the food is out.
+        for _ in 0..600 {
+            if cells(gb, 1).len() == 1 {
+                break;
+            }
+            gb.run_frame();
+        }
+        assert_eq!(cells(gb, 1).len(), 1, "{opt:?}: one piece of food");
+        assert_eq!(
+            cells(gb, 3),
+            [(4, 9)],
+            "{opt:?}: the head starts in the middle"
+        );
+        assert_eq!(cells(gb, 2), [(2, 9), (3, 9)], "{opt:?}: two body segments");
+        let mut moved = 0;
+        while cells(gb, 3) == [(4, 9)] {
+            gb.run_frame();
+            moved += 1;
+            assert!(moved <= 9, "{opt:?}: moves every 8 frames");
+        }
+        assert_eq!(cells(gb, 3), [(5, 9)], "{opt:?}: moving right");
+        assert_eq!(cells(gb, 2), [(3, 9), (4, 9)], "{opt:?}: the tail follows");
+
+        // Steer straight at the food: across, then down or up.
+        let mut eaten = 0;
+        let mut food = Some(cells(gb, 1)[0]);
+        for _ in 0..3000 {
+            let heads = cells(gb, 3);
+            let foods = cells(gb, 1);
+            assert!(
+                heads.len() <= 1 && foods.len() <= 1,
+                "{opt:?}: {heads:?} {foods:?}"
+            );
+            if let (&[head], Some(f)) = (&heads[..], food)
+                && head == f
+            {
+                eaten += 1;
+                food = None;
+            }
+            if food.is_none() && foods.len() == 1 {
+                food = Some(foods[0]);
+                assert_eq!(cells(gb, 2).len(), 2 + eaten, "{opt:?}: grew");
+                if eaten == 5 {
+                    return;
+                }
+            }
+            if let (&[head], Some(f)) = (&heads[..], food) {
+                gb.set_buttons(if f.0 > head.0 {
+                    button::RIGHT
+                } else if f.0 < head.0 {
+                    button::LEFT
+                } else if f.1 > head.1 {
+                    button::DOWN
+                } else {
+                    button::UP
+                });
+            }
+            gb.run_frame();
+        }
+        panic!("{opt:?}: only ate {eaten}");
     });
 }
 

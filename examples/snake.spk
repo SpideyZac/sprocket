@@ -1,0 +1,144 @@
+// Snake. Steer with the d-pad, eat the dots, and don't run into yourself. The edges wrap around.
+
+import "gb.spk";
+
+enum Dir { Up, Down, Left, Right }
+
+struct Point { u8 x; u8 y; }
+
+const u8 W = 20;
+const u8 H = 18;
+// The body is a ring buffer of positions; `head` indexes the newest.
+const u8 RING = 64;
+const u8 MAX_LEN = 60;
+// Frames between moves.
+const u8 SPEED = 8;
+
+// Tiles: 0 empty, 1 body, 2 food, 3 head.
+const u8 BODY[8] = {0x00, 0x7E, 0x7E, 0x7E, 0x7E, 0x7E, 0x7E, 0x00};
+const u8 FOOD[8] = {0x00, 0x18, 0x3C, 0x7E, 0x7E, 0x3C, 0x18, 0x00};
+
+Point body[64];
+u8 head = 0;
+u8 len = 0;
+Dir dir = Dir.Right;
+Point food = {0, 0};
+u16 seed = 0xACE1;
+
+u8 random() {
+    seed ^= seed << 7;
+    seed ^= seed >> 9;
+    seed ^= seed << 8;
+    return (u8)seed;
+}
+
+void set(Point p, u8 t) {
+    vram_put(&MAP[p.y][p.x], t);
+}
+
+// Whether a body segment covers `p`.
+bool occupied(Point p) {
+    for (u8 i = 0; i < len; i++) {
+        Point s = body[(head - i) & (RING - 1)];
+        if (s.x == p.x && s.y == p.y) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void place_food() {
+    food = {random() % W, random() % H};
+    while (occupied(food)) {
+        food = {random() % W, random() % H};
+    }
+    set(food, 2);
+}
+
+Point ahead(Point p, Dir d) {
+    switch (d) {
+        case Dir.Up: p.y = p.y == 0 ? H - 1 : p.y - 1;
+        case Dir.Down: p.y = p.y == H - 1 ? 0 : p.y + 1;
+        case Dir.Left: p.x = p.x == 0 ? W - 1 : p.x - 1;
+        case Dir.Right: p.x = p.x == W - 1 ? 0 : p.x + 1;
+    }
+    return p;
+}
+
+bool opposite(Dir a, Dir b) {
+    switch (a) {
+        case Dir.Up: return b == Dir.Down;
+        case Dir.Down: return b == Dir.Up;
+        case Dir.Left: return b == Dir.Right;
+        case Dir.Right: return b == Dir.Left;
+    }
+}
+
+// Starts a new game with a short snake in the middle, heading right.
+void reset() {
+    lcd_off();
+    clear_screen(0);
+    len = 3;
+    head = 2;
+    dir = Dir.Right;
+    for (u8 i = 0; i < 3; i++) {
+        body[i] = {2 + i, 9};
+        MAP[9][2 + i] = 1;
+    }
+    MAP[9][4] = 3;
+    LCDC = { .lcd_on = true, .bg_on = true, .tiles_lo = true };
+    place_food();
+}
+
+// Moves one step. Returns false when the snake runs into itself.
+bool step(Dir d) {
+    Point next = ahead(body[head], d);
+    bool grow = next.x == food.x && next.y == food.y && len < MAX_LEN;
+    if (!grow) {
+        set(body[(head - (len - 1)) & (RING - 1)], 0);
+        len--;
+    }
+    if (occupied(next)) {
+        return false;
+    }
+    set(body[head], 1);
+    head = (head + 1) & (RING - 1);
+    body[head] = next;
+    len++;
+    set(next, 3);
+    if (next.x == food.x && next.y == food.y) {
+        place_food();
+    }
+    return true;
+}
+
+void main() {
+    lcd_off();
+    put_glyph(1, BODY, Shade.Dark);
+    put_glyph(2, FOOD, Shade.Light);
+    put_glyph(3, BODY, Shade.Black);
+    BGP = { .c0 = Shade.White, .c1 = Shade.Light, .c2 = Shade.Dark, .c3 = Shade.Black };
+    reset();
+    Dir want = dir;
+    u8 timer = 0;
+    while (true) {
+        wait_vblank();
+        u8 pad = read_pad();
+        if ((pad & UP) != 0) { want = Dir.Up; }
+        if ((pad & DOWN) != 0) { want = Dir.Down; }
+        if ((pad & LEFT) != 0) { want = Dir.Left; }
+        if ((pad & RIGHT) != 0) { want = Dir.Right; }
+        // Stir the generator with player timing.
+        random();
+        timer++;
+        if (timer == SPEED) {
+            timer = 0;
+            if (!opposite(want, dir)) {
+                dir = want;
+            }
+            if (!step(dir)) {
+                reset();
+            }
+        }
+    }
+}
