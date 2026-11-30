@@ -2,7 +2,7 @@
 // the top row. Each generation is drawn into the hidden background map while the LCD shows the
 // other one, and the maps swap at vblank.
 
-import "gb.spk";
+import "std/gb.spk";
 
 const u8 W = 20;
 const u8 H = 17;

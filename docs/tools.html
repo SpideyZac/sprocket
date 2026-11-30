@@ -58,8 +58,8 @@
 
 <h2>Hardware tips</h2>
 <ul>
-  <li>The LCD can only be turned off during vertical blanking, and VRAM is only fully free while it is off. <code>examples/gb.spk</code> has <code>lcd_off()</code> and <code>wait_vblank()</code>.</li>
-  <li>While the LCD is on, the CPU cannot reach VRAM while a line is being drawn: reads give <code>0xFF</code> and writes are lost. <code>vram_put()</code> in <code>examples/gb.spk</code> retries until the write sticks.</li>
+  <li>The LCD can only be turned off during vertical blanking, and VRAM is only fully free while it is off. <code>std/gb.spk</code> has <code>lcd_off()</code> and <code>wait_vblank()</code>.</li>
+  <li>While the LCD is on, the CPU cannot reach VRAM while a line is being drawn: reads give <code>0xFF</code> and writes are lost. <code>vram_put()</code> in <code>std/gb.spk</code> retries until the write sticks.</li>
   <li>The screen's top left corner is at object coordinates <code>x = 8, y = 16</code>.</li>
 </ul>
 

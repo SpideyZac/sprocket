@@ -241,7 +241,7 @@ u8 helper() { return 1; }   // private to player.spk
 // main.spk
 import "player.spk";
 void main() { Player p = player_new(); }</code></pre>
-<p>Each file is a module. <code>import</code> paths are relative to the importing file, and bring in only the <code>public</code> items of that file. A file's own items shadow imported ones; a name defined by two imported files is an error only where it is used.</p>
+<p>Each file is a module. <code>import</code> paths are relative to the importing file, and bring in only the <code>public</code> items of that file. Paths starting <code>std/</code> name the standard library built into <code>sprk</code>, such as <code>import "std/gb.spk";</code> for the hardware registers. A file's own items shadow imported ones; a name defined by two imported files is an error only where it is used.</p>
 
 <h2>For C programmers</h2>
 <table>

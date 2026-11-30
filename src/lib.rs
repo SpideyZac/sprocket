@@ -17,6 +17,7 @@ pub mod png;
 pub mod regalloc;
 pub mod sema;
 pub mod sm83;
+pub mod stdlib;
 pub mod syntax;
 pub mod xml;
 pub mod zlib;

@@ -1,6 +1,6 @@
 // Snake. Steer with the d-pad, eat the dots, and don't run into yourself. The edges wrap around.
 
-import "gb.spk";
+import "std/gb.spk";
 
 enum Dir { Up, Down, Left, Right }
 

@@ -1,7 +1,7 @@
 // A ball bounces around the screen as a hardware object, moving with fixed-point velocity and
 // falling under gravity. Press A to kick it back up.
 
-import "gb.spk";
+import "std/gb.spk";
 
 const u8 BALL[8] = {0x3C, 0x7E, 0xFF, 0xFF, 0xFF, 0xFF, 0x7E, 0x3C};
 const u8 SHINE[8] = {0x00, 0x18, 0x30, 0x20, 0x00, 0x00, 0x00, 0x00};

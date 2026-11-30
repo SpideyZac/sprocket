@@ -18,6 +18,8 @@ pub struct SourceFile {
     /// The contents of each file an asset call such as `tiles("hero.png")` names, by the path as
     /// written, or why it could not be read.
     pub assets: HashMap<String, Result<Vec<u8>, String>>,
+    /// Part of the built-in standard library.
+    pub std: bool,
 }
 
 /// A diagnostic in one of the loaded files.
@@ -54,16 +56,30 @@ pub fn load(
             .unwrap_or(Path::new(""))
             .to_path_buf();
         for (rel, span) in wanted {
-            let path = normalize(&dir.join(&rel));
-            let key = file_key(&path);
+            // `std/...` names the built-in standard library, whose files import each other.
+            let std = files[i].std || rel.starts_with("std/");
+            let path = if rel.starts_with("std/") && !files[i].std {
+                normalize(Path::new(&rel))
+            } else {
+                normalize(&dir.join(&rel))
+            };
+            let key = if std {
+                Path::new("<std>").join(&path)
+            } else {
+                file_key(&path)
+            };
             let index = match keys.iter().position(|k| *k == key) {
                 Some(j) if j == i => {
                     diags.push((i, Diagnostic::error("a file cannot import itself", span)));
                     None
                 }
                 Some(j) => Some(j),
-                None => match read(&path).and_then(text) {
-                    Ok(src) => Some(add(&mut files, &mut keys, &mut diags, path, src)),
+                None => match if std { read_std(&path) } else { read(&path) }.and_then(text) {
+                    Ok(src) => {
+                        let j = add(&mut files, &mut keys, &mut diags, path, src);
+                        files[j].std = std;
+                        Some(j)
+                    }
                     Err(err) => {
                         let msg = format!("cannot read `{rel}`: {err}");
                         diags.push((i, Diagnostic::error(msg, span)));
@@ -95,8 +111,26 @@ fn add(
         module,
         imports: Vec::new(),
         assets: HashMap::new(),
+        std: false,
     });
     index
+}
+
+/// A standard library file, by its path such as `std/gb.spk`.
+fn read_std(path: &Path) -> io::Result<Vec<u8>> {
+    let mut parts = path.components().map(|c| c.as_os_str().to_string_lossy());
+    let name = match parts.next() {
+        Some(first) if first == "std" => parts.collect::<Vec<_>>().join("/"),
+        _ => String::new(),
+    };
+    crate::stdlib::file(&name)
+        .map(<[u8]>::to_vec)
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                "the standard library has no such file",
+            )
+        })
 }
 
 /// Source files must be UTF-8.
@@ -106,6 +140,7 @@ fn text(bytes: Vec<u8>) -> io::Result<String> {
 }
 
 fn read_assets(file: &mut SourceFile, read: &mut impl FnMut(&Path) -> io::Result<Vec<u8>>) {
+    let std = file.std;
     let dir = file.path.parent().unwrap_or(Path::new("")).to_path_buf();
     let mut paths = Vec::new();
     walk_exprs(&file.module, &mut |e| {
@@ -115,7 +150,9 @@ fn read_assets(file: &mut SourceFile, read: &mut impl FnMut(&Path) -> io::Result
     });
     for path in paths {
         if let std::collections::hash_map::Entry::Vacant(slot) = file.assets.entry(path) {
-            let data = read(&normalize(&dir.join(slot.key()))).map_err(|e| e.to_string());
+            let path = normalize(&dir.join(slot.key()));
+            let data = if std { read_std(&path) } else { read(&path) };
+            let data = data.map_err(|e| e.to_string());
             slot.insert(data);
         }
     }
@@ -187,6 +224,29 @@ mod tests {
         assert_eq!(files[0].imports, [None, None]);
         assert_eq!(diags[0].1.message, "cannot read `nope.spk`: not found");
         assert_eq!(diags[1].1.message, "a file cannot import itself");
+    }
+
+    #[test]
+    fn std_imports_come_from_the_built_in_library() {
+        let (files, diags) = load_mem(&[
+            (
+                "game/main.spk",
+                "import \"std/gb.spk\"; import \"std/nope.spk\"; import \"std/../x.spk\";",
+            ),
+            ("game/std/gb.spk", "this file on disk is not the library"),
+        ]);
+        assert_eq!(files.len(), 2);
+        assert!(files[1].std);
+        assert_eq!(files[1].path, Path::new("std/gb.spk"));
+        assert_eq!(files[0].imports, [Some(1), None, None]);
+        let msgs: Vec<&str> = diags.iter().map(|(_, d)| d.message.as_str()).collect();
+        assert_eq!(
+            msgs,
+            [
+                "cannot read `std/nope.spk`: the standard library has no such file",
+                "cannot read `std/../x.spk`: the standard library has no such file",
+            ]
+        );
     }
 
     #[test]

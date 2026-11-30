@@ -37,8 +37,8 @@ cargo build --release
 <p>Windows, macOS, and Linux are supported. On Linux, <code>sprk run</code> needs an X11 display (XWayland works).</p>
 
 <h2>Hello, world</h2>
-<p>A program is one or more <code>.spk</code> files. This one writes "HI" to the background map using the helpers in <code>examples/gb.spk</code>; <a href="https://github.com/SpideyZac/sprocket/blob/master/examples/hello.spk"><code>examples/hello.spk</code></a> does the same from scratch.</p>
-<pre><code class="program">import "gb.spk";
+<p>A program is one or more <code>.spk</code> files. This one writes "HI" to the background map using the standard library's hardware module <code>std/gb.spk</code>; <a href="https://github.com/SpideyZac/sprocket/blob/master/examples/hello.spk"><code>examples/hello.spk</code></a> does the same from scratch.</p>
+<pre><code class="program">import "std/gb.spk";
 
 const u8 H[8] = {0x66, 0x66, 0x66, 0x7E, 0x66, 0x66, 0x66, 0x00};
 const u8 I[8] = {0x3C, 0x18, 0x18, 0x18, 0x18, 0x18, 0x3C, 0x00};
@@ -53,7 +53,7 @@ void main() {
     BGP = { .c0 = Shade.White, .c1 = Shade.Light, .c2 = Shade.Dark, .c3 = Shade.Black };
     LCDC = { .lcd_on = true, .bg_on = true, .tiles_lo = true };
 }</code></pre>
-<p>Save it next to <code>examples/gb.spk</code> and run it:</p>
+<p>Save it as <code>hi.spk</code> and run it:</p>
 <pre><code>sprk run hi.spk          # compile and play in a window
 sprk build hi.spk -O1    # write hi.gb for any emulator or a flash cartridge</code></pre>
 
@@ -61,7 +61,6 @@ sprk build hi.spk -O1    # write hi.gb for any emulator or a flash cartridge</co
 <table>
   <tr><th>File</th><th>Shows</th></tr>
   <tr><td><code>hello.spk</code></td><td>Tiles, the background map, palettes, <code>bits</code> registers.</td></tr>
-  <tr><td><code>gb.spk</code></td><td>A module of hardware registers and helpers the others import: vblank waits, the joypad, safe VRAM writes.</td></tr>
   <tr><td><code>bounce.spk</code></td><td>A sprite with fixed-point physics; press A to kick the ball.</td></tr>
   <tr><td><code>life.spk</code></td><td>Conway's Game of Life with double-buffered background maps and a decimal counter.</td></tr>
   <tr><td><code>snake.spk</code></td><td>A complete game: enums, <code>switch</code>, structs, a ring buffer, and a random number generator.</td></tr>

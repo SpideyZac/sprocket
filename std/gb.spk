@@ -1,4 +1,4 @@
-// Hardware registers and helpers shared by the other examples: `import "gb.spk";`.
+// Hardware registers and helpers: `import "std/gb.spk";`.
 
 public enum Shade { White, Light, Dark, Black }
 

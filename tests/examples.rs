@@ -103,12 +103,10 @@ fn every_example_is_tested() {
     }
 }
 
-/// Every `<code class="program">` block on the documentation site compiles, with `gb.spk`
-/// importable beside it.
+/// Every `<code class="program">` block on the documentation site compiles.
 #[test]
 fn site_programs_compile() {
     let site = Path::new(env!("CARGO_MANIFEST_DIR")).join("docs");
-    let gb = std::fs::read_to_string(examples().join("gb.spk")).unwrap();
     let mut count = 0;
     for page in std::fs::read_dir(site).unwrap() {
         let path = page.unwrap().path();
@@ -119,7 +117,7 @@ fn site_programs_compile() {
                 .replace("&lt;", "<")
                 .replace("&gt;", ">")
                 .replace("&amp;", "&");
-            let (files, diags) = load::load_mem(&[("main.spk", &src), ("gb.spk", &gb)]);
+            let (files, diags) = load::load_mem(&[("main.spk", &src)]);
             assert!(diags.is_empty(), "{}:\n{src}\n{diags:#?}", path.display());
             let (program, diags) = sema::check(&files);
             let msgs: Vec<_> = diags.iter().map(|(_, d)| &d.message).collect();
