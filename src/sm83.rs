@@ -163,7 +163,7 @@ fn cc(c: Cond) -> u8 {
 
 impl Op {
     /// Size in bytes.
-    pub fn len(&self) -> usize {
+    pub fn size(&self) -> usize {
         use Op::*;
         match self {
             Nop | Halt | Di | Ei | Ld(..) | LdA(_) | StA(_) | LdhAC | SthCA | LdSpHl | Push(_)
@@ -270,7 +270,7 @@ impl Op {
                 out.push(0xC7 | n);
             }
         }
-        debug_assert_eq!(out.len() - start, self.len(), "{self}");
+        debug_assert_eq!(out.len() - start, self.size(), "{self}");
     }
 }
 
@@ -532,7 +532,7 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
         let mut at = 0;
         for op in &ops {
-            let n = op.len();
+            let n = op.size();
             assert_eq!(actual.get(at..at + n), Some(&expected[at..at + n]), "{op}");
             at += n;
         }
