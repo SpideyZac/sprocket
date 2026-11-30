@@ -75,6 +75,8 @@ pub struct GlobalInfo {
     pub init: Option<Const>,
     /// The fixed hardware address from `at(addr)`. Every access to such a global is observable.
     pub addr: Option<u16>,
+    /// `oam_dma` copies from it, so it must start at a multiple of 256.
+    pub dma_source: bool,
 }
 
 #[derive(Debug)]
@@ -118,14 +120,16 @@ pub enum Res {
     Builtin(Builtin),
 }
 
-/// Functions built into the language: each is one CPU instruction. They take no arguments and
-/// return nothing. A program's own function with the same name hides one.
+/// Functions built into the language, for what only special instructions can do. They return
+/// nothing. A program's own function with the same name hides one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Builtin {
     /// Sleeps until an interrupt is requested, and runs its handler if interrupts are on.
     Halt,
     EnableInterrupts,
     DisableInterrupts,
+    /// `oam_dma(&shadow)`: copies 160 bytes from a global to OAM with the DMA unit.
+    OamDma,
 }
 
 impl Builtin {
@@ -134,6 +138,7 @@ impl Builtin {
             "halt" => Builtin::Halt,
             "enable_interrupts" => Builtin::EnableInterrupts,
             "disable_interrupts" => Builtin::DisableInterrupts,
+            "oam_dma" => Builtin::OamDma,
             _ => return None,
         })
     }
@@ -143,6 +148,7 @@ impl Builtin {
             Builtin::Halt => "halt",
             Builtin::EnableInterrupts => "enable_interrupts",
             Builtin::DisableInterrupts => "disable_interrupts",
+            Builtin::OamDma => "oam_dma",
         }
     }
 }
@@ -468,6 +474,8 @@ struct Checker<'a> {
     builtin_calls: Vec<Vec<(Builtin, Span)>>,
     /// Per function: the interrupt it handles.
     handles: Vec<Option<Interrupt>>,
+    /// Globals `oam_dma` copies from.
+    dma_sources: std::collections::HashSet<usize>,
     /// Converted assets by file and call position, so each converts once.
     assets: HashMap<(usize, usize), Val>,
     diags: Vec<FileDiagnostic>,
@@ -506,6 +514,7 @@ impl<'a> Checker<'a> {
             calls: Vec::new(),
             builtin_calls: Vec::new(),
             handles: Vec::new(),
+            dma_sources: Default::default(),
             assets: HashMap::new(),
             diags: Vec::new(),
         };
@@ -713,7 +722,7 @@ impl<'a> Checker<'a> {
                     continue;
                 }
                 for (b, span) in self.builtin_calls[f].clone() {
-                    if b == Builtin::Halt {
+                    if matches!(b, Builtin::Halt | Builtin::OamDma) {
                         continue;
                     }
                     let msg = format!("`{}` cannot run in interrupt handler `{handler}`", b.name());
@@ -819,6 +828,7 @@ impl<'a> Checker<'a> {
                     is_const: g.is_const,
                     init: g.value,
                     addr: g.addr,
+                    dma_source: self.dma_sources.contains(&id),
                 }
             })
             .collect();
@@ -2656,7 +2666,9 @@ impl<'a> Checker<'a> {
     }
 
     fn builtin_call(&mut self, b: Builtin, args: &[Expr], span: Span) -> Val {
-        if !args.is_empty() {
+        if b == Builtin::OamDma {
+            self.oam_dma_source(args, &span);
+        } else if !args.is_empty() {
             let msg = format!("`{}` takes no arguments", b.name());
             self.error(msg, span.clone());
             for arg in args {
@@ -2667,6 +2679,41 @@ impl<'a> Checker<'a> {
         let mut v = Val::temp(Ty::Void, None, span);
         v.res = Some(Res::Builtin(b));
         v
+    }
+
+    /// Checks `oam_dma`'s argument: the address of a whole global in work RAM of at least the
+    /// 160 bytes OAM holds.
+    fn oam_dma_source(&mut self, args: &[Expr], span: &Span) {
+        let usage = "`oam_dma` takes the address of a global, as in `oam_dma(&shadow)`";
+        let [arg] = args else {
+            self.error(usage, span.clone());
+            for arg in args {
+                self.check_expr(arg, None);
+            }
+            return;
+        };
+        let v = self.check_expr(arg, None);
+        if v.ty == Ty::Error {
+            return;
+        }
+        let Some(Const::Addr { global, offset: 0 }) = v.value else {
+            self.error(usage, arg.span.clone());
+            return;
+        };
+        let g = self.global(global);
+        let name = self.global_decls[global].name.name.clone();
+        if g.addr.is_some() {
+            let msg = format!("`{name}` is hardware memory; `oam_dma` copies from work RAM");
+            self.error(msg, arg.span.clone());
+            return;
+        }
+        let size = self.size_of(&g.ty, &mut Vec::new());
+        if size < 160 {
+            let msg = format!("`{name}` is {size} bytes; `oam_dma` copies 160");
+            self.error(msg, arg.span.clone());
+            return;
+        }
+        self.dma_sources.insert(global);
     }
 
     fn index(&mut self, base: &Expr, index: &Expr, span: Span) -> Val {
@@ -3936,6 +3983,23 @@ mod tests {
             "`disable_interrupts` cannot run in interrupt handler `f`",
         );
         fails("void main() { halt(1); }", "`halt` takes no arguments");
+        ok(
+            "struct Obj { u8 y; u8 x; u8 t; u8 f; } Obj s[40]; u8 big[200];
+            interrupt(vblank) void v() { oam_dma(&s); } void main() { oam_dma(&big); }",
+        );
+        let dma = "`oam_dma` takes the address of a global, as in `oam_dma(&shadow)`";
+        fails("u8 b[160]; void main() { oam_dma(); }", dma);
+        fails("u8 b[160]; void main() { oam_dma(b); }", dma);
+        fails("u8 b[161]; void main() { oam_dma(&b[1]); }", dma);
+        fails("void main() { u8 b[160] = {}; oam_dma(&b); }", dma);
+        fails(
+            "u8 b[159]; void main() { oam_dma(&b); }",
+            "`b` is 159 bytes; `oam_dma` copies 160",
+        );
+        fails(
+            "u8 V[160] at(0x8000); void main() { oam_dma(&V); }",
+            "`V` is hardware memory; `oam_dma` copies from work RAM",
+        );
         fails(
             "void main() { u8 x = halt(); }",
             "expected `u8`, found `void`",

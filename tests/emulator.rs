@@ -678,6 +678,80 @@ fn interrupts_preserve_registers_and_scratch() {
     }
 }
 
+const OBJS: &str = "struct Obj { u8 y; u8 x; u8 tile; u8 flags; }
+    Obj shadow[40];
+    void fill_shadow(u8 seed) {
+        for (u8 i = 0; i < 40; i++) {
+            shadow[i] = {i + seed, i * 2, i + 1, i & 0xF0};
+        }
+    }";
+
+#[test]
+fn oam_dma() {
+    // From `main` with interrupts off, then from a handler taken at `halt`.
+    let dump = check(&format!(
+        "{INTS}
+        {OBJS}
+        u8 pad;
+        u8 frames;
+        interrupt(vblank) void tick() {{ frames++; shadow[39].y = 39 + frames; oam_dma(&shadow); }}
+        u8 main() {{
+            fill_shadow(100);
+            oam_dma(&shadow);
+            IF = {{}};
+            IE = {{ .vblank = true }};
+            enable_interrupts();
+            while (frames < 3) {{ halt(); }}
+            disable_interrupts();
+            return frames;
+        }}"
+    ));
+    assert_eq!(dump.result, 3);
+    assert_eq!(dump.byte(0xFE00 + 4 * 39), 39 + 3);
+}
+
+/// `oam_dma` from `main` while interrupts keep arriving: the CPU cannot run interrupt code during
+/// the copy, so the copy must hold them off.
+#[test]
+fn oam_dma_with_interrupts_on() {
+    let module = compile(&format!(
+        "{INTS}
+        {OBJS}
+        u8 TMA at(0xFF06);
+        u8 TAC at(0xFF07);
+        u16 ticks;
+        interrupt(timer) void tick() {{ ticks++; }}
+        u16 main() {{
+            TMA = 0;
+            TAC = 5;
+            IF = {{}};
+            IE = {{ .timer = true }};
+            enable_interrupts();
+            for (u16 k = 0; k < 500; k++) {{
+                fill_shadow((u8)k);
+                oam_dma(&shadow);
+            }}
+            disable_interrupts();
+            return ticks;
+        }}"
+    ));
+    for ((opt, emu), _, dump) in run_everywhere(&module) {
+        assert!(!dump.trapped, "{opt:?} {emu:?}");
+        assert!(
+            dump.result > 1000,
+            "{opt:?} {emu:?}: {} interrupts",
+            dump.result
+        );
+        for i in 0..40u16 {
+            let at = 0xFE00 + 4 * i;
+            let y = (i + 499) as u8;
+            let want = [y, (i * 2) as u8, (i + 1) as u8, (i & 0xF0) as u8];
+            let got: Vec<u8> = (0..4).map(|k| dump.byte(at + k)).collect();
+            assert_eq!(got, want, "{opt:?} {emu:?}: object {i}");
+        }
+    }
+}
+
 #[test]
 fn slices() {
     let dump = check(

@@ -55,6 +55,12 @@ const SGN: u8 = 0x8D;
 const SCRATCH: u8 = ACC;
 const SCRATCH_LEN: u16 = (SGN + 2 - ACC) as u16;
 const EXIT: u8 = 0x90;
+/// High RAM for `oam_dma`: the routine that starts the copy and waits it out (the CPU can only
+/// reach high RAM meanwhile), then a copy of whether interrupts are on, kept outside handlers.
+const DMA_ROUTINE: u8 = 0x93;
+const IME_SHADOW: u8 = 0x9B;
+/// `ldh [$46], a; ld a, 40; .wait: dec a; jr nz, .wait; ret`: 160 machine cycles.
+const DMA_CODE: [u8; 8] = [0xE0, 0x46, 0x3E, 0x28, 0x3D, 0x20, 0xFD, 0xC9];
 /// Where the CPU jumps for each interrupt, in the order of [`ir::Interrupt::ALL`].
 const VECTORS: u16 = 0x40;
 
@@ -133,6 +139,10 @@ struct Gen<'m> {
     vectors: [Option<Label>; 5],
     /// A handler saves the runtime routines' high RAM scratch while it runs.
     saves_scratch: bool,
+    /// Per function: it runs inside an interrupt handler, where interrupts are off.
+    in_handler: Vec<bool>,
+    /// The program uses `oam_dma`, so the DMA routine and the interrupt shadow exist.
+    uses_dma: bool,
 }
 
 /// Where a register lives, with frame offsets resolved to addresses.
@@ -249,20 +259,29 @@ pub fn compile(m: &ir::Module, opts: &Options) -> Result<Rom, String> {
         exit: label(),
     };
     let fn_labels: Vec<Label> = m.fns.iter().map(|_| label()).collect();
-    let mut global_at = Vec::new();
-    let mut ram = u32::from(WRAM);
-    let mut image = Vec::new();
-    for g in &m.globals {
-        global_at.push(match (g.addr, g.readonly) {
+    let mut global_at: Vec<Word> = m
+        .globals
+        .iter()
+        .map(|g| match (g.addr, g.readonly) {
             (Some(addr), _) => Word::Abs(addr),
             (None, true) => Word::Label(label(), 0),
-            (None, false) => {
-                image.push(GlobalId(global_at.len()));
-                let at = ram;
+            (None, false) => Word::Abs(0),
+        })
+        .collect();
+    // Work RAM globals, in address order. DMA sources come first, each at a multiple of 256.
+    let mut ram = u32::from(WRAM);
+    let mut image = Vec::new();
+    for aligned in [true, false] {
+        for (i, g) in m.globals.iter().enumerate() {
+            if g.addr.is_none() && !g.readonly && g.dma_source == aligned {
+                if aligned {
+                    ram = ram.next_multiple_of(256);
+                }
+                image.push((GlobalId(i), ram));
+                global_at[i] = Word::Abs(ram as u16);
                 ram += u32::from(g.size);
-                Word::Abs(at as u16)
             }
-        });
+        }
     }
     let globals_end = ram;
     let live = match opts.opt {
@@ -328,6 +347,19 @@ pub fn compile(m: &ir::Module, opts: &Options) -> Result<Rom, String> {
             frames_end = frames_end.max(at);
         }
     }
+    let mut in_handler = vec![false; m.fns.len()];
+    for (f, func) in m.fns.iter().enumerate() {
+        if func.interrupt.is_some() {
+            for (g, r) in m.reach(f).into_iter().enumerate() {
+                in_handler[g] |= r;
+            }
+        }
+    }
+    let uses_dma = m
+        .fns
+        .iter()
+        .flat_map(|f| f.blocks.iter().flat_map(|b| &b.insts))
+        .any(|i| matches!(i, Inst::OamDma(_)));
     let mut g = Gen {
         m,
         items: Vec::new(),
@@ -342,6 +374,8 @@ pub fn compile(m: &ir::Module, opts: &Options) -> Result<Rom, String> {
         optimize: opts.opt == OptLevel::O1,
         vectors: [None; 5],
         saves_scratch: false,
+        in_handler,
+        uses_dma,
     };
     let image_label = g.label();
     g.startup(main, image_label, globals_end - u32::from(WRAM), opts);
@@ -358,13 +392,14 @@ pub fn compile(m: &ir::Module, opts: &Options) -> Result<Rom, String> {
         }
     }
     g.items.push(Item::Label(image_label));
-    for id in image {
-        g.data(
-            m.globals[id.0]
-                .init
-                .as_ref()
-                .expect("RAM globals start initialized"),
-        );
+    let mut at = u32::from(WRAM);
+    for (id, addr) in image {
+        if addr > at {
+            g.items.push(Item::Bytes(vec![0; (addr - at) as usize]));
+        }
+        let global = &m.globals[id.0];
+        g.data(global.init.as_ref().expect("RAM globals start initialized"));
+        at = addr + u32::from(global.size);
     }
     if g.optimize {
         g.items = crate::peephole::run(std::mem::take(&mut g.items));
@@ -546,6 +581,15 @@ impl Gen<'_> {
                 Op::Call(None, Word::Label(self.rt.memcpy, 0)),
             ]);
         }
+        let dma_code = self.label();
+        if self.uses_dma {
+            self.ops([
+                Op::Ld16(R16::Hl, Word::Label(dma_code, 0)),
+                Op::Ld16(R16::De, Word::Abs(0xFF00 | u16::from(DMA_ROUTINE))),
+            ]);
+            self.call_memcpy(DMA_CODE.len() as u16);
+            self.ops([Op::Arith(Alu::Xor, R8::A), Op::SthA(IME_SHADOW)]);
+        }
         self.op(Op::Call(None, Word::Label(self.fn_labels[main.0], 0)));
         match self.m.fns[main.0].ret {
             Ret::Value(Width::W8) => self.ops([Op::Ld(R8::L, R8::A), Op::LdI(R8::H, 0)]),
@@ -570,6 +614,10 @@ impl Gen<'_> {
         let halt = self.label();
         self.at(halt);
         self.op(Op::Jp(None, Word::Label(halt, 0)));
+        if self.uses_dma {
+            self.at(dma_code);
+            self.items.push(Item::Bytes(DMA_CODE.to_vec()));
+        }
     }
 
     /// Saves the result (`HL`), the status (`B`), and memory to battery RAM, for [`Dump`].
@@ -1372,8 +1420,34 @@ impl Gen<'_> {
             // With interrupts off and one already requested, the CPU runs the byte after `halt`
             // twice; a `nop` there makes that harmless.
             Inst::Halt => self.ops([Op::Halt, Op::Nop]),
-            Inst::SetIme(true) => self.op(Op::Ei),
-            Inst::SetIme(false) => self.op(Op::Di),
+            Inst::SetIme(on) => {
+                if self.uses_dma {
+                    self.ops([Op::LdI(R8::A, u8::from(*on)), Op::SthA(IME_SHADOW)]);
+                }
+                self.op(if *on { Op::Ei } else { Op::Di });
+            }
+            Inst::OamDma(g) => {
+                let Word::Abs(at) = self.global_at[g.0] else {
+                    unreachable!("DMA sources are in work RAM")
+                };
+                let routine = Word::Abs(0xFF00 | u16::from(DMA_ROUTINE));
+                if self.in_handler[self.cur] {
+                    self.ops([Op::LdI(R8::A, (at >> 8) as u8), Op::Call(None, routine)]);
+                } else {
+                    // An interrupt during the copy would run code the CPU cannot reach.
+                    let done = self.label();
+                    self.ops([
+                        Op::Di,
+                        Op::LdI(R8::A, (at >> 8) as u8),
+                        Op::Call(None, routine),
+                        Op::LdhA(IME_SHADOW),
+                        Op::Arith(Alu::Or, R8::A),
+                    ]);
+                    self.jump(Some(Cond::Z), done);
+                    self.op(Op::Ei);
+                    self.at(done);
+                }
+            }
         }
     }
 

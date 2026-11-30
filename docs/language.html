@@ -189,6 +189,7 @@ void main() {
   <li><code>at</code> places globals in VRAM, cartridge RAM, OAM, IO registers, or IE. Only types where every bit pattern is valid can live there, without an initializer.</li>
   <li><code>bits</code> packs fields from bit 0 up into a <code>u8</code> or <code>u16</code>; the widths must add up exactly. Fields are <code>bool</code>, <code>u8</code>/<code>u16</code> with a width, or an enum with a variant for every value of its width. Mark fields <code>readonly</code> or <code>writeonly</code>; padding is named <code>_</code>.</li>
   <li><code>&amp;</code> of an <code>at</code> global is an <code>io T*</code>, and accesses through it are just as exact. A plain <code>T*</code> converts to <code>io T*</code>, never back.</li>
+  <li><code>oam_dma(&amp;shadow)</code> copies 160 bytes from a global into OAM with the DMA unit, in about 160 machine cycles, as sprites need each frame. The global starts at a multiple of 256. Outside interrupt handlers, interrupts wait until the copy is done.</li>
 </ul>
 
 <h2>Assets</h2>

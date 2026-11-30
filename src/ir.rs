@@ -203,6 +203,8 @@ pub enum Inst {
     Halt,
     /// Turns interrupts on or off.
     SetIme(bool),
+    /// Copies 160 bytes from the start of a global to OAM.
+    OamDma(GlobalId),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -331,7 +333,7 @@ impl Inst {
                 addr(src, &mut out);
             }
             Inst::MemSet { dst, .. } => addr(dst, &mut out),
-            Inst::Halt | Inst::SetIme(_) => {}
+            Inst::Halt | Inst::SetIme(_) | Inst::OamDma(_) => {}
             Inst::Call { args, dst, .. } => {
                 for arg in args {
                     match arg {
@@ -367,7 +369,8 @@ impl Inst {
             | Inst::MemCopy { .. }
             | Inst::MemSet { .. }
             | Inst::Halt
-            | Inst::SetIme(_) => Vec::new(),
+            | Inst::SetIme(_)
+            | Inst::OamDma(_) => Vec::new(),
         }
     }
 
@@ -380,7 +383,8 @@ impl Inst {
             | Inst::MemSet { .. }
             | Inst::Call { .. }
             | Inst::Halt
-            | Inst::SetIme(_) => true,
+            | Inst::SetIme(_)
+            | Inst::OamDma(_) => true,
             _ => false,
         }
     }
@@ -555,6 +559,8 @@ pub struct Global {
     /// The hardware address from `at`. Accesses to these globals are volatile.
     pub addr: Option<u16>,
     pub readonly: bool,
+    /// `oam_dma` copies from it, so it starts at a multiple of 256.
+    pub dma_source: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -841,6 +847,10 @@ impl Verifier<'_> {
             }
             Inst::MemSet { dst, .. } => self.addr(dst),
             Inst::Halt | Inst::SetIme(_) => Ok(()),
+            Inst::OamDma(g) => match self.m.globals.get(g.0) {
+                Some(global) if global.dma_source => Ok(()),
+                _ => Err(format!("oam_dma from g{}, which is not a DMA source", g.0)),
+            },
             Inst::Call { func, args, dst } => {
                 let callee = self
                     .m
@@ -995,6 +1005,7 @@ impl fmt::Display for Inst {
             }
             Inst::Halt => write!(f, "halt"),
             Inst::SetIme(on) => write!(f, "{}", if *on { "ei" } else { "di" }),
+            Inst::OamDma(g) => write!(f, "oam_dma g{}", g.0),
         }
     }
 }

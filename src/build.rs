@@ -40,6 +40,7 @@ pub fn build(files: &[SourceFile], program: &Program) -> Module {
             init,
             addr: g.addr,
             readonly: g.is_const,
+            dma_source: g.dma_source,
         });
     }
     let fns = decls
@@ -137,6 +138,7 @@ impl Builder<'_> {
             init: Some(data.clone()),
             addr: None,
             readonly: true,
+            dma_source: false,
         });
         self.rom.insert(data, g);
         g
@@ -577,12 +579,19 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                 }
             }
             StmtKind::Expr(e) => match (&e.kind, self.info(e).res) {
-                (ExprKind::Call(..), Some(Res::Builtin(b))) => {
-                    self.emit(match b {
+                (ExprKind::Call(_, args), Some(Res::Builtin(b))) => {
+                    let inst = match b {
                         Builtin::Halt => Inst::Halt,
                         Builtin::EnableInterrupts => Inst::SetIme(true),
                         Builtin::DisableInterrupts => Inst::SetIme(false),
-                    });
+                        Builtin::OamDma => {
+                            let Some(Const::Addr { global, .. }) = self.info(&args[0]).value else {
+                                unreachable!("sema checked the source")
+                            };
+                            Inst::OamDma(GlobalId(global))
+                        }
+                    };
+                    self.emit(inst);
                 }
                 (ExprKind::Call(_, args), _) => {
                     self.call(e, args, None);

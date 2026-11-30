@@ -46,6 +46,7 @@ Sprocket: a C-style language and Rust toolchain (`sprk`) that compiles to origin
 - Nesting deeper than 128 levels (statements, expressions, operator chains, types) is an error, so no input can overflow the compiler's stack.
 - An untyped literal whose value is not constant (`c ? 1 : 2`, `1 << n`) takes the expected type, or is an error without one.
 - `= {}` zero-fills an array or struct (not one containing pointers or enums without a 0 variant). Otherwise initializer lists give every element or field.
+- `oam_dma(&g)` (built-in): `g` a work-RAM global of at least 160 bytes, placed at a multiple of 256. Codegen copies an 8-byte routine to HRAM at startup; outside handlers it runs with `di` and restores interrupts from an HRAM shadow of IME kept by `enable_interrupts`/`disable_interrupts`.
 - `T name at(addr);` places a global in VRAM, cartridge RAM, OAM, IO or IE (not WRAM/HRAM). No initializer, not `const`, only types where every bit pattern is valid. Every access to it is observable: one access per source access, in order, never removed.
 - `&` of an `at` global (or a field or element of one) is an `io T*`. Accesses through `io` pointers are observable like `at` accesses. `T*` converts implicitly to `io T*`, never back, and only at the top level.
 - Pointers cannot outlive locals (`escape` pass): a function cannot return a pointer that may point to its own locals. Storing a pointer in a global or through a pointer requires one that points only to globals; pointers from parameters may point to a caller's locals.

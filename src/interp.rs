@@ -342,6 +342,13 @@ impl<'m, I: Io> Interp<'m, I> {
                         }
                     }
                     Inst::SetIme(on) => self.ime = *on,
+                    Inst::OamDma(g) => {
+                        let from = self.globals[g.0];
+                        for i in 0..160 {
+                            let b = self.read(from + i, false);
+                            self.write(0xFE00 + i, b, true);
+                        }
+                    }
                     Inst::Halt => {
                         if let Some(i) = self.io.halt()
                             && self.ime
