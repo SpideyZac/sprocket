@@ -30,5 +30,6 @@ pub mod sm83;
 pub mod song;
 pub mod stdlib;
 pub mod syntax;
+pub mod timing;
 pub mod xml;
 pub mod zlib;

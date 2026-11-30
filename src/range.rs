@@ -526,7 +526,7 @@ fn edges(f: &Function, block: &Block, state: &State) -> Vec<(BlockId, Option<Sta
     }
 }
 
-fn join(f: &Function, a: &State, b: &State) -> State {
+pub(crate) fn join(f: &Function, a: &State, b: &State) -> State {
     a.iter()
         .zip(b)
         .enumerate()

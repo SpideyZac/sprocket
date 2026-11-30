@@ -98,7 +98,10 @@ fn disasm_and_symbols() {
     assert!(ok, "{err}");
     assert!(out.starts_with("start:\n"), "{out}");
     assert!(out.contains("\nbump:\n    ; "), "{out}");
-    assert!(out.contains("game.spk:2: u8 bump(u8 v) { return v + 1; }"), "{out}");
+    assert!(
+        out.contains("game.spk:2: u8 bump(u8 v) { return v + 1; }"),
+        "{out}"
+    );
     assert!(out.contains("call $"), "{out}");
     let (ok, out, _) = sprk(&["disasm", src, "-O2"]);
     assert!(ok);

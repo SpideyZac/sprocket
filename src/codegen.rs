@@ -67,12 +67,17 @@ pub struct DebugMap {
     pub slots: Vec<Vec<u16>>,
     /// Named addresses: functions, runtime routines, and globals, in address order.
     pub symbols: Vec<(u16, String)>,
+    /// Loop headers with the most times their back edges can be taken per entry, in address
+    /// order.
+    pub loops: Vec<(u16, u32)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Code {
-    /// The startup code and the interrupt entries.
+    /// The startup code.
     Startup,
+    /// Where an interrupt enters: it saves registers and calls this function, the handler.
+    Entry(usize),
     /// Multiplication, division, shifts, copies, and the trap and exit routines.
     Runtime,
     Function(usize),
@@ -230,6 +235,8 @@ struct Gen<'m> {
     uses_dma: bool,
     /// Subroutines `-Oz` made of repeated code.
     outlined: Vec<Label>,
+    /// Headers of loops with a known bound, and the bound.
+    loop_heads: Vec<(Label, u32)>,
 }
 
 /// Where a register lives, with frame offsets resolved to addresses.
@@ -775,6 +782,7 @@ pub fn compile(m: &ir::Module, opts: &Options) -> Result<Rom, String> {
         in_handler,
         uses_dma,
         outlined: Vec::new(),
+        loop_heads: Vec::new(),
     };
     let image_label = g.label();
     let hram_label = g.label();
@@ -919,12 +927,12 @@ pub fn compile(m: &ir::Module, opts: &Options) -> Result<Rom, String> {
             .map(|f| (addrs[&g.fn_labels[f].0], Code::Function(f))),
     );
     starts.extend(g.outlined.iter().map(|l| (addrs[&l.0], Code::Shared)));
-    starts.extend(
-        g.vectors
-            .iter()
-            .flatten()
-            .map(|l| (addrs[&l.0], Code::Startup)),
-    );
+    for (v, int) in g.vectors.iter().zip(ir::Interrupt::ALL) {
+        if let Some(l) = v {
+            let f = m.fns.iter().position(|f| f.interrupt == Some(int));
+            starts.push((addrs[&l.0], Code::Entry(f.expect("a vector has a handler"))));
+        }
+    }
     starts.sort_by_key(|s| s.0);
     // Read-only data and then the RAM images follow the code.
     let code_end = g
@@ -942,7 +950,7 @@ pub fn compile(m: &ir::Module, opts: &Options) -> Result<Rom, String> {
         let end = starts.get(i + 1).map_or(code_end, |s| u32::from(s.0));
         let len = end - u32::from(at);
         match part {
-            Code::Startup => usage.startup += len,
+            Code::Startup | Code::Entry(_) => usage.startup += len,
             Code::Runtime => usage.runtime += len,
             Code::Function(f) => usage.code[f] = len,
             Code::Shared => usage.shared += len,
@@ -981,6 +989,13 @@ pub fn compile(m: &ir::Module, opts: &Options) -> Result<Rom, String> {
         }
     }
     symbols.sort();
+    let mut loops: Vec<(u16, u32)> = g
+        .loop_heads
+        .iter()
+        .map(|(l, n)| (addrs[&l.0], *n))
+        .collect();
+    loops.sort();
+    loops.dedup_by_key(|l| l.0);
     Ok(Rom {
         bytes,
         globals,
@@ -992,6 +1007,7 @@ pub fn compile(m: &ir::Module, opts: &Options) -> Result<Rom, String> {
             vregs,
             slots: g.slot_at,
             symbols,
+            loops,
         },
         listing,
     })
@@ -1047,9 +1063,7 @@ impl Gen<'_> {
     fn link(&self, opts: &Options, names: &HashMap<u32, String>) -> Result<Linked, String> {
         let (addrs, long) = self.layout();
         let mut lines = Vec::new();
-        let mut listing = opts
-            .listing
-            .then(|| vec![Listing::Label("start".into())]);
+        let mut listing = opts.listing.then(|| vec![Listing::Label("start".into())]);
         let resolve = |l: Label| addrs[&l.0];
         // An address operand as an address, followed by the name it has, if any.
         let show = |op: Op| match op.word() {
@@ -1893,6 +1907,9 @@ impl Gen<'_> {
             Vec::new()
         };
         let block_labels: Vec<Label> = func.blocks.iter().map(|_| self.label()).collect();
+        for (h, n) in crate::loops::bounds(func) {
+            self.loop_heads.push((block_labels[h], n));
+        }
         let entry = self.fn_labels[f];
         self.at(entry);
         let order = if self.optimize {
