@@ -7,7 +7,7 @@
 //! transparent pixel is an error, so no image loses information silently.
 
 use crate::png::{self, Image};
-use crate::{xml, zlib};
+use crate::{json, xml, zlib};
 
 /// One 8x8 tile in the hardware's format: per row, the low bits of its 8 pixels, then the high
 /// bits, leftmost pixel in bit 7.
@@ -337,6 +337,74 @@ fn gids(data: &xml::Element, part: &xml::Element) -> Result<Vec<u32>, String> {
     }
 }
 
+/// A named animation from an Aseprite sprite sheet's JSON data: per step of one cycle, the frame
+/// number and how many video frames it shows (at 59.73 per second, 1 to 255). Ping-pong
+/// animations list the way back too.
+pub fn animation(data: &[u8], tag: &str) -> Result<Vec<[u8; 2]>, String> {
+    let text = std::str::from_utf8(data).map_err(|_| "the sheet data is not UTF-8 text")?;
+    let root = json::parse(text)?;
+    let frames: Vec<&json::Value> = match root.get("frames") {
+        Some(json::Value::Array(items)) => items.iter().collect(),
+        Some(json::Value::Object(fields)) => fields.iter().map(|(_, v)| v).collect(),
+        _ => return Err("not Aseprite sprite sheet data: there is no `frames` list".into()),
+    };
+    let tags = match root.get("meta").and_then(|m| m.get("frameTags")) {
+        Some(json::Value::Array(tags)) => tags.as_slice(),
+        _ => &[],
+    };
+    let named = |t: &&json::Value| t.get("name").and_then(json::Value::as_str) == Some(tag);
+    let Some(found) = tags.iter().find(named) else {
+        let names: Vec<String> = tags
+            .iter()
+            .filter_map(|t| t.get("name").and_then(json::Value::as_str))
+            .map(|n| format!("`{n}`"))
+            .collect();
+        return Err(if names.is_empty() {
+            format!("the sheet has no tag `{tag}`; it has no tags")
+        } else {
+            format!("the sheet has no tag `{tag}`; it has {}", names.join(", "))
+        });
+    };
+    let index = |key: &str| -> Result<usize, String> {
+        let v = found.get(key).and_then(json::Value::as_f64);
+        match v {
+            Some(n) if n >= 0.0 && n.fract() == 0.0 && (n as usize) < frames.len() => {
+                Ok(n as usize)
+            }
+            _ => Err(format!("tag `{tag}` has a bad `{key}`")),
+        }
+    };
+    let (from, to) = (index("from")?, index("to")?);
+    if from > to {
+        return Err(format!("tag `{tag}` ends before it starts"));
+    }
+    let up: Vec<usize> = (from..=to).collect();
+    let down: Vec<usize> = up.iter().rev().copied().collect();
+    let inner = |v: &[usize]| v[1..v.len().saturating_sub(1).max(1)].to_vec();
+    let steps: Vec<usize> = match found.get("direction").and_then(json::Value::as_str) {
+        None | Some("forward") => up,
+        Some("reverse") => down,
+        Some("pingpong") if up.len() > 1 => [up.clone(), inner(&down)].concat(),
+        Some("pingpong_reverse") if up.len() > 1 => [down.clone(), inner(&up)].concat(),
+        Some("pingpong" | "pingpong_reverse") => up,
+        Some(d) => return Err(format!("tag `{tag}` has an unknown direction `{d}`")),
+    };
+    steps
+        .into_iter()
+        .map(|f| {
+            let ms = frames[f]
+                .get("duration")
+                .and_then(json::Value::as_f64)
+                .ok_or_else(|| format!("frame {f} has no `duration`"))?;
+            let frame = u8::try_from(f).map_err(|_| {
+                format!("tag `{tag}` uses frame {f}; tables can name frames 0 to 255")
+            })?;
+            let shown = (ms * 59.7275 / 1000.0).round().clamp(1.0, 255.0) as u8;
+            Ok([frame, shown])
+        })
+        .collect()
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -577,6 +645,56 @@ pub(crate) mod tests {
             tmx(b"<tileset/>", None),
             Err("not a Tiled map: the root element is not `<map>`".into())
         );
+    }
+
+    #[test]
+    fn aseprite_animations() {
+        let sheet = |frames: &str| {
+            format!(
+                r#"{{"frames": {frames}, "meta": {{"frameTags": [
+                    {{"name": "walk", "from": 1, "to": 3, "direction": "forward"}},
+                    {{"name": "back", "from": 1, "to": 3, "direction": "reverse"}},
+                    {{"name": "bob", "from": 0, "to": 3, "direction": "pingpong"}},
+                    {{"name": "bob2", "from": 0, "to": 2, "direction": "pingpong_reverse"}},
+                    {{"name": "one", "from": 2, "to": 2, "direction": "pingpong"}},
+                    {{"name": "odd", "from": 0, "to": 1, "direction": "sideways"}}
+                ]}}}}"#
+            )
+        };
+        let array =
+            sheet(r#"[{"duration": 100}, {"duration": 50}, {"duration": 1000}, {"duration": 4}]"#);
+        let hash = sheet(
+            r#"{"a 0": {"duration": 100}, "a 1": {"duration": 50}, "a 2": {"duration": 1000}, "a 3": {"duration": 4}}"#,
+        );
+        for s in [&array, &hash] {
+            let anim = |tag: &str| animation(s.as_bytes(), tag);
+            assert_eq!(anim("walk").unwrap(), [[1, 3], [2, 60], [3, 1]]);
+            assert_eq!(anim("back").unwrap(), [[3, 1], [2, 60], [1, 3]]);
+            let frames = |v: Vec<[u8; 2]>| v.iter().map(|s| s[0]).collect::<Vec<u8>>();
+            assert_eq!(frames(anim("bob").unwrap()), [0, 1, 2, 3, 2, 1]);
+            assert_eq!(frames(anim("bob2").unwrap()), [2, 1, 0, 1]);
+            assert_eq!(frames(anim("one").unwrap()), [2]);
+            assert_eq!(
+                anim("odd"),
+                Err("tag `odd` has an unknown direction `sideways`".into())
+            );
+            assert_eq!(
+                anim("run"),
+                Err("the sheet has no tag `run`; it has `walk`, `back`, `bob`, `bob2`, `one`, `odd`".into())
+            );
+        }
+        assert_eq!(
+            animation(br#"{"frames": [{"duration": 1}]}"#, "x"),
+            Err("the sheet has no tag `x`; it has no tags".into())
+        );
+        assert_eq!(
+            animation(
+                br#"{"frames": [], "meta": {"frameTags": [{"name": "x", "from": 0, "to": 0}]}}"#,
+                "x"
+            ),
+            Err("tag `x` has a bad `from`".into())
+        );
+        assert!(animation(b"[]", "x").is_err());
     }
 
     #[test]

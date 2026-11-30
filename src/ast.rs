@@ -454,6 +454,8 @@ pub enum AssetKind {
     Tilemap,
     /// `song("music.uge")`: a hUGETracker song packed for `std/sound.spk`.
     Song,
+    /// `animation("hero.json", "walk")`: a tagged animation from Aseprite's sprite sheet data.
+    Animation,
 }
 
 impl AssetKind {
@@ -463,6 +465,7 @@ impl AssetKind {
             "tileset" => AssetKind::Tileset,
             "tilemap" => AssetKind::Tilemap,
             "song" => AssetKind::Song,
+            "animation" => AssetKind::Animation,
             _ => return None,
         })
     }
@@ -473,6 +476,7 @@ impl AssetKind {
             AssetKind::Tileset => "tileset",
             AssetKind::Tilemap => "tilemap",
             AssetKind::Song => "song",
+            AssetKind::Animation => "animation",
         }
     }
 }

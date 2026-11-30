@@ -7,6 +7,7 @@ pub mod emu;
 pub mod escape;
 pub mod interp;
 pub mod ir;
+pub mod json;
 pub mod lexer;
 pub mod load;
 pub mod lower;

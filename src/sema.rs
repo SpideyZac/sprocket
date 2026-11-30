@@ -2583,6 +2583,7 @@ impl<'a> Checker<'a> {
                     "`tilemap(\"background.png\")` or `tilemap(\"level.tmx\", \"layer\")`"
                 }
                 AssetKind::Song => "`song(\"music.uge\")`",
+                AssetKind::Animation => "`animation(\"hero.json\", \"walk\")`",
             };
             return Err(Some(format!(
                 "`{name}` takes a file path string, as in {usage}"
@@ -2593,6 +2594,7 @@ impl<'a> Checker<'a> {
             AssetKind::Tiles => 2,
             AssetKind::Tileset => 1,
             AssetKind::Song => 1,
+            AssetKind::Animation => 2,
             AssetKind::Tilemap if is_tmx => 2,
             AssetKind::Tilemap => 1,
         };
@@ -2664,6 +2666,30 @@ impl<'a> Checker<'a> {
             AssetKind::Tilemap => crate::asset::tile_image(data)
                 .map(|(_, m)| map(m))
                 .map_err(fail),
+            AssetKind::Animation => {
+                let tag = match args.get(1).map(|a| &a.kind) {
+                    Some(ExprKind::Str(t)) => t.as_str(),
+                    _ => {
+                        let span = args.get(1).map_or(args[0].span.clone(), |a| a.span.clone());
+                        let msg = "`animation` takes the tag to read, as in `animation(\"hero.json\", \"walk\")`";
+                        self.error(msg, span);
+                        return Err(None);
+                    }
+                };
+                crate::asset::animation(data, tag)
+                    .map(|steps| {
+                        let n = steps.len() as u16;
+                        let value = steps
+                            .iter()
+                            .map(|s| {
+                                Const::List(s.iter().map(|&b| Const::Int(i64::from(b))).collect())
+                            })
+                            .collect();
+                        let ty = Ty::Array(Box::new(Ty::Array(Box::new(Ty::U8), 2)), n);
+                        (ty, Const::List(value))
+                    })
+                    .map_err(fail)
+            }
             AssetKind::Song => crate::song::read(data)
                 .and_then(|s| crate::song::pack(&s))
                 .map(|bytes| {
@@ -3733,6 +3759,7 @@ mod tests {
             const u8 SET[][16] = tileset(\"art.png\");
             const u8 MAP[][2] = tilemap(\"art.png\");
             const u8 LEVEL[][3] = tilemap(\"level.tmx\", \"a\");
+            const u8 WALK[][2] = animation(\"hero.json\", \"walk\");
             u8 f() { u8 t[][16] = tiles(\"art.png\"); return t[3][0] + SHEET[0][0] + G[0][0]; }";
         let (p, errs) = check_bytes(&[
             ("main.spk", src.as_bytes()),
@@ -3740,6 +3767,10 @@ mod tests {
             ("level.tmx", tmx.as_bytes()),
             ("gfx/g.spk", b"public const u8 G[][16] = tiles(\"g.png\");"),
             ("gfx/g.png", &blocks(1, 1, |_, _| '1')),
+            (
+                "hero.json",
+                br#"{"frames": [{"duration": 50}, {"duration": 100}], "meta": {"frameTags": [{"name": "walk", "from": 0, "to": 1}]}}"#,
+            ),
         ]);
         assert_eq!(errs, Vec::<String>::new());
         let value = |name: &str| {
@@ -3759,6 +3790,7 @@ mod tests {
         assert_eq!(value("SET"), cat(&[solid(3), solid(0)]));
         assert_eq!(value("MAP"), [0, 1, 1, 0]);
         assert_eq!(value("LEVEL"), [0, 1, 2]);
+        assert_eq!(value("WALK"), [0, 3, 1, 6]);
         assert_eq!(value("G"), cat(&[solid(1)]));
 
         let fails_with = |src: &str, want: &str| {
