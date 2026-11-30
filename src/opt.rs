@@ -54,7 +54,97 @@ impl OptLevel {
     }
 }
 
-pub fn optimize(m: &mut Module, _level: OptLevel) {
+/// What the optimizer favors in one function.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Aim {
+    Size,
+    Speed,
+}
+
+impl OptLevel {
+    /// Whether this level runs the whole pipeline: inlining, ranges, and loops.
+    pub fn full(self) -> bool {
+        !matches!(self, OptLevel::O0 | OptLevel::O1)
+    }
+
+    /// What to favor in a function with these hints: `optimize(...)` first, then `hot` or `cold`,
+    /// then the level.
+    pub fn aim(self, hints: FnHints) -> Aim {
+        match (hints.goal, hints.heat) {
+            (Some(Goal::Size), _) | (None, Heat::Cold) => Aim::Size,
+            (Some(Goal::Speed), _) | (None, Heat::Hot) => Aim::Speed,
+            (None, Heat::Normal) => match self {
+                OptLevel::Os | OptLevel::Oz => Aim::Size,
+                _ => Aim::Speed,
+            },
+        }
+    }
+}
+
+/// What the optimizer did, and what it chose not to do and why, by function.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Report {
+    pub notes: Vec<Note>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Note {
+    /// The function the note is about.
+    pub func: String,
+    pub text: String,
+}
+
+impl Report {
+    pub fn note(&mut self, func: &str, text: impl Into<String>) {
+        self.notes.push(Note {
+            func: func.to_string(),
+            text: text.into(),
+        });
+    }
+}
+
+impl std::fmt::Display for Report {
+    /// Notes grouped by function in order of appearance; repeats are counted.
+    fn fmt(&self, out: &mut std::fmt::Formatter) -> std::fmt::Result {
+        let mut funcs: Vec<&str> = Vec::new();
+        for n in &self.notes {
+            if !funcs.contains(&n.func.as_str()) {
+                funcs.push(&n.func);
+            }
+        }
+        for func in funcs {
+            writeln!(out, "{func}:")?;
+            let mut texts: Vec<(&str, usize)> = Vec::new();
+            for n in self.notes.iter().filter(|n| n.func == func) {
+                match texts.iter_mut().find(|(t, _)| *t == n.text) {
+                    Some((_, count)) => *count += 1,
+                    None => texts.push((&n.text, 1)),
+                }
+            }
+            for (text, count) in texts {
+                match count {
+                    1 => writeln!(out, "  {text}")?,
+                    n => writeln!(out, "  {text} ({n} times)")?,
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Optimizes the module for `level`, which must be above `-O0`.
+pub fn optimize(m: &mut Module, level: OptLevel) -> Report {
+    let mut report = Report::default();
+    local(m);
+    if level.full() {
+        crate::inline::run(m, level, &mut report);
+        local(m);
+    }
+    report
+}
+
+/// The `-O1` passes, on each function until nothing changes.
+fn local(m: &mut Module) {
     for f in &mut m.fns {
         while fold(f) | simplify_cfg(f) | remove_dead(f) {}
     }

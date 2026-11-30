@@ -277,6 +277,85 @@ pub struct Function {
     pub hints: FnHints,
 }
 
+/// Renumbering for copying code between functions: registers, slots, and blocks.
+pub struct Renumber<'a> {
+    pub reg: &'a dyn Fn(VReg) -> VReg,
+    pub slot: &'a dyn Fn(SlotId) -> SlotId,
+    pub block: &'a dyn Fn(BlockId) -> BlockId,
+}
+
+impl Renumber<'_> {
+    fn operand(&self, o: &mut Operand) {
+        if let Operand::Reg(r) = o {
+            *r = (self.reg)(*r);
+        }
+    }
+
+    fn addr(&self, a: &mut Addr) {
+        match &mut a.base {
+            Base::Reg(r) => *r = (self.reg)(*r),
+            Base::Slot(s) => *s = (self.slot)(*s),
+            Base::Global(_) => {}
+        }
+    }
+
+    pub fn inst(&self, inst: &mut Inst) {
+        match inst {
+            Inst::Copy { dst, src }
+            | Inst::Unary { dst, src, .. }
+            | Inst::Conv { dst, src, .. } => {
+                *dst = (self.reg)(*dst);
+                self.operand(src);
+            }
+            Inst::Binary { dst, a, b, .. } | Inst::Cmp { dst, a, b, .. } => {
+                *dst = (self.reg)(*dst);
+                self.operand(a);
+                self.operand(b);
+            }
+            Inst::AddrOf { dst, addr } | Inst::Load { dst, addr, .. } => {
+                *dst = (self.reg)(*dst);
+                self.addr(addr);
+            }
+            Inst::Store { addr, src, .. } => {
+                self.addr(addr);
+                self.operand(src);
+            }
+            Inst::MemCopy { dst, src, .. } => {
+                self.addr(dst);
+                self.addr(src);
+            }
+            Inst::MemSet { dst, .. } => self.addr(dst),
+            Inst::Call { args, dst, .. } => {
+                for a in args {
+                    match a {
+                        Arg::Value(o) => self.operand(o),
+                        Arg::Mem(a) => self.addr(a),
+                    }
+                }
+                match dst {
+                    Some(Dest::Reg(r)) => *r = (self.reg)(*r),
+                    Some(Dest::Mem(a)) => self.addr(a),
+                    None => {}
+                }
+            }
+            Inst::Halt | Inst::SetIme(_) | Inst::OamDma(_) => {}
+        }
+    }
+
+    pub fn term(&self, term: &mut Term) {
+        for b in term.succs_mut() {
+            *b = (self.block)(*b);
+        }
+        match term {
+            Term::Branch { cond: o, .. }
+            | Term::Switch { value: o, .. }
+            | Term::Return(Some(RetVal::Value(o))) => self.operand(o),
+            Term::Return(Some(RetVal::Mem(a))) => self.addr(a),
+            Term::Jump(_) | Term::Return(None) | Term::Trap(_) => {}
+        }
+    }
+}
+
 impl Addr {
     pub fn reg(&self) -> Option<VReg> {
         match self.base {
