@@ -61,11 +61,16 @@ Sprocket: a C-style language and Rust toolchain (`sprk`) that compiles to origin
 - `src/lib.rs`: compiler library; one module per pipeline stage, plus `diag` (shared diagnostics).
 - Front end: `lexer` → `parser` builds the lossless `syntax` tree (all tokens and trivia; formatter and LSP use it) → `lower` turns it into the `ast` for sema. There is one parser; grammar changes touch `parser` and `lower`. The tree must always round-trip to the exact source, even for broken input.
 - `build` turns sema's `Program` plus the AST into the mid-level `ir`: per-function CFGs over 8- and 16-bit virtual registers (not SSA). Scalar locals are registers; aggregates and address-taken locals get static frame slots. `interp` runs the IR and is the reference for what compiled code must do, including the order of hardware accesses.
-- `load` reads the root file and its imports (paths relative to the importer) → `sema` checks all files together. Diagnostics carry a file index.
+- `load` reads the root file and its imports (paths relative to the importer) → `sema` checks all files together, then runs `escape`. Diagnostics carry a file index.
 - Imports bring in the imported file's `public` items, not transitively. A file's own items shadow imports; a name imported from two files is an error only when used.
-- `scripts/install-tools.sh`: installs `tools/rgbds` (reference assembler for encoder cross-checks) and `tools/mgba` (external emulator: `mgba-sdl.exe`/`mGBA.exe` on Windows, `mGBA.app` on macOS, `mgba.AppImage` on Linux).
+- `codegen` turns the IR into a 32 KiB ROM (no banking yet): every virtual register has a static RAM byte or two, frames overlap by call graph (`ir::Module::frame_offsets`), each IR instruction loads, computes, and stores. Multiply, divide and run-time shifts call 32-bit runtime routines in high RAM scratch. `sm83` encodes instructions (checked against `rgbasm`).
+- `main` takes no parameters and returns `void` or a scalar; after it returns the CPU idles. A trap also idles. `Options::test_dump` builds an MBC1 cartridge whose exit saves WRAM, VRAM, OAM, IO and the result to battery RAM (`codegen::Dump`).
+- `tests/emulator.rs` runs test ROMs in mGBA (audio/video sync off; Linux under `xvfb-run`) and checks result, globals and hardware state against `interp`. `examples/hello.spk` is hello world.
+- `scripts/install-tools.sh`: installs `tools/rgbds` (reference assembler and `rgbfix` header check) and `tools/mgba` (external emulator: `mgba-sdl.exe` on Windows, `mGBA.app` on macOS, the AppImage extracted to `app/AppRun` on Linux).
 
 ## Commands
 
 - `cargo build`, `cargo test`, `cargo clippy -- -D warnings`, `cargo fmt`
-- `bash scripts/install-tools.sh`
+- `sprk build file.spk [-o out.gb]`
+- `bash scripts/install-tools.sh` (needed by `cargo test`; Linux also needs Xvfb and the libraries listed in CI)
+- `SPRK_FUZZ_SEEDS=N cargo test --release --test fuzz` runs a longer fuzz campaign.

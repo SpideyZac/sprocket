@@ -76,8 +76,11 @@ install_mgba() {
       cp -R "$tmp/mnt/mGBA.app" "$dir.partial/"
       hdiutil detach -quiet "$tmp/mnt" ;;
     linux)
-      download "$base/mGBA-$MGBA_VERSION-appimage-x64.appimage" fdf0a5c1588e1606c38315735cf48a9f9dca3573f32a3947ebc956f8297e85cd "$dir.partial/mgba.AppImage"
-      chmod +x "$dir.partial/mgba.AppImage" ;;
+      download "$base/mGBA-$MGBA_VERSION-appimage-x64.appimage" fdf0a5c1588e1606c38315735cf48a9f9dca3573f32a3947ebc956f8297e85cd "$tmp/mgba.AppImage"
+      chmod +x "$tmp/mgba.AppImage"
+      # Extracted once here, so tests need no FUSE and parallel runs share one copy.
+      (cd "$tmp" && ./mgba.AppImage --appimage-extract >/dev/null)
+      mv "$tmp/squashfs-root" "$dir.partial/app" ;;
   esac
   rm -rf "$tmp"
   mv "$dir.partial" "$dir"

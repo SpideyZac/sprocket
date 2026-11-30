@@ -17,8 +17,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: rustup update stable && rustup default stable && rustup component add rustfmt clippy
+      # mGBA's Linux build only has an X11 frontend; the emulator tests run it under Xvfb.
+      - if: runner.os == 'Linux'
+        run: >-
+          sudo apt-get update && sudo apt-get install -y xvfb xauth libgl1 libegl1 libdrm2
+          libasound2t64 libx11-xcb1 libwayland-client0 libfontconfig1 libxkbcommon0
+      - run: bash scripts/install-tools.sh
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
-      - run: bash scripts/install-tools.sh
-      - run: ls tools/rgbds tools/mgba

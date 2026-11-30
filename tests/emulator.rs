@@ -23,34 +23,53 @@ fn compile(src: &str) -> (Module, codegen::Rom) {
     (module, rom)
 }
 
-fn mgba() -> (PathBuf, Vec<(&'static str, &'static str)>) {
-    let tools = Path::new(env!("CARGO_MANIFEST_DIR")).join("tools/mgba");
-    let (exe, env) = if cfg!(windows) {
-        (
-            tools.join("mgba-sdl.exe"),
-            vec![("SDL_VIDEODRIVER", "dummy"), ("SDL_AUDIODRIVER", "dummy")],
-        )
-    } else if cfg!(target_os = "macos") {
-        (
-            tools.join("mGBA.app/Contents/MacOS/mGBA"),
-            vec![("QT_QPA_PLATFORM", "offscreen")],
-        )
-    } else {
-        (
-            tools.join("mgba.AppImage"),
-            vec![
-                ("APPIMAGE_EXTRACT_AND_RUN", "1"),
-                ("QT_QPA_PLATFORM", "offscreen"),
-                ("SDL_AUDIODRIVER", "dummy"),
-            ],
-        )
-    };
+fn tool(path: &str) -> PathBuf {
+    let p = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tools/mgba")
+        .join(path);
     assert!(
-        exe.exists(),
+        p.exists(),
         "missing {}; run `bash scripts/install-tools.sh`",
-        exe.display()
+        p.display()
     );
-    (exe, env)
+    p
+}
+
+/// A command that runs mGBA on `rom` with no window or sound device needed. Audio and video sync are off:
+/// without a sound card, the Qt frontend stalls waiting for audio. On Linux, mGBA
+/// only has an X11 frontend, so it runs under a virtual X server in its own process group.
+fn mgba(rom: &str) -> Command {
+    let mut c = mgba_exe();
+    c.args(["-C", "audioSync=0", "-C", "videoSync=0", rom]);
+    c
+}
+
+fn mgba_exe() -> Command {
+    if cfg!(windows) {
+        let mut c = Command::new(tool("mgba-sdl.exe"));
+        c.env("SDL_VIDEODRIVER", "dummy")
+            .env("SDL_AUDIODRIVER", "dummy");
+        c
+    } else if cfg!(target_os = "macos") {
+        Command::new(tool("mGBA.app/Contents/MacOS/mGBA"))
+    } else {
+        let mut c = Command::new("xvfb-run");
+        c.arg("-a").arg(tool("app/AppRun"));
+        #[cfg(unix)]
+        std::os::unix::process::CommandExt::process_group(&mut c, 0);
+        c
+    }
+}
+
+/// Stops mGBA and, on Linux, its virtual X server.
+fn stop(child: &mut std::process::Child) {
+    if cfg!(target_os = "linux") {
+        let group = format!("-{}", child.id());
+        let _ = Command::new("kill").args(["-TERM", "--", &group]).status();
+    } else {
+        let _ = child.kill();
+    }
+    let _ = child.wait();
 }
 
 /// Runs a test ROM until it saves its dump.
@@ -64,10 +83,7 @@ fn emulate(rom: &[u8]) -> Dump {
     std::fs::create_dir_all(&dir).unwrap();
     let rom_path = dir.join("test.gb");
     std::fs::write(&rom_path, rom).unwrap();
-    let (exe, env) = mgba();
-    let mut child = Command::new(exe)
-        .arg("test.gb")
-        .envs(env)
+    let mut child = mgba("test.gb")
         .current_dir(&dir)
         .stdin(Stdio::null())
         .stdout(std::fs::File::create(dir.join("log.txt")).unwrap())
@@ -82,13 +98,12 @@ fn emulate(rom: &[u8]) -> Dump {
         {
             break Some(d);
         }
-        if start.elapsed() > Duration::from_secs(10) {
+        if start.elapsed() > Duration::from_secs(60) {
             break None;
         }
         std::thread::sleep(Duration::from_millis(20));
     };
-    let _ = child.kill();
-    let _ = child.wait();
+    stop(&mut child);
     let Some(dump) = dump else {
         let files: Vec<_> = std::fs::read_dir(&dir)
             .map(|d| d.flatten().map(|e| e.file_name()).collect())
