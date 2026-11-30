@@ -346,57 +346,17 @@ fn snake() {
     });
 }
 
-/// Encodes shades as a grayscale PNG with uncompressed deflate blocks.
+/// Encodes shades as a grayscale PNG.
 fn png(shades: &[u8]) -> Vec<u8> {
-    fn crc(data: &[u8]) -> u32 {
-        let mut c = !0u32;
-        for &b in data {
-            c ^= u32::from(b);
-            for _ in 0..8 {
-                c = if c & 1 != 0 {
-                    0xEDB8_8320 ^ (c >> 1)
-                } else {
-                    c >> 1
-                };
-            }
-        }
-        !c
-    }
-    fn chunk(out: &mut Vec<u8>, kind: &[u8], data: &[u8]) {
-        out.extend((data.len() as u32).to_be_bytes());
-        let start = out.len();
-        out.extend(kind);
-        out.extend(data);
-        let c = crc(&out[start..]);
-        out.extend(c.to_be_bytes());
-    }
-    let mut raw = Vec::new();
-    for row in shades.chunks(WIDTH) {
-        raw.push(0);
-        raw.extend(row.iter().map(|&s| 255 - s * 85));
-    }
-    let mut z = vec![0x78, 0x01];
-    let blocks: Vec<&[u8]> = raw.chunks(0xFFFF).collect();
-    for (i, b) in blocks.iter().enumerate() {
-        z.push(u8::from(i + 1 == blocks.len()));
-        let len = b.len() as u16;
-        z.extend(len.to_le_bytes());
-        z.extend((!len).to_le_bytes());
-        z.extend(*b);
-    }
-    let (mut a, mut b) = (1u32, 0u32);
-    for &x in &raw {
-        a = (a + u32::from(x)) % 65521;
-        b = (b + a) % 65521;
-    }
-    z.extend(((b << 16) | a).to_be_bytes());
-    let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
-    let mut ihdr = Vec::new();
-    ihdr.extend((WIDTH as u32).to_be_bytes());
-    ihdr.extend((HEIGHT as u32).to_be_bytes());
-    ihdr.extend([8, 0, 0, 0, 0]);
-    chunk(&mut out, b"IHDR", &ihdr);
-    chunk(&mut out, b"IDAT", &z);
-    chunk(&mut out, b"IEND", &[]);
-    out
+    sprk::png::encode(&sprk::png::Image {
+        width: WIDTH,
+        height: HEIGHT,
+        pixels: shades
+            .iter()
+            .map(|&s| {
+                let v = 255 - s * 85;
+                [v, v, v, 255]
+            })
+            .collect(),
+    })
 }
