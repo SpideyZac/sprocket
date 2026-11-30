@@ -17,6 +17,7 @@ pub mod opt;
 pub mod parser;
 pub mod peephole;
 pub mod png;
+pub mod range;
 pub mod regalloc;
 pub mod sema;
 pub mod sm83;

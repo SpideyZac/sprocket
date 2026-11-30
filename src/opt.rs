@@ -139,6 +139,11 @@ pub fn optimize(m: &mut Module, level: OptLevel) -> Report {
     if level.full() {
         crate::inline::run(m, level, &mut report);
         local(m);
+        for f in &mut m.fns {
+            if crate::range::run(f, &mut report) {
+                while fold(f) | simplify_cfg(f) | remove_dead(f) {}
+            }
+        }
     }
     report
 }
