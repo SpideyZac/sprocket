@@ -690,6 +690,14 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
             }
             bodies.push(b);
         }
+        // Sema made `bool` and enum switches cover every value, so the default edge is never taken;
+        // pointing it at a case keeps `end` unreachable when every case returns.
+        if default == end
+            && let Some(&first) = bodies.first()
+            && matches!(ty, Ty::Bool | Ty::Enum(_))
+        {
+            default = first;
+        }
         self.terminate(Term::Switch {
             width: w,
             value,

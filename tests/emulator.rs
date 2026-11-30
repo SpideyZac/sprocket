@@ -1164,3 +1164,28 @@ fn random_programs_optimize_like_unoptimized() {
         assert!(result.is_ok(), "seed {seed}:\n{src}");
     }
 }
+
+/// Exhaustive switches whose every case returns, with nothing after them.
+#[test]
+fn switches_that_always_return() {
+    check(
+        "enum Dir { Up, Down, Left }
+        u8 r[6];
+        u8 turn(Dir d) {
+            switch (d) {
+                case Dir.Up: return 1;
+                case Dir.Down, Dir.Left: return 2;
+            }
+        }
+        u8 pick(bool b) {
+            switch (b) {
+                case true: return 3;
+                case false: return 4;
+            }
+        }
+        void main() {
+            r[0] = turn(Dir.Up); r[1] = turn(Dir.Down); r[2] = turn(Dir.Left);
+            r[3] = pick(true); r[4] = pick(false);
+        }",
+    );
+}
