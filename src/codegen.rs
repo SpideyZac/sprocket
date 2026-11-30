@@ -60,22 +60,31 @@ const LOGO: [u8; 48] = [
     0xBB, 0xBB, 0x67, 0x63, 0x6E, 0x0E, 0xEC, 0xCC, 0xDD, 0xDC, 0x99, 0x9F, 0xBB, 0xB9, 0x33, 0x3E,
 ];
 
-enum Item {
+pub(crate) enum Item {
     Label(Label),
     Op(Op),
+    /// A jump to a label: `jr` when it reaches and the code is optimized, else `jp`.
+    Jump(Option<Cond>, Label),
     Bytes(Vec<u8>),
     Word(Word),
 }
 
 impl Item {
-    fn size(&self) -> usize {
+    fn size(&self, long: bool) -> usize {
         match self {
             Item::Label(_) => 0,
             Item::Op(op) => op.size(),
+            Item::Jump(..) if long => 3,
+            Item::Jump(..) => 2,
             Item::Bytes(b) => b.len(),
             Item::Word(_) => 2,
         }
     }
+}
+
+/// The `jr` offset from an instruction at `at` to `target`, if it fits.
+fn jr_offset(at: usize, target: u16) -> Option<i8> {
+    i8::try_from(i64::from(target) - (at as i64 + 2)).ok()
 }
 
 struct Runtime {
@@ -104,8 +113,9 @@ struct Gen<'m> {
     rt: Runtime,
     /// The function being generated.
     cur: usize,
-    /// Whether a comparison feeding only a branch jumps on its flags.
-    fuse: bool,
+    /// `-O1`: comparisons feeding only a branch jump on their flags, jumps are relaxed, and
+    /// the peephole pass runs.
+    optimize: bool,
 }
 
 /// Where a register lives, with frame offsets resolved to addresses.
@@ -137,12 +147,37 @@ fn invert(c: Cond) -> Cond {
 fn clobbers(inst: &Inst) -> bool {
     match inst {
         Inst::Call { .. } | Inst::MemCopy { .. } | Inst::MemSet { .. } => true,
-        Inst::Binary { op, .. } => !matches!(
-            op,
-            BinOp::Add | BinOp::Sub | BinOp::And | BinOp::Or | BinOp::Xor
-        ),
+        Inst::Binary { op, b, .. } => match op {
+            BinOp::Add | BinOp::Sub | BinOp::And | BinOp::Or | BinOp::Xor => false,
+            BinOp::Shl | BinOp::ShrU | BinOp::ShrS => !matches!(b, Operand::Imm(_)),
+            _ => true,
+        },
         _ => false,
     }
+}
+
+/// An order for a function's blocks that lets each block fall through into a successor where it
+/// can, starting from the entry.
+fn block_order(f: &ir::Function) -> Vec<usize> {
+    let n = f.blocks.len();
+    let mut placed = vec![false; n];
+    let mut order = Vec::with_capacity(n);
+    let mut next = Some(0);
+    while order.len() < n {
+        let b = next
+            .filter(|&b| !placed[b])
+            .or_else(|| placed.iter().position(|&p| !p))
+            .expect("a block is left");
+        placed[b] = true;
+        order.push(b);
+        next = f.blocks[b]
+            .term
+            .succs()
+            .into_iter()
+            .map(|s| s.0 as usize)
+            .find(|&s| !placed[s]);
+    }
+    order
 }
 
 /// Which functions `main` can reach through calls.
@@ -302,7 +337,7 @@ pub fn compile(m: &ir::Module, opts: &Options) -> Result<Rom, String> {
         ret_at,
         rt,
         cur: 0,
-        fuse: opts.opt == OptLevel::O1,
+        optimize: opts.opt == OptLevel::O1,
     };
     let image_label = g.label();
     g.startup(main, image_label, globals_end - u32::from(WRAM), opts);
@@ -327,13 +362,16 @@ pub fn compile(m: &ir::Module, opts: &Options) -> Result<Rom, String> {
                 .expect("RAM globals start initialized"),
         );
     }
-    let bytes = g.link(opts)?;
+    if g.optimize {
+        g.items = crate::peephole::run(std::mem::take(&mut g.items));
+    }
+    let (bytes, addrs) = g.link(opts)?;
     let globals = g
         .global_at
         .iter()
         .map(|w| match *w {
             Word::Abs(a) => a,
-            Word::Label(l, off) => g.resolved(l, &bytes).wrapping_add(off),
+            Word::Label(l, off) => addrs[&l.0].wrapping_add(off),
         })
         .collect();
     Ok(Rom { bytes, globals })
@@ -378,14 +416,22 @@ impl Gen<'_> {
     }
 
     /// Lays out the items from `CODE_START`, then builds the whole ROM.
-    fn link(&self, opts: &Options) -> Result<Vec<u8>, String> {
-        let addrs = self.label_addrs();
+    /// Builds the ROM, and gives each label's address.
+    fn link(&self, opts: &Options) -> Result<(Vec<u8>, HashMap<u32, u16>), String> {
+        let (addrs, long) = self.layout();
         let resolve = |l: Label| addrs[&l.0];
         let mut code = Vec::new();
-        for item in &self.items {
+        for (item, &long) in self.items.iter().zip(&long) {
             match item {
                 Item::Label(_) => {}
                 Item::Op(op) => op.encode(&resolve, &mut code),
+                Item::Jump(cc, l) => {
+                    let at = CODE_START + code.len();
+                    match jr_offset(at, resolve(*l)) {
+                        Some(off) if !long => Op::Jr(*cc, off).encode(&resolve, &mut code),
+                        _ => Op::Jp(*cc, Word::Label(*l, 0)).encode(&resolve, &mut code),
+                    }
+                }
                 Item::Bytes(b) => code.extend(b),
                 Item::Word(w) => {
                     let v = match *w {
@@ -422,23 +468,38 @@ impl Gen<'_> {
         rom[0x14D] = check;
         let sum = rom.iter().fold(0u16, |s, &b| s.wrapping_add(u16::from(b)));
         rom[0x14E..0x150].copy_from_slice(&sum.to_be_bytes());
-        Ok(rom)
+        Ok((rom, addrs))
     }
 
-    fn label_addrs(&self) -> HashMap<u32, u16> {
-        let mut addrs = HashMap::new();
-        let mut at = CODE_START;
-        for item in &self.items {
-            if let Item::Label(l) = item {
-                addrs.insert(l.0, at as u16);
+    /// Places the items: each label's address, and which jumps take the long form. When
+    /// optimizing, jumps start short and grow until every one reaches.
+    fn layout(&self) -> (HashMap<u32, u16>, Vec<bool>) {
+        let mut long = vec![!self.optimize; self.items.len()];
+        loop {
+            let mut addrs = HashMap::new();
+            let mut starts = Vec::with_capacity(self.items.len());
+            let mut at = CODE_START;
+            for (item, &long) in self.items.iter().zip(&long) {
+                starts.push(at);
+                if let Item::Label(l) = item {
+                    addrs.insert(l.0, at as u16);
+                }
+                at += item.size(long);
             }
-            at += item.size();
+            let mut grew = false;
+            for (i, item) in self.items.iter().enumerate() {
+                if let Item::Jump(_, l) = item
+                    && !long[i]
+                    && jr_offset(starts[i], addrs[&l.0]).is_none()
+                {
+                    long[i] = true;
+                    grew = true;
+                }
+            }
+            if !grew {
+                return (addrs, long);
+            }
         }
-        addrs
-    }
-
-    fn resolved(&self, l: Label, _rom: &[u8]) -> u16 {
-        self.label_addrs()[&l.0]
     }
 
     fn startup(&mut self, main: FnId, image: Label, image_len: u32, opts: &Options) {
@@ -840,6 +901,7 @@ impl Gen<'_> {
             (Byte::Reg(d), Byte::Reg(s)) if d == s => {}
             (Byte::Reg(d), Byte::Reg(s)) => self.op(Op::Ld(d, s)),
             (Byte::Reg(d), Byte::Imm(v)) => self.op(Op::LdI(d, v)),
+            (Byte::Mem(d), Byte::Mem(s)) if d == s => {}
             _ => {
                 self.ld_a(src, j);
                 self.st_a(dst, i);
@@ -981,13 +1043,13 @@ impl Gen<'_> {
     }
 
     fn jump(&mut self, cc: Option<Cond>, l: Label) {
-        self.op(Op::Jp(cc, Word::Label(l, 0)));
+        self.items.push(Item::Jump(cc, l));
     }
 
     fn function(&mut self, f: usize) {
         self.cur = f;
         let func = &self.m.fns[f];
-        let live_out = if self.fuse {
+        let live_out = if self.optimize {
             func.live_out()
         } else {
             Vec::new()
@@ -995,7 +1057,13 @@ impl Gen<'_> {
         let block_labels: Vec<Label> = func.blocks.iter().map(|_| self.label()).collect();
         let entry = self.fn_labels[f];
         self.at(entry);
-        for (i, block) in func.blocks.iter().enumerate() {
+        let order = if self.optimize {
+            block_order(func)
+        } else {
+            (0..func.blocks.len()).collect()
+        };
+        for (pos, &i) in order.iter().enumerate() {
+            let block = &func.blocks[i];
             self.at(block_labels[i]);
             let mut insts = &block.insts[..];
             let mut flags = None;
@@ -1013,7 +1081,7 @@ impl Gen<'_> {
                     ..
                 },
             ) = (insts.last(), &block.term)
-                && self.fuse
+                && self.optimize
                 && c == dst
                 && !live_out[i].contains(*dst)
             {
@@ -1027,7 +1095,7 @@ impl Gen<'_> {
             for inst in insts {
                 self.inst(inst);
             }
-            let next = block_labels.get(i + 1).copied();
+            let next = order.get(pos + 1).map(|&b| block_labels[b]);
             self.term(&block.term, &block_labels, next, flags);
         }
     }
@@ -1073,7 +1141,11 @@ impl Gen<'_> {
                 match cc {
                     Cond::Z | Cond::Nz => {
                         let skip = if cc == Cond::Z { Cond::Nz } else { Cond::Z };
-                        self.ops([Op::LdI(R8::A, 0), Op::Jr(Some(skip), 1), Op::Inc(R8::A)]);
+                        let done = self.label();
+                        self.op(Op::LdI(R8::A, 0));
+                        self.jump(Some(skip), done);
+                        self.op(Op::Inc(R8::A));
+                        self.at(done);
                     }
                     Cond::C => self.ops([Op::Arith(Alu::Sbc, R8::A), Op::ArithI(Alu::And, 1)]),
                     Cond::Nc => {
@@ -1178,6 +1250,10 @@ impl Gen<'_> {
             }
             return;
         }
+        if let (BinOp::Shl | BinOp::ShrU | BinOp::ShrS, Operand::Imm(k)) = (op, b) {
+            self.shift_by(op, w, dst, a, k);
+            return;
+        }
         let rt = Runtime { ..self.rt };
         match op {
             BinOp::Mul => {
@@ -1226,6 +1302,73 @@ impl Gen<'_> {
                 self.store32(ACC, dst);
             }
             _ => unreachable!("handled above"),
+        }
+    }
+
+    /// Shifts by a constant, inline.
+    fn shift_by(&mut self, op: BinOp, w: Width, dst: VReg, a: Operand, k: u16) {
+        let bits = w.bits() as u16;
+        let k = match op {
+            BinOp::ShrS => k.min(bits - 1),
+            _ if k >= bits => {
+                self.inst(&Inst::Copy {
+                    dst,
+                    src: Operand::Imm(0),
+                });
+                return;
+            }
+            _ => k,
+        };
+        match w {
+            Width::W8 => {
+                let rot = match op {
+                    BinOp::Shl => Rot::Sla,
+                    BinOp::ShrU => Rot::Srl,
+                    _ => Rot::Sra,
+                };
+                self.ld_a(a, 0);
+                for _ in 0..k {
+                    self.op(Op::Cb(rot, R8::A));
+                }
+                self.st_a(dst, 0);
+            }
+            Width::W16 => {
+                self.load_hl(a);
+                let mut k = k;
+                if k >= 8 {
+                    // Move a whole byte, then shift what is left of it.
+                    k -= 8;
+                    match op {
+                        BinOp::Shl => self.ops([Op::Ld(R8::H, R8::L), Op::LdI(R8::L, 0)]),
+                        BinOp::ShrU => self.ops([Op::Ld(R8::L, R8::H), Op::LdI(R8::H, 0)]),
+                        _ => self.ops([
+                            Op::Ld(R8::L, R8::H),
+                            Op::Ld(R8::A, R8::H),
+                            Op::Rla,
+                            Op::Arith(Alu::Sbc, R8::A),
+                            Op::Ld(R8::H, R8::A),
+                        ]),
+                    }
+                    for _ in 0..k {
+                        match op {
+                            BinOp::Shl => self.op(Op::Cb(Rot::Sla, R8::H)),
+                            BinOp::ShrU => self.op(Op::Cb(Rot::Srl, R8::L)),
+                            _ => self.op(Op::Cb(Rot::Sra, R8::L)),
+                        }
+                    }
+                } else {
+                    for _ in 0..k {
+                        match op {
+                            BinOp::Shl => self.op(Op::AddHl(R16::Hl)),
+                            BinOp::ShrU => {
+                                self.ops([Op::Cb(Rot::Srl, R8::H), Op::Cb(Rot::Rr, R8::L)])
+                            }
+                            _ => self.ops([Op::Cb(Rot::Sra, R8::H), Op::Cb(Rot::Rr, R8::L)]),
+                        }
+                    }
+                }
+                self.store_hl(dst);
+            }
         }
     }
 

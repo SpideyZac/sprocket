@@ -10,6 +10,7 @@ pub mod load;
 pub mod lower;
 pub mod opt;
 pub mod parser;
+pub mod peephole;
 pub mod regalloc;
 pub mod sema;
 pub mod sm83;

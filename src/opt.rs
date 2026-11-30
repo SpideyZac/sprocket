@@ -113,6 +113,28 @@ fn simplify(f: &Function, inst: &Inst) -> Option<Simple> {
     }
 }
 
+/// Multiplying, dividing, or taking the remainder by a power of two, as a shift or mask.
+fn strength(inst: &Inst) -> Option<Inst> {
+    let Inst::Binary { op, dst, a, b } = *inst else {
+        return None;
+    };
+    let log = |o: Operand| match o {
+        Operand::Imm(v) if v.is_power_of_two() => Some(v.trailing_zeros() as u16),
+        _ => None,
+    };
+    let (op, a, b) = match (op, log(a), log(b)) {
+        (BinOp::Mul, _, Some(k)) => (BinOp::Shl, a, Operand::Imm(k)),
+        (BinOp::Mul, Some(k), _) => (BinOp::Shl, b, Operand::Imm(k)),
+        (BinOp::DivU, _, Some(k)) => (BinOp::ShrU, a, Operand::Imm(k)),
+        (BinOp::RemU, _, Some(_)) => {
+            let Operand::Imm(v) = b else { return None };
+            (BinOp::And, a, Operand::Imm(v - 1))
+        }
+        _ => return None,
+    };
+    Some(Inst::Binary { op, dst, a, b })
+}
+
 /// The value an instruction gives its destination.
 fn transfer(f: &Function, inst: &Inst, state: &mut State) {
     let Some(d) = inst.def() else { return };
@@ -214,6 +236,8 @@ fn fold(f: &mut Function) -> bool {
                     Simple::Same(o) => o,
                 };
                 *inst = Inst::Copy { dst: d, src };
+            } else if let Some(cheaper) = strength(inst) {
+                *inst = cheaper;
             }
             changed |= *inst != before;
             transfer(f, inst, &mut state);
@@ -474,6 +498,17 @@ mod tests {
         assert!(text.contains("call"), "{o}");
         assert!(text.contains("volatile"), "{o}");
         assert!(insts(&o, "main") <= 3, "{o}");
+    }
+
+    #[test]
+    fn powers_of_two_become_shifts_and_masks() {
+        let src =
+            "u16 main(u16 x, u8 y) { return x * 8 + x / 16 + x % 32 + (u16)(y * 4) + 2 * x; }";
+        let o = same(src, &[&[0, 0], &[1234, 77], &[65535, 255]]);
+        let text = o.to_string();
+        for op in ["Mul", "DivU", "RemU"] {
+            assert!(!text.contains(op), "{o}");
+        }
     }
 
     #[test]

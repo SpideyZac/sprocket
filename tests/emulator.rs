@@ -298,6 +298,50 @@ fn i16_arithmetic() {
     arithmetic(VALUES[3].0, VALUES[3].1, 1);
 }
 
+/// Shifts by constants and multiplies, divides, and remainders by powers of two, which the
+/// optimizer turns into inline shifts and masks. The operands come from a global, so nothing folds
+/// at compile time.
+fn constant_shifts(ty: &str, values: &[i64]) {
+    let lits: Vec<String> = values.iter().map(|v| format!("({ty})({v})")).collect();
+    let mut src = format!("{ty} g[{}] = {{{}}};\n", values.len(), lits.join(", "));
+    let mut body = String::new();
+    let mut n = 0;
+    let mut out = |e: String| {
+        body += &format!("out[{n}] = {e};\n");
+        n += 1;
+    };
+    let unsigned = ty.starts_with('u');
+    let powers: &[i64] = match ty {
+        "u8" => &[1, 2, 16, 128],
+        "i8" => &[1, 2, 64, -128],
+        "u16" => &[1, 2, 256, 32768],
+        _ => &[1, 4, 512, -32768],
+    };
+    for j in 0..values.len() {
+        for k in [0, 1, 3, 7, 8, 9, 15, 16, 17, 300] {
+            out(format!("g[{j}] << {k}"));
+            out(format!("g[{j}] >> {k}"));
+        }
+        for &p in powers {
+            out(format!("g[{j}] * ({ty})({p})"));
+            out(format!("({ty})({p}) * g[{j}]"));
+            if unsigned {
+                out(format!("g[{j}] / ({ty})({p})"));
+                out(format!("g[{j}] % ({ty})({p})"));
+            }
+        }
+    }
+    src += &format!("{ty} out[{n}];\nvoid main() {{\n{body}}}\n");
+    check(&src);
+}
+
+#[test]
+fn constant_shifts_and_powers_of_two() {
+    for (ty, values) in VALUES {
+        constant_shifts(ty, values);
+    }
+}
+
 #[test]
 fn unary_and_mixed_arithmetic() {
     check(
