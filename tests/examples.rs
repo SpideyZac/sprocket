@@ -48,17 +48,16 @@ fn frames(gb: &mut Gameboy, n: u32) {
     }
 }
 
-/// Runs until the screen stops changing between frames, for at most `limit` frames.
-fn settle(gb: &mut Gameboy, limit: u32) {
-    let mut last = Vec::new();
+/// Runs until `main` returns, then one more frame so the screen shows the final state.
+fn finish(gb: &mut Gameboy, limit: u32) {
     for _ in 0..limit {
-        gb.run_frame();
-        if gb.bus.peek(0xFF40) & 0x80 != 0 && gb.screen() == last {
+        if gb.idle() {
+            gb.run_frame();
             return;
         }
-        last = gb.screen().to_vec();
+        gb.run_frame();
     }
-    panic!("the screen kept changing for {limit} frames");
+    panic!("`main` did not return within {limit} frames");
 }
 
 fn shade(gb: &Gameboy, x: usize, y: usize) -> u8 {
@@ -107,14 +106,13 @@ fn every_example_is_tested() {
 #[test]
 fn hello() {
     play("hello.spk", |gb, _| {
-        settle(gb, 600);
+        finish(gb, 600);
         let text = find(gb, &[3], 0, HEIGHT).expect("text on screen");
         assert_eq!(
             text,
             [33, 64, 124, 70],
             "HELLO WORLD! on map row 8, columns 4-15"
         );
-        assert!(gb.idle(), "main returned");
     });
 }
 
@@ -142,6 +140,104 @@ fn bounce() {
         frames(gb, 20);
         gb.set_buttons(0);
         assert!(ball(gb)[3] < 100, "{opt:?}: kicked up high");
+    });
+}
+
+const DIGITS: [[u8; 8]; 10] = [
+    [0x3C, 0x66, 0x6E, 0x76, 0x66, 0x66, 0x3C, 0x00],
+    [0x18, 0x38, 0x18, 0x18, 0x18, 0x18, 0x7E, 0x00],
+    [0x3C, 0x66, 0x06, 0x0C, 0x30, 0x60, 0x7E, 0x00],
+    [0x3C, 0x66, 0x06, 0x1C, 0x06, 0x66, 0x3C, 0x00],
+    [0x0C, 0x1C, 0x3C, 0x6C, 0x7E, 0x0C, 0x0C, 0x00],
+    [0x7E, 0x60, 0x7C, 0x06, 0x06, 0x66, 0x3C, 0x00],
+    [0x3C, 0x60, 0x7C, 0x66, 0x66, 0x66, 0x3C, 0x00],
+    [0x7E, 0x06, 0x0C, 0x18, 0x30, 0x30, 0x30, 0x00],
+    [0x3C, 0x66, 0x66, 0x3C, 0x66, 0x66, 0x3C, 0x00],
+    [0x3C, 0x66, 0x66, 0x3E, 0x06, 0x0C, 0x38, 0x00],
+];
+
+/// Reads the number printed in shade `s` with [`DIGITS`] in tile columns `cols` of tile row `row`.
+fn read_number(gb: &Gameboy, row: usize, cols: std::ops::Range<usize>, s: u8) -> Option<u32> {
+    cols.map(|c| {
+        let rows: Vec<u8> = (0..8)
+            .map(|y| {
+                (0..8).fold(0u8, |b, x| {
+                    b << 1 | u8::from(shade(gb, c * 8 + x, row * 8 + y) == s)
+                })
+            })
+            .collect();
+        DIGITS.iter().position(|d| d[..] == rows[..])
+    })
+    .try_fold(0, |n, d| Some(n * 10 + d? as u32))
+}
+
+#[test]
+fn life() {
+    const W: usize = 20;
+    const H: usize = 17;
+    type Grid = [[bool; W]; H];
+    fn step(g: &Grid) -> Grid {
+        let mut n = [[false; W]; H];
+        for y in 0..H {
+            for x in 0..W {
+                let count = (0..9)
+                    .filter(|&i| i != 4)
+                    .filter(|&i| g[(y + H - 1 + i / 3) % H][(x + W - 1 + i % 3) % W])
+                    .count();
+                n[y][x] = count == 3 || (count == 2 && g[y][x]);
+            }
+        }
+        n
+    }
+    let mut seed = [[false; W]; H];
+    for (y, x) in [
+        (0, 1),
+        (1, 2),
+        (2, 0),
+        (2, 1),
+        (2, 2),
+        (7, 10),
+        (7, 11),
+        (8, 9),
+        (8, 10),
+        (9, 10),
+    ] {
+        seed[y][x] = true;
+    }
+    play("life.spk", |gb, opt| {
+        let mut grids = vec![seed];
+        let mut shown = None;
+        let target = if opt == OptLevel::O0 { 4 } else { 20 };
+        for _ in 0..3000 {
+            gb.run_frame();
+            let Some(generation) = read_number(gb, 0, 0..4, 2) else {
+                assert!(shown.is_none(), "{opt:?}: the counter vanished");
+                continue;
+            };
+            let g = generation as usize;
+            let last = shown.unwrap_or(0);
+            assert!(
+                g == last || g == last + 1,
+                "{opt:?}: generation {last} then {g}"
+            );
+            while grids.len() <= g {
+                grids.push(step(grids.last().unwrap()));
+            }
+            for y in 0..H {
+                for x in 0..W {
+                    let alive = shade(gb, x * 8 + 3, (y + 1) * 8 + 3) == 3;
+                    assert_eq!(
+                        alive, grids[g][y][x],
+                        "{opt:?}: generation {g}, cell {x},{y}"
+                    );
+                }
+            }
+            shown = Some(g);
+            if g == target {
+                return;
+            }
+        }
+        panic!("{opt:?}: only reached generation {shown:?}");
     });
 }
 

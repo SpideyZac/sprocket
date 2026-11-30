@@ -1,0 +1,118 @@
+// Conway's Game of Life on a 20x17 grid whose edges wrap around, with a generation counter on
+// the top row. Each generation is drawn into the hidden background map while the LCD shows the
+// other one, and the maps swap at vblank.
+
+import "gb.spk";
+
+const u8 W = 20;
+const u8 H = 17;
+
+// Rows are 32 wide so that indexing shifts instead of multiplying.
+bool cells[17][32];
+bool next[17][32];
+u16 generation = 0;
+
+// Tile 0 is empty, 1 a live cell, and 2 to 11 the digits.
+const u8 CELL[8] = {0x00, 0x7E, 0x7E, 0x7E, 0x7E, 0x7E, 0x7E, 0x00};
+const u8 DIGITS[10][8] = {
+    {0x3C, 0x66, 0x6E, 0x76, 0x66, 0x66, 0x3C, 0x00},
+    {0x18, 0x38, 0x18, 0x18, 0x18, 0x18, 0x7E, 0x00},
+    {0x3C, 0x66, 0x06, 0x0C, 0x30, 0x60, 0x7E, 0x00},
+    {0x3C, 0x66, 0x06, 0x1C, 0x06, 0x66, 0x3C, 0x00},
+    {0x0C, 0x1C, 0x3C, 0x6C, 0x7E, 0x0C, 0x0C, 0x00},
+    {0x7E, 0x60, 0x7C, 0x06, 0x06, 0x66, 0x3C, 0x00},
+    {0x3C, 0x60, 0x7C, 0x66, 0x66, 0x66, 0x3C, 0x00},
+    {0x7E, 0x06, 0x0C, 0x18, 0x30, 0x30, 0x30, 0x00},
+    {0x3C, 0x66, 0x66, 0x3C, 0x66, 0x66, 0x3C, 0x00},
+    {0x3C, 0x66, 0x66, 0x3E, 0x06, 0x0C, 0x38, 0x00},
+};
+
+// Writes one VRAM byte while the LCD is on. A write while the LCD reads VRAM is lost, and a read
+// then gives 0xFF, so keep writing until the byte reads back.
+void put(io u8* p, u8 t) {
+    *p = t;
+    while (*p != t) {
+        *p = t;
+    }
+}
+
+void draw(io u8[32][32]* map) {
+    u16 g = generation;
+    for (u8 i = 0; i < 4; i++) {
+        put(&map[0][3 - i], 2 + (u8)(g % 10));
+        g /= 10;
+    }
+    for (u8 y = 0; y < H; y++) {
+        for (u8 x = 0; x < W; x++) {
+            put(&map[y + 1][x], cells[y][x] ? 1 : 0);
+        }
+    }
+}
+
+u8 neighbors(u8 y, u8 x) {
+    u8 up = y == 0 ? H - 1 : y - 1;
+    u8 down = y == H - 1 ? 0 : y + 1;
+    u8 left = x == 0 ? W - 1 : x - 1;
+    u8 right = x == W - 1 ? 0 : x + 1;
+    u8 n = 0;
+    if (cells[up][left]) { n++; }
+    if (cells[up][x]) { n++; }
+    if (cells[up][right]) { n++; }
+    if (cells[y][left]) { n++; }
+    if (cells[y][right]) { n++; }
+    if (cells[down][left]) { n++; }
+    if (cells[down][x]) { n++; }
+    if (cells[down][right]) { n++; }
+    return n;
+}
+
+void step() {
+    for (u8 y = 0; y < H; y++) {
+        for (u8 x = 0; x < W; x++) {
+            u8 n = neighbors(y, x);
+            next[y][x] = n == 3 || (n == 2 && cells[y][x]);
+        }
+    }
+    for (u8 y = 0; y < H; y++) {
+        for (u8 x = 0; x < W; x++) {
+            cells[y][x] = next[y][x];
+        }
+    }
+    generation++;
+}
+
+void main() {
+    lcd_off();
+    put_glyph(1, CELL, Shade.Black);
+    for (u8 d = 0; d < 10; d++) {
+        put_glyph(2 + (u16)d, DIGITS[d], Shade.Dark);
+    }
+    clear_screen(0);
+    BGP = { .c0 = Shade.White, .c1 = Shade.Light, .c2 = Shade.Dark, .c3 = Shade.Black };
+    LCDC = { .lcd_on = true, .bg_on = true, .tiles_lo = true };
+
+    // A glider in the top left corner and an R-pentomino in the middle.
+    cells[0][1] = true;
+    cells[1][2] = true;
+    cells[2][0] = true;
+    cells[2][1] = true;
+    cells[2][2] = true;
+    cells[7][10] = true;
+    cells[7][11] = true;
+    cells[8][9] = true;
+    cells[8][10] = true;
+    cells[9][10] = true;
+
+    bool hi = false;
+    while (true) {
+        if (hi) {
+            draw(&MAP);
+        } else {
+            draw(&MAP_HI);
+        }
+        wait_vblank();
+        hi = !hi;
+        LCDC.bg_map_hi = hi;
+        step();
+    }
+}

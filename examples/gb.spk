@@ -7,6 +7,12 @@ public bits Lcdc: u8 {
     bool tiles_lo; bool win_on; bool win_map_hi; bool lcd_on;
 }
 
+// What the LCD is doing. VRAM is closed to the CPU during `Transfer`, OAM during `Search` and
+// `Transfer`.
+public enum Mode { HBlank, VBlank, Search, Transfer }
+
+public bits Stat: u8 { readonly Mode mode : 2; readonly bool lyc; u8 ints : 4; u8 _ : 1; }
+
 public bits Palette: u8 { Shade c0 : 2; Shade c1 : 2; Shade c2 : 2; Shade c3 : 2; }
 
 // One entry of object attribute memory: a hardware sprite. The screen's top left corner is
@@ -15,6 +21,7 @@ public struct Obj { u8 y; u8 x; u8 tile; u8 flags; }
 
 public u8 P1 at(0xFF00);
 public Lcdc LCDC at(0xFF40);
+public Stat STAT at(0xFF41);
 public u8 SCY at(0xFF42);
 public u8 SCX at(0xFF43);
 public u8 LY at(0xFF44);
@@ -22,6 +29,7 @@ public Palette BGP at(0xFF47);
 public Palette OBP0 at(0xFF48);
 public u8 TILES[384][16] at(0x8000);
 public u8 MAP[32][32] at(0x9800);
+public u8 MAP_HI[32][32] at(0x9C00);
 public Obj OAM[40] at(0xFE00);
 
 // Button bits from `read_pad`.
@@ -69,11 +77,12 @@ public void put_glyph(u16 tile, u8 rows[8], Shade s) {
     }
 }
 
-// Fills the background map with tile `t` and hides every object. Call with the LCD off.
+// Fills both background maps with tile `t` and hides every object. Call with the LCD off.
 public void clear_screen(u8 t) {
     for (u8 y = 0; y < 32; y++) {
         for (u8 x = 0; x < 32; x++) {
             MAP[y][x] = t;
+            MAP_HI[y][x] = t;
         }
     }
     for (u8 i = 0; i < 40; i++) {
