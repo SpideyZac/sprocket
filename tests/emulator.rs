@@ -612,6 +612,14 @@ struct Gen {
     /// Helper functions so far: name, parameter types, and return type.
     fns: Vec<(String, Vec<&'static str>, &'static str)>,
     depth: u32,
+    /// Struct variables in scope.
+    structs: Vec<String>,
+    /// Boolean variables in scope.
+    bools: Vec<String>,
+    /// Variables nothing may assign, such as loop counters.
+    fixed: Vec<String>,
+    /// Names made so far.
+    names: u32,
 }
 
 const TYPES: [&str; 6] = ["u8", "i8", "u16", "i16", "fix8_8", "fix4_4"];
@@ -747,7 +755,7 @@ impl Gen {
 
     fn cond(&mut self) -> String {
         self.depth += 1;
-        let c = match self.below(if self.depth > 3 { 1 } else { 4 }) {
+        let c = match self.below(if self.depth > 3 { 1 } else { 5 }) {
             0 | 1 => {
                 let ty = self.pick(&TYPES);
                 let op = self.pick(&["==", "!=", "<", ">", "<=", ">="]);
@@ -761,20 +769,45 @@ impl Gen {
                 let b = self.cond();
                 format!("({a} {op} {b})")
             }
+            3 if !self.bools.is_empty() => {
+                let i = self.below(self.bools.len());
+                self.bools[i].clone()
+            }
             _ => format!("(!{})", self.cond()),
         };
         self.depth -= 1;
         c
     }
 
+    fn scope(&self) -> (usize, usize, usize) {
+        (self.vars.len(), self.structs.len(), self.bools.len())
+    }
+
+    fn end_scope(&mut self, s: (usize, usize, usize)) {
+        self.vars.truncate(s.0);
+        self.structs.truncate(s.1);
+        self.bools.truncate(s.2);
+    }
+
+    fn block(&mut self, n: usize, out: &mut String, indent: &str) {
+        let s = self.scope();
+        self.stmts(n, out, &format!("{indent}    "));
+        self.end_scope(s);
+    }
+
+    fn fresh(&mut self, prefix: &str) -> String {
+        self.names += 1;
+        format!("{prefix}{}", self.names)
+    }
+
     fn stmts(&mut self, n: usize, out: &mut String, indent: &str) {
         let nested = indent.len() >= 12;
         for _ in 0..n {
-            match self.below(if nested { 4 } else { 6 }) {
+            match self.below(if nested { 9 } else { 14 }) {
                 0 | 1 => {
                     let ty = self.pick(&TYPES);
                     let e = self.expr(ty);
-                    let name = format!("v{}", self.vars.len());
+                    let name = self.fresh("v");
                     *out += &format!("{indent}{ty} {name} = {e};\n");
                     self.vars.push((name, ty));
                 }
@@ -796,25 +829,137 @@ impl Gen {
                     *out += &format!("{indent}g_{ty} {op} {e};\n");
                 }
                 4 => {
+                    let targets: Vec<(String, &'static str)> = self
+                        .vars
+                        .iter()
+                        .filter(|(n, _)| !n.starts_with("g_") && !self.fixed.contains(n))
+                        .cloned()
+                        .collect();
+                    if targets.is_empty() {
+                        continue;
+                    }
+                    let (name, ty) = targets[self.below(targets.len())].clone();
+                    let e = self.expr(ty);
+                    let ops: &[&str] = if ty.starts_with("fix") {
+                        &["=", "+=", "-="]
+                    } else {
+                        &["=", "+=", "-=", "^=", "|=", "&="]
+                    };
+                    let op = self.pick(ops);
+                    *out += &format!("{indent}{name} {op} {e};\n");
+                }
+                5 => {
                     let c = self.cond();
-                    let saved = self.vars.len();
                     *out += &format!("{indent}if ({c}) {{\n");
-                    self.stmts(2, out, &format!("{indent}    "));
-                    self.vars.truncate(saved);
+                    self.block(2, out, indent);
                     *out += &format!("{indent}}} else {{\n");
-                    self.stmts(1, out, &format!("{indent}    "));
-                    self.vars.truncate(saved);
+                    self.block(1, out, indent);
+                    *out += &format!("{indent}}}\n");
+                }
+                6 => {
+                    let e = self.expr("u8");
+                    let name = self.fresh("s");
+                    let init = match self.below(3) {
+                        0 => format!("make({e})"),
+                        1 => "g_s".to_string(),
+                        _ => {
+                            let b = self.expr("i16");
+                            let c0 = self.expr("u16");
+                            format!("{{{e}, {b}, {{{c0}, (u16)7}}}}")
+                        }
+                    };
+                    *out += &format!("{indent}S {name} = {init};\n");
+                    self.vars.push((format!("{name}.a"), "u8"));
+                    self.vars.push((format!("{name}.b"), "i16"));
+                    let i = self.below(2);
+                    self.vars.push((format!("{name}.c[{i}]"), "u16"));
+                    self.structs.push(name);
+                }
+                7 => {
+                    let mut all = self.structs.clone();
+                    all.push("g_s".into());
+                    let s = all[self.below(all.len())].clone();
+                    let k = self.expr("u8");
+                    *out += &format!("{indent}touch(&{s}, {k});\n");
+                }
+                8 => {
+                    let locals: Vec<String> = self
+                        .vars
+                        .iter()
+                        .filter(|(n, t)| *t == "u8" && n.starts_with('v') && !n.contains('.'))
+                        .map(|(n, _)| n.clone())
+                        .collect();
+                    let target = if locals.is_empty() || self.below(2) == 0 {
+                        let i = self.expr("u8");
+                        format!("arr_u8[{i} % 9]")
+                    } else {
+                        locals[self.below(locals.len())].clone()
+                    };
+                    let name = self.fresh("q");
+                    *out += &format!("{indent}u8* {name} = &{target};\n");
+                    self.vars.push((format!("*{name}"), "u8"));
+                }
+                9 => {
+                    let c = self.cond();
+                    let name = self.fresh("b");
+                    *out += &format!("{indent}bool {name} = {c};\n");
+                    self.bools.push(name);
+                }
+                10 => {
+                    let k = 1 + self.below(4);
+                    let s = self.scope();
+                    let name = self.fresh("i");
+                    *out += &format!("{indent}for (u8 {name} = 0; {name} < {k}; {name}++) {{\n");
+                    self.vars.push((name.clone(), "u8"));
+                    self.fixed.push(name);
+                    self.block(2, out, indent);
+                    self.end_scope(s);
+                    *out += &format!("{indent}}}\n");
+                }
+                11 => {
+                    let k = 1 + self.below(5);
+                    let name = self.fresh("w");
+                    let s = self.scope();
+                    *out += &format!("{indent}u16 {name} = {k};\n");
+                    *out += &format!("{indent}while ({name} != 0) {{\n");
+                    let inner = format!("{indent}    ");
+                    *out += &format!("{inner}{name}--;\n");
+                    self.vars.push((name.clone(), "u16"));
+                    self.fixed.push(name);
+                    self.block(1, out, indent);
+                    let c = self.cond();
+                    let jump = self.pick(&["break", "continue"]);
+                    *out += &format!("{inner}if ({c}) {{ {jump}; }}\n");
+                    self.block(1, out, indent);
+                    self.end_scope(s);
+                    *out += &format!("{indent}}}\n");
+                }
+                12 => {
+                    let e = self.expr("u8");
+                    *out += &format!("{indent}switch ({e} % 4) {{\n");
+                    for label in ["case 0, 1:", "case 2:", "default:"] {
+                        *out += &format!("{indent}    {label} {{\n");
+                        self.block(1, out, &format!("{indent}    "));
+                        *out += &format!("{indent}    }}\n");
+                    }
                     *out += &format!("{indent}}}\n");
                 }
                 _ => {
-                    let k = 1 + self.below(4);
-                    let saved = self.vars.len();
-                    let name = format!("i{}", self.vars.len());
-                    *out += &format!("{indent}for (u8 {name} = 0; {name} < {k}; {name}++) {{\n");
-                    self.vars.push((name, "u8"));
-                    self.stmts(2, out, &format!("{indent}    "));
-                    self.vars.truncate(saved);
-                    *out += &format!("{indent}}}\n");
+                    let ty = self.pick(&["u8", "i8", "u16", "i16"]);
+                    let name = self.fresh("d");
+                    let e = self.expr(ty);
+                    *out += &format!("{indent}{ty} {name} = {e};\n");
+                    *out += &format!("{indent}do {{\n");
+                    self.vars.push((name.clone(), ty));
+                    self.fixed.push(name.clone());
+                    self.block(1, out, indent);
+                    *out += &format!("{indent}    {name} >>= 1;\n");
+                    let stop = if ty.starts_with('i') {
+                        format!("{name} != 0 && {name} != -1")
+                    } else {
+                        format!("{name} != 0")
+                    };
+                    *out += &format!("{indent}}} while ({stop});\n");
                 }
             }
         }
@@ -826,17 +971,35 @@ impl Gen {
             vars: Vec::new(),
             fns: Vec::new(),
             depth: 0,
+            structs: Vec::new(),
+            bools: Vec::new(),
+            fixed: Vec::new(),
+            names: 0,
         };
-        let mut src = String::new();
+        let mut src = String::from(
+            "struct S { u8 a; i16 b; u16 c[2]; }
+S g_s = {1, -2, {3, 4}};
+void touch(S* p, u8 k) { p.a += k; p.c[k % 2] ^= (u16)p.b; p.b -= (i16)p.a; }
+S make(u8 k) { S r = {k, (i16)k * -3, {(u16)k << 4, 9}}; return r; }
+",
+        );
         for ty in TYPES {
             src += &format!("{ty} g_{ty} = {}; {ty} arr_{ty}[9];\n", g.literal(ty));
         }
-        let globals: Vec<(String, &'static str)> =
+        let mut globals: Vec<(String, &'static str)> =
             TYPES.iter().map(|t| (format!("g_{t}"), *t)).collect();
+        globals.extend([
+            ("g_s.a".to_string(), "u8"),
+            ("g_s.b".to_string(), "i16"),
+            ("g_s.c[1]".to_string(), "u16"),
+        ]);
         for f in 0..3 {
             let ret = g.pick(&TYPES);
             let params: Vec<&'static str> = (0..1 + g.below(3)).map(|_| g.pick(&TYPES)).collect();
             g.vars = globals.clone();
+            g.structs.clear();
+            g.bools.clear();
+            g.fixed.clear();
             let mut body = String::new();
             let sig: Vec<String> = params
                 .iter()
@@ -855,6 +1018,9 @@ impl Gen {
             g.fns.push((format!("f{f}"), params, ret));
         }
         g.vars = globals;
+        g.structs.clear();
+        g.bools.clear();
+        g.fixed.clear();
         let mut body = String::new();
         g.stmts(6, &mut body, "    ");
         let r = g.expr("u16");
