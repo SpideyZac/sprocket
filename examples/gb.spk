@@ -1,0 +1,82 @@
+// Hardware registers and helpers shared by the other examples: `import "gb.spk";`.
+
+public enum Shade { White, Light, Dark, Black }
+
+public bits Lcdc: u8 {
+    bool bg_on; bool obj_on; bool tall_objs; bool bg_map_hi;
+    bool tiles_lo; bool win_on; bool win_map_hi; bool lcd_on;
+}
+
+public bits Palette: u8 { Shade c0 : 2; Shade c1 : 2; Shade c2 : 2; Shade c3 : 2; }
+
+// One entry of object attribute memory: a hardware sprite. The screen's top left corner is
+// at y = 16, x = 8.
+public struct Obj { u8 y; u8 x; u8 tile; u8 flags; }
+
+public u8 P1 at(0xFF00);
+public Lcdc LCDC at(0xFF40);
+public u8 SCY at(0xFF42);
+public u8 SCX at(0xFF43);
+public u8 LY at(0xFF44);
+public Palette BGP at(0xFF47);
+public Palette OBP0 at(0xFF48);
+public u8 TILES[384][16] at(0x8000);
+public u8 MAP[32][32] at(0x9800);
+public Obj OAM[40] at(0xFE00);
+
+// Button bits from `read_pad`.
+public const u8 RIGHT = 1;
+public const u8 LEFT = 2;
+public const u8 UP = 4;
+public const u8 DOWN = 8;
+public const u8 A = 16;
+public const u8 B = 32;
+public const u8 SELECT = 64;
+public const u8 START = 128;
+
+// Waits for the start of the next vblank, when VRAM and OAM are free to change.
+public void wait_vblank() {
+    while (LY == 144) {}
+    while (LY != 144) {}
+}
+
+// Turns the LCD off, which the hardware only allows during vblank. VRAM and OAM can be filled
+// freely while it is off.
+public void lcd_off() {
+    wait_vblank();
+    LCDC = {};
+}
+
+// The pressed buttons, one bit each.
+public u8 read_pad() {
+    P1 = 0x20;
+    u8 dpad = ~P1 & 0x0F;
+    P1 = 0x10;
+    u8 buttons = ~P1 & 0x0F;
+    P1 = 0x30;
+    return dpad | (buttons << 4);
+}
+
+// Copies a one-bit-per-pixel glyph into a tile in shade `s`.
+public void put_glyph(u16 tile, u8 rows[8], Shade s) {
+    u8 lo = 0;
+    u8 hi = 0;
+    if (s == Shade.Light || s == Shade.Black) { lo = 0xFF; }
+    if (s == Shade.Dark || s == Shade.Black) { hi = 0xFF; }
+    for (u8 r = 0; r < 8; r++) {
+        TILES[tile][r * 2] = rows[r] & lo;
+        TILES[tile][r * 2 + 1] = rows[r] & hi;
+    }
+}
+
+// Fills the background map with tile `t` and hides every object. Call with the LCD off.
+public void clear_screen(u8 t) {
+    for (u8 y = 0; y < 32; y++) {
+        for (u8 x = 0; x < 32; x++) {
+            MAP[y][x] = t;
+        }
+    }
+    for (u8 i = 0; i < 40; i++) {
+        OAM[i].y = 0;
+    }
+}

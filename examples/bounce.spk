@@ -1,0 +1,59 @@
+// A ball bounces around the screen as a hardware object, moving with fixed-point velocity and
+// falling under gravity. Press A to kick it back up.
+
+import "gb.spk";
+
+const u8 BALL[8] = {0x3C, 0x7E, 0xFF, 0xFF, 0xFF, 0xFF, 0x7E, 0x3C};
+const u8 SHINE[8] = {0x00, 0x18, 0x30, 0x20, 0x00, 0x00, 0x00, 0x00};
+const u8 BRICK[8] = {0xFF, 0x80, 0x80, 0x80, 0xFF, 0x08, 0x08, 0x08};
+
+struct Ball { fix9_7 x; fix9_7 y; fix9_7 vx; fix9_7 vy; }
+
+// Screen limits for the ball's top left corner, in pixels.
+const i16 RIGHT_EDGE = 152;
+const i16 FLOOR = 128;
+
+void step(Ball* b, bool kick) {
+    b.vy += (fix9_7)1 / 8;
+    if (kick) {
+        b.vy = -4;
+    }
+    b.x += b.vx;
+    b.y += b.vy;
+    if ((i16)b.x < 0 || (i16)b.x > RIGHT_EDGE) {
+        b.vx = -b.vx;
+        b.x += b.vx;
+    }
+    if ((i16)b.y > FLOOR) {
+        b.y = (fix9_7)FLOOR;
+        // Lose a little height on every bounce.
+        b.vy = -b.vy * 7 / 8;
+    }
+}
+
+void main() {
+    lcd_off();
+    for (u8 r = 0; r < 8; r++) {
+        // Color 3 for the ball, color 1 where it shines.
+        TILES[1][r * 2] = BALL[r];
+        TILES[1][r * 2 + 1] = BALL[r] & ~SHINE[r];
+    }
+    put_glyph(2, BRICK, Shade.Dark);
+    clear_screen(0);
+    for (u8 x = 0; x < 20; x++) {
+        MAP[17][x] = 2;
+    }
+    BGP = { .c0 = Shade.White, .c1 = Shade.Light, .c2 = Shade.Dark, .c3 = Shade.Black };
+    OBP0 = { .c0 = Shade.White, .c1 = Shade.Light, .c2 = Shade.Dark, .c3 = Shade.Black };
+    LCDC = { .lcd_on = true, .bg_on = true, .obj_on = true, .tiles_lo = true };
+
+    Ball ball = {(fix9_7)8, (fix9_7)16, (fix9_7)3 / 2, (fix9_7)0};
+    bool was_down = false;
+    while (true) {
+        bool down = (read_pad() & A) != 0;
+        step(&ball, down && !was_down);
+        was_down = down;
+        wait_vblank();
+        OAM[0] = {(u8)(i16)ball.y + 16, (u8)(i16)ball.x + 8, 1, 0};
+    }
+}

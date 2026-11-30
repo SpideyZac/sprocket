@@ -1,0 +1,201 @@
+//! Builds every example at each optimization level and plays it in the built-in emulator, checking
+//! what ends up on screen. Set `SPRK_SHOTS=<dir>` to save the final screens as PNG files.
+
+use std::path::{Path, PathBuf};
+
+use sprk::codegen::{self, OptLevel, Options};
+use sprk::emu::{Gameboy, HEIGHT, WIDTH, button};
+use sprk::{build, load, sema};
+
+fn examples() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("examples")
+}
+
+fn rom(name: &str, opt: OptLevel) -> Vec<u8> {
+    let path = examples().join(name);
+    let (files, diags) = load::load(&path, |p| std::fs::read_to_string(p)).unwrap();
+    assert!(diags.is_empty(), "{name}: {diags:#?}");
+    let (program, diags) = sema::check(&files);
+    let msgs: Vec<_> = diags.iter().map(|(_, d)| &d.message).collect();
+    assert!(msgs.is_empty(), "{name}: {msgs:#?}");
+    let module = build::build(&files, &program);
+    codegen::compile(
+        &module,
+        &Options {
+            opt,
+            ..Options::default()
+        },
+    )
+    .unwrap_or_else(|e| panic!("{name}: {e}"))
+    .bytes
+}
+
+/// Runs an example at both optimization levels, calling `play` with each machine.
+fn play(name: &str, mut play: impl FnMut(&mut Gameboy, OptLevel)) {
+    for opt in [OptLevel::O0, OptLevel::O1] {
+        let mut gb = Gameboy::new(rom(name, opt)).unwrap();
+        play(&mut gb, opt);
+        if let Ok(dir) = std::env::var("SPRK_SHOTS") {
+            let file = format!("{}-{opt:?}.png", name.trim_end_matches(".spk"));
+            std::fs::write(Path::new(&dir).join(file), png(gb.screen())).unwrap();
+        }
+    }
+}
+
+fn frames(gb: &mut Gameboy, n: u32) {
+    for _ in 0..n {
+        gb.run_frame();
+    }
+}
+
+/// Runs until the screen stops changing between frames, for at most `limit` frames.
+fn settle(gb: &mut Gameboy, limit: u32) {
+    let mut last = Vec::new();
+    for _ in 0..limit {
+        gb.run_frame();
+        if gb.bus.peek(0xFF40) & 0x80 != 0 && gb.screen() == last {
+            return;
+        }
+        last = gb.screen().to_vec();
+    }
+    panic!("the screen kept changing for {limit} frames");
+}
+
+fn shade(gb: &Gameboy, x: usize, y: usize) -> u8 {
+    gb.screen()[y * WIDTH + x]
+}
+
+/// The bounding box (left, top, right, bottom) of pixels in `shades` within a region.
+fn find(gb: &Gameboy, shades: &[u8], top: usize, bottom: usize) -> Option<[usize; 4]> {
+    let mut b: Option<[usize; 4]> = None;
+    for y in top..bottom {
+        for x in 0..WIDTH {
+            if shades.contains(&shade(gb, x, y)) {
+                let r = b.get_or_insert([x, y, x, y]);
+                *r = [r[0].min(x), r[1].min(y), r[2].max(x), r[3].max(y)];
+            }
+        }
+    }
+    b
+}
+
+/// Every `.spk` file in `examples/` is a program or a module some program imports, and each
+/// program has a test here.
+#[test]
+fn every_example_is_tested() {
+    let mut names: Vec<String> = std::fs::read_dir(examples())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n.ends_with(".spk"))
+        .collect();
+    names.sort();
+    let src = include_str!("examples.rs");
+    for name in names {
+        let quoted = format!("\"{name}\"");
+        let imported = std::fs::read_dir(examples()).unwrap().any(|e| {
+            std::fs::read_to_string(e.unwrap().path())
+                .unwrap()
+                .contains(&format!("import {quoted}"))
+        });
+        assert!(
+            imported || src.contains(&format!("play({quoted}")),
+            "examples/{name} has no test in tests/examples.rs"
+        );
+    }
+}
+
+#[test]
+fn hello() {
+    play("hello.spk", |gb, _| {
+        settle(gb, 600);
+        let text = find(gb, &[3], 0, HEIGHT).expect("text on screen");
+        assert_eq!(
+            text,
+            [33, 64, 124, 70],
+            "HELLO WORLD! on map row 8, columns 4-15"
+        );
+        assert!(gb.idle(), "main returned");
+    });
+}
+
+#[test]
+fn bounce() {
+    play("bounce.spk", |gb, opt| {
+        frames(gb, 300);
+        let floor = find(gb, &[2], 136, 144).expect("bricks");
+        assert_eq!(
+            (floor[1], floor[3]),
+            (136, 143),
+            "{opt:?}: bricks along the bottom row"
+        );
+        let ball = |gb: &Gameboy| find(gb, &[3], 0, 136).expect("the ball");
+        let a = ball(gb);
+        assert_eq!((a[2] - a[0], a[3] - a[1]), (7, 7), "{opt:?}: an 8x8 ball");
+        assert!(find(gb, &[1], 0, 136).is_some(), "{opt:?}: it shines");
+        frames(gb, 2);
+        assert_ne!(ball(gb), a, "{opt:?}: the ball moves");
+        // Let it come to rest on the floor, then kick it.
+        frames(gb, 1200);
+        let rest = ball(gb);
+        assert!(rest[3] >= 130, "{opt:?}: resting on the floor: {rest:?}");
+        gb.set_buttons(button::A);
+        frames(gb, 20);
+        gb.set_buttons(0);
+        assert!(ball(gb)[3] < 100, "{opt:?}: kicked up high");
+    });
+}
+
+/// Encodes shades as a grayscale PNG with uncompressed deflate blocks.
+fn png(shades: &[u8]) -> Vec<u8> {
+    fn crc(data: &[u8]) -> u32 {
+        let mut c = !0u32;
+        for &b in data {
+            c ^= u32::from(b);
+            for _ in 0..8 {
+                c = if c & 1 != 0 {
+                    0xEDB8_8320 ^ (c >> 1)
+                } else {
+                    c >> 1
+                };
+            }
+        }
+        !c
+    }
+    fn chunk(out: &mut Vec<u8>, kind: &[u8], data: &[u8]) {
+        out.extend((data.len() as u32).to_be_bytes());
+        let start = out.len();
+        out.extend(kind);
+        out.extend(data);
+        let c = crc(&out[start..]);
+        out.extend(c.to_be_bytes());
+    }
+    let mut raw = Vec::new();
+    for row in shades.chunks(WIDTH) {
+        raw.push(0);
+        raw.extend(row.iter().map(|&s| 255 - s * 85));
+    }
+    let mut z = vec![0x78, 0x01];
+    let blocks: Vec<&[u8]> = raw.chunks(0xFFFF).collect();
+    for (i, b) in blocks.iter().enumerate() {
+        z.push(u8::from(i + 1 == blocks.len()));
+        let len = b.len() as u16;
+        z.extend(len.to_le_bytes());
+        z.extend((!len).to_le_bytes());
+        z.extend(*b);
+    }
+    let (mut a, mut b) = (1u32, 0u32);
+    for &x in &raw {
+        a = (a + u32::from(x)) % 65521;
+        b = (b + a) % 65521;
+    }
+    z.extend(((b << 16) | a).to_be_bytes());
+    let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+    let mut ihdr = Vec::new();
+    ihdr.extend((WIDTH as u32).to_be_bytes());
+    ihdr.extend((HEIGHT as u32).to_be_bytes());
+    ihdr.extend([8, 0, 0, 0, 0]);
+    chunk(&mut out, b"IHDR", &ihdr);
+    chunk(&mut out, b"IDAT", &z);
+    chunk(&mut out, b"IEND", &[]);
+    out
+}
