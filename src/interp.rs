@@ -236,7 +236,7 @@ impl<'m, I: Io> Interp<'m, I> {
                         let w = width(*dst);
                         let bw = match b {
                             Operand::Reg(r) => width(*r),
-                            Operand::Imm(_) => w,
+                            Operand::Imm(_) => Width::W16,
                         };
                         regs[dst.0 as usize] = binary(*op, w, val(&regs, *a), val(&regs, *b), bw);
                     }
@@ -523,6 +523,8 @@ mod tests {
             0
         );
         assert_eq!(ret("u16 main(u16 a) { a <<= 20; return a; }", &[1]), 0);
+        assert_eq!(ret("u8 main(u8 a) { return a << 256; }", &[1]), 0);
+        assert_eq!(ret("i8 main(i8 a) { return a >> 0x100; }", &[0x80]), 0xFF);
         assert_eq!(
             ret("u16 main(u8 n) { u16 x = 1 << n; return x; }", &[12]),
             4096
