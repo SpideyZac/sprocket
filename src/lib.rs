@@ -13,6 +13,7 @@ pub mod json;
 pub mod lexer;
 pub mod load;
 pub mod lower;
+pub mod narrow;
 pub mod opt;
 pub mod parser;
 pub mod peephole;

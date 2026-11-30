@@ -57,6 +57,15 @@ pub enum Operand {
     Imm(u16),
 }
 
+impl Operand {
+    pub fn reg(self) -> Option<VReg> {
+        match self {
+            Operand::Reg(r) => Some(r),
+            Operand::Imm(_) => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Base {
     Global(GlobalId),
@@ -451,6 +460,31 @@ impl Inst {
             | Inst::Halt
             | Inst::SetIme(_)
             | Inst::OamDma(_) => Vec::new(),
+        }
+    }
+
+    /// Every address the instruction uses.
+    pub fn addrs_mut(&mut self) -> Vec<&mut Addr> {
+        match self {
+            Inst::AddrOf { addr, .. } | Inst::Load { addr, .. } | Inst::Store { addr, .. } => {
+                vec![addr]
+            }
+            Inst::MemCopy { dst, src, .. } => vec![dst, src],
+            Inst::MemSet { dst, .. } => vec![dst],
+            Inst::Call { args, dst, .. } => {
+                let mut out: Vec<&mut Addr> = args
+                    .iter_mut()
+                    .filter_map(|a| match a {
+                        Arg::Mem(a) => Some(a),
+                        Arg::Value(_) => None,
+                    })
+                    .collect();
+                if let Some(Dest::Mem(a)) = dst {
+                    out.push(a);
+                }
+                out
+            }
+            _ => Vec::new(),
         }
     }
 

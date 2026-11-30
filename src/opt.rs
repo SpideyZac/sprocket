@@ -140,7 +140,13 @@ pub fn optimize(m: &mut Module, level: OptLevel) -> Report {
         crate::inline::run(m, level, &mut report);
         local(m);
         for f in &mut m.fns {
-            if crate::range::run(f, &mut report) {
+            if crate::range::run(f, &mut report, false) {
+                while fold(f) | simplify_cfg(f) | remove_dead(f) {}
+            }
+            if crate::narrow::run(f, &mut report) {
+                while fold(f) | simplify_cfg(f) | remove_dead(f) {}
+            }
+            if crate::range::run(f, &mut report, true) {
                 while fold(f) | simplify_cfg(f) | remove_dead(f) {}
             }
         }

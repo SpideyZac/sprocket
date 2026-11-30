@@ -69,7 +69,7 @@ impl Range {
     }
 
     /// The smallest and largest value read as unsigned.
-    fn unsigned(self) -> (i64, i64) {
+    pub fn unsigned(self) -> (i64, i64) {
         if self.lo <= self.hi {
             (i64::from(self.lo), i64::from(self.hi))
         } else {
@@ -355,9 +355,9 @@ pub fn refine(op: CmpOp, w: Width, a: Range, b: Range, holds: bool) -> Option<(R
 }
 
 /// Each register's range, or `None` when no path seen so far has written it.
-type State = Vec<Option<Range>>;
+pub(crate) type State = Vec<Option<Range>>;
 
-fn get(f: &Function, state: &State, o: Operand, w: Width) -> Range {
+pub(crate) fn get(f: &Function, state: &State, o: Operand, w: Width) -> Range {
     match o {
         Operand::Imm(v) => Range::exact(v & w.mask()),
         Operand::Reg(r) => state[r.0 as usize].unwrap_or(Range::full(f.vregs[r.0 as usize])),
@@ -372,7 +372,7 @@ fn width_of(f: &Function, o: Operand, default: Width) -> Width {
 }
 
 /// The range an instruction gives its destination.
-fn transfer(f: &Function, inst: &Inst, state: &mut State) {
+pub(crate) fn transfer(f: &Function, inst: &Inst, state: &mut State) {
     let Some(d) = inst.def() else { return };
     let w = f.vregs[d.0 as usize];
     let r = match *inst {
@@ -408,7 +408,7 @@ fn transfer(f: &Function, inst: &Inst, state: &mut State) {
 
 /// The comparison a branch tests, when it is computed in the branch's own block and its
 /// operands are not written between it and the branch.
-fn tested(block: &Block) -> Option<(CmpOp, Width, Operand, Operand)> {
+fn tested(block: &Block) -> Option<(usize, CmpOp, Width, Operand, Operand)> {
     let Term::Branch {
         cond: Operand::Reg(c),
         ..
@@ -427,7 +427,39 @@ fn tested(block: &Block) -> Option<(CmpOp, Width, Operand, Operand)> {
         Operand::Reg(r) => block.insts[at + 1..].iter().any(|i| i.def() == Some(r)),
         Operand::Imm(_) => false,
     };
-    (!written(a) && !written(b)).then_some((op, width, a, b))
+    (!written(a) && !written(b)).then_some((at, op, width, a, b))
+}
+
+/// The register `x` copies or converts, if `x` was last written before `insts[at]` from one
+/// that keeps its value to the end of the block.
+fn source(block: &Block, at: usize, x: VReg) -> Option<(VReg, Option<Conv>)> {
+    let def = block.insts[..at].iter().rposition(|i| i.def() == Some(x))?;
+    let (y, conv) = match block.insts[def] {
+        Inst::Copy {
+            src: Operand::Reg(y),
+            ..
+        } => (y, None),
+        Inst::Conv {
+            op,
+            src: Operand::Reg(y),
+            ..
+        } => (y, Some(op)),
+        _ => return None,
+    };
+    let kept = !block.insts[def + 1..].iter().any(|i| i.def() == Some(y));
+    kept.then_some((y, conv))
+}
+
+/// What `y` can be, given that `x` made from it by `conv` lies in `rx`.
+fn back_through(f: &Function, y: VReg, how: Option<Conv>, rx: Range, ry: Range) -> Option<Range> {
+    let w = f.vregs[y.0 as usize];
+    match how {
+        None => ry.meet(rx, w),
+        // Truncating undoes both extensions.
+        Some(Conv::Zext | Conv::Sext) => ry.meet(conv(Conv::Trunc, rx), w),
+        Some(Conv::Trunc) if ry.unsigned().1 <= 0xFF => ry.meet(rx, w),
+        Some(Conv::Trunc) => Some(ry),
+    }
 }
 
 /// The state on each edge out of a block whose instructions left `state`; `None` for an edge
@@ -441,12 +473,18 @@ fn edges(f: &Function, block: &Block, state: &State) -> Vec<(BlockId, Option<Sta
                 let possible = if holds { c.hi > 0 } else { c.lo == 0 };
                 let mut s = state.clone();
                 let mut ok = possible;
-                if let (true, Some((op, w, a, b))) = (ok, tested(block)) {
+                if let (true, Some((at, op, w, a, b))) = (ok, tested(block)) {
                     match refine(op, w, get(f, state, a, w), get(f, state, b, w), holds) {
                         Some((ra, rb)) => {
                             for (o, r) in [(a, ra), (b, rb)] {
-                                if let Operand::Reg(x) = o {
-                                    s[x.0 as usize] = Some(r);
+                                let Operand::Reg(x) = o else { continue };
+                                s[x.0 as usize] = Some(r);
+                                if let Some((y, conv)) = source(block, at, x) {
+                                    let ry = get(f, state, Operand::Reg(y), f.vregs[y.0 as usize]);
+                                    match back_through(f, y, conv, r, ry) {
+                                        Some(r) => s[y.0 as usize] = Some(r),
+                                        None => ok = false,
+                                    }
                                 }
                             }
                         }
@@ -577,7 +615,7 @@ fn loop_headers(f: &Function) -> Vec<bool> {
 }
 
 /// Each block's entry state; `None` for blocks no path reaches.
-pub fn analyze(f: &Function) -> Vec<Option<State>> {
+pub(crate) fn analyze(f: &Function) -> Vec<Option<State>> {
     let n = f.blocks.len();
     let mut entry: State = vec![None; f.vregs.len()];
     for p in &f.params {
@@ -660,8 +698,10 @@ pub fn analyze(f: &Function) -> Vec<Option<State>> {
     ins
 }
 
-/// Uses the ranges to simplify comparisons and branches. Returns whether anything changed.
-pub fn run(f: &mut Function, report: &mut Report) -> bool {
+/// Uses the ranges to simplify comparisons and branches. With `bytes_too`, 16-bit comparisons of
+/// values that fit in a byte become 8-bit ones of their low bytes; later analyses cannot see
+/// through those, so that comes last. Returns whether anything changed.
+pub fn run(f: &mut Function, report: &mut Report, bytes_too: bool) -> bool {
     let ins = analyze(f);
     let mut changed = false;
     let mut checks = 0;
@@ -702,7 +742,11 @@ pub fn run(f: &mut Function, report: &mut Report) -> bool {
                         unsigned += 1;
                         changed = true;
                     }
-                    if *width == Width::W16 && ra.unsigned().1 <= 0xFF && rb.unsigned().1 <= 0xFF {
+                    if bytes_too
+                        && *width == Width::W16
+                        && ra.unsigned().1 <= 0xFF
+                        && rb.unsigned().1 <= 0xFF
+                    {
                         for o in [a, rhs] {
                             if let Operand::Reg(r) = *o {
                                 let t = VReg(f.vregs.len() as u32);
