@@ -81,7 +81,7 @@ impl OptLevel {
     }
 }
 
-/// What the optimizer did, and what it chose not to do and why, by function.
+/// What the optimizer did, and what it chose not to do and why, by function or global.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Report {
     pub notes: Vec<Note>,
@@ -89,7 +89,7 @@ pub struct Report {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Note {
-    /// The function the note is about.
+    /// The function or global the note is about.
     pub func: String,
     pub text: String,
 }

@@ -82,7 +82,7 @@ fn bases(inst: &Inst) -> Vec<VReg> {
 }
 
 /// Loop nesting depth of each block.
-fn loop_depth(f: &Function) -> Vec<u32> {
+pub(crate) fn loop_depth(f: &Function) -> Vec<u32> {
     let n = f.blocks.len();
     let preds = f.preds();
     let mut depth = vec![0; n];

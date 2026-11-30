@@ -12,6 +12,7 @@ use crate::ir::{
     self, Addr, Arg, Base, BinOp, CmpOp, Conv, Dest, FnId, GlobalId, Inst, Operand, Param, Ret,
     RetVal, Term, UnOp, VReg, Width,
 };
+use crate::opt::Report;
 use crate::regalloc::{self, Home};
 use crate::sm83::{self, Alu, Cond, Ind, Label, Op, R8, R16, Rot, Stk, Word};
 
@@ -29,6 +30,8 @@ pub struct Rom {
     pub bytes: Vec<u8>,
     /// Where each IR global lives.
     pub globals: Vec<u16>,
+    /// What the optimizer did.
+    pub report: Report,
 }
 
 const WRAM: u16 = 0xC000;
@@ -85,6 +88,13 @@ impl Item {
             Item::Bytes(b) => b.len(),
             Item::Word(_) => 2,
         }
+    }
+}
+
+fn word_add(w: Word, by: u16) -> Word {
+    match w {
+        Word::Abs(a) => Word::Abs(a.wrapping_add(by)),
+        Word::Label(l, off) => Word::Label(l, off.wrapping_add(by)),
     }
 }
 
@@ -255,14 +265,156 @@ fn reachable(m: &ir::Module, main: FnId) -> Vec<bool> {
     seen
 }
 
+/// What goes in high RAM besides the `fast_ram` globals: these globals, and the register frames
+/// of these functions.
+struct Hram {
+    globals: Vec<bool>,
+    fns: Vec<bool>,
+}
+
+/// Chooses what to put in `free` bytes of high RAM, where `ldh` reaches a byte with one byte and
+/// cycle less. Globals are weighed by their accesses at fixed addresses, and register frames by
+/// their accesses and by the arguments callers write there, each access counted ten times per
+/// loop around it, and ten times more or less in `hot` or `cold` functions. The densest go in
+/// first while they fit; frames that never run together share bytes.
+fn plan_hram(
+    m: &ir::Module,
+    allocs: &[regalloc::Alloc],
+    live: &[bool],
+    free: u32,
+    report: &mut Report,
+) -> Hram {
+    let mut gweight = vec![0u64; m.globals.len()];
+    let mut fweight = vec![0u64; m.fns.len()];
+    for (fi, f) in m.fns.iter().enumerate() {
+        if !live[fi] {
+            continue;
+        }
+        let heat = |w: u64| match f.hints.heat {
+            ir::Heat::Hot => w * 10,
+            ir::Heat::Cold => w.div_ceil(10),
+            ir::Heat::Normal => w,
+        };
+        let in_memory = |r: VReg| matches!(allocs[fi].homes[r.0 as usize], Home::Mem(_));
+        for (block, depth) in f.blocks.iter().zip(regalloc::loop_depth(f)) {
+            let w = heat(10u64.pow(depth.min(4)));
+            for inst in &block.insts {
+                match inst {
+                    Inst::Load {
+                        addr:
+                            Addr {
+                                base: Base::Global(g),
+                                ..
+                            },
+                        ..
+                    }
+                    | Inst::Store {
+                        addr:
+                            Addr {
+                                base: Base::Global(g),
+                                ..
+                            },
+                        ..
+                    } => gweight[g.0] += w,
+                    Inst::Call { func, args, .. } => {
+                        let callee = &m.fns[func.0];
+                        for (arg, p) in args.iter().zip(&callee.params) {
+                            if let (Arg::Value(_), Param::Reg(r)) = (arg, p)
+                                && matches!(allocs[func.0].homes[r.0 as usize], Home::Mem(_))
+                            {
+                                fweight[func.0] += w;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                let regs = inst.uses().into_iter().chain(inst.def());
+                fweight[fi] += w * regs.filter(|&r| in_memory(r)).count() as u64;
+            }
+            fweight[fi] += w * block
+                .term
+                .uses()
+                .into_iter()
+                .filter(|&r| in_memory(r))
+                .count() as u64;
+        }
+    }
+    enum Pick {
+        Global(usize),
+        Frame(usize),
+    }
+    let mut picks: Vec<(u64, u32, Pick)> = Vec::new();
+    for (g, global) in m.globals.iter().enumerate() {
+        let plain = global.addr.is_none() && !global.readonly && !global.fast && !global.dma_source;
+        if plain && gweight[g] > 0 {
+            picks.push((gweight[g], u32::from(global.size), Pick::Global(g)));
+        }
+    }
+    for (f, alloc) in allocs.iter().enumerate() {
+        if live[f] && alloc.size > 0 && fweight[f] > 0 {
+            picks.push((fweight[f], u32::from(alloc.size), Pick::Frame(f)));
+        }
+    }
+    // Densest first: weight per byte, compared without division.
+    picks.sort_by(|a, b| {
+        (u128::from(b.0) * u128::from(a.1)).cmp(&(u128::from(a.0) * u128::from(b.1)))
+    });
+    let mut plan = Hram {
+        globals: vec![false; m.globals.len()],
+        fns: vec![false; m.fns.len()],
+    };
+    let mut globals_used = 0;
+    let frames_used = |plan: &Hram| {
+        let size = |f: usize| {
+            if plan.fns[f] {
+                u32::from(allocs[f].size)
+            } else {
+                0
+            }
+        };
+        let offsets = m.frame_offsets(size);
+        (0..m.fns.len())
+            .map(|f| offsets[f] + size(f))
+            .max()
+            .unwrap_or(0)
+    };
+    for (_, size, pick) in picks {
+        match pick {
+            Pick::Global(g) => {
+                if globals_used + size + frames_used(&plan) <= free {
+                    plan.globals[g] = true;
+                    globals_used += size;
+                    report.note(
+                        &m.globals[g].name,
+                        format!("placed in high RAM ({size} bytes)"),
+                    );
+                }
+            }
+            Pick::Frame(f) => {
+                plan.fns[f] = true;
+                if globals_used + frames_used(&plan) <= free {
+                    report.note(
+                        &m.fns[f].name,
+                        format!("placed its {size} bytes of registers in high RAM"),
+                    );
+                } else {
+                    plan.fns[f] = false;
+                }
+            }
+        }
+    }
+    plan
+}
+
 /// Compiles the program whose entry point is `main`.
 pub fn compile(m: &ir::Module, opts: &Options) -> Result<Rom, String> {
     let optimized;
+    let mut report = Report::default();
     let m = match opts.opt {
         OptLevel::O0 => m,
         level => {
             let mut o = m.clone();
-            crate::opt::optimize(&mut o, level);
+            report = crate::opt::optimize(&mut o, level);
             optimized = o;
             &optimized
         }
@@ -303,12 +455,49 @@ pub fn compile(m: &ir::Module, opts: &Options) -> Result<Rom, String> {
             (None, false) => Word::Abs(0),
         })
         .collect();
+    let live = match opts.opt {
+        OptLevel::O0 => vec![true; m.fns.len()],
+        _ => reachable(m, main),
+    };
+    let allocs: Vec<regalloc::Alloc> = m
+        .fns
+        .iter()
+        .map(|f| match opts.opt {
+            OptLevel::O0 => regalloc::naive(f),
+            _ => regalloc::allocate(f, clobbers),
+        })
+        .collect();
+    let fast: u32 = m
+        .globals
+        .iter()
+        .filter(|g| g.fast)
+        .map(|g| u32::from(g.size))
+        .sum();
+    let plan = if opts.opt.full() {
+        plan_hram(
+            m,
+            &allocs,
+            &live,
+            u32::from(HRAM_FREE).saturating_sub(fast),
+            &mut report,
+        )
+    } else {
+        Hram {
+            globals: vec![false; m.globals.len()],
+            fns: vec![false; m.fns.len()],
+        }
+    };
     // Work RAM globals, in address order. DMA sources come first, each at a multiple of 256.
     let mut ram = u32::from(WRAM);
     let mut image = Vec::new();
     for aligned in [true, false] {
         for (i, g) in m.globals.iter().enumerate() {
-            if g.addr.is_none() && !g.readonly && !g.fast && g.dma_source == aligned {
+            if g.addr.is_none()
+                && !g.readonly
+                && !g.fast
+                && !plan.globals[i]
+                && g.dma_source == aligned
+            {
                 if aligned {
                     ram = ram.next_multiple_of(256);
                 }
@@ -322,31 +511,37 @@ pub fn compile(m: &ir::Module, opts: &Options) -> Result<Rom, String> {
     let hram_start = 0xFF00 | u32::from(HRAM_VARS);
     let mut hram = hram_start;
     let mut hram_image = Vec::new();
-    for (i, g) in m.globals.iter().enumerate() {
-        if g.fast {
-            hram_image.push((GlobalId(i), hram));
-            global_at[i] = Word::Abs(hram as u16);
-            hram += u32::from(g.size);
+    // `fast_ram` globals first, then the ones placed for speed, then frames.
+    for chosen in [true, false] {
+        for (i, g) in m.globals.iter().enumerate() {
+            if (chosen && g.fast) || (!chosen && plan.globals[i]) {
+                hram_image.push((GlobalId(i), hram));
+                global_at[i] = Word::Abs(hram as u16);
+                hram += u32::from(g.size);
+            }
         }
     }
-    if hram > 0xFFFF {
-        return Err(format!(
-            "the `fast_ram` globals need {} bytes of high RAM, but only {HRAM_FREE} are free",
-            hram - hram_start
-        ));
-    }
-    let live = match opts.opt {
-        OptLevel::O0 => vec![true; m.fns.len()],
-        _ => reachable(m, main),
-    };
-    let allocs: Vec<regalloc::Alloc> = m
-        .fns
-        .iter()
-        .map(|f| match opts.opt {
-            OptLevel::O0 => regalloc::naive(f),
-            _ => regalloc::allocate(f, clobbers),
+    let hram_frames = hram;
+    let hram_sizes: Vec<u32> = (0..m.fns.len())
+        .map(|f| {
+            if live[f] && plan.fns[f] {
+                u32::from(allocs[f].size)
+            } else {
+                0
+            }
         })
         .collect();
+    let hram_offsets = m.frame_offsets(|f| hram_sizes[f]);
+    let hram_end = (0..m.fns.len())
+        .map(|f| hram_frames + hram_offsets[f] + hram_sizes[f])
+        .max()
+        .unwrap_or(hram_frames);
+    if hram_end > 0xFFFF {
+        return Err(format!(
+            "the `fast_ram` globals need {} bytes of high RAM, but only {HRAM_FREE} are free",
+            hram_end - hram_start
+        ));
+    }
     let mut homes = Vec::new();
     let mut slot_at = Vec::new();
     let mut ret_at = Vec::new();
@@ -367,11 +562,32 @@ pub fn compile(m: &ir::Module, opts: &Options) -> Result<Rom, String> {
                 0
             }
         })
+        .zip(&plan.fns)
+        .zip(&allocs)
+        .map(|((size, &high), alloc)| {
+            if high {
+                size - u32::from(alloc.size)
+            } else {
+                size
+            }
+        })
         .collect();
     let offsets = m.frame_offsets(|f| sizes[f]);
     let mut frames_end = globals_end;
-    for (((f, &off), alloc), &live) in m.fns.iter().zip(&offsets).zip(&allocs).zip(&live) {
-        let base = globals_end + off;
+    for (i, (((f, &off), alloc), &live)) in m
+        .fns
+        .iter()
+        .zip(&offsets)
+        .zip(&allocs)
+        .zip(&live)
+        .enumerate()
+    {
+        let wram = globals_end + off;
+        let (base, mut at) = if plan.fns[i] {
+            (hram_frames + hram_offsets[i], wram)
+        } else {
+            (wram, wram + u32::from(alloc.size))
+        };
         homes.push(
             alloc
                 .homes
@@ -383,7 +599,6 @@ pub fn compile(m: &ir::Module, opts: &Options) -> Result<Rom, String> {
                 })
                 .collect(),
         );
-        let mut at = base + u32::from(alloc.size);
         let mut take = |n: u32| {
             let a = at;
             at += n;
@@ -432,7 +647,7 @@ pub fn compile(m: &ir::Module, opts: &Options) -> Result<Rom, String> {
     let hram_label = g.label();
     let images = [
         (image_label, WRAM, globals_end - u32::from(WRAM)),
-        (hram_label, hram_start as u16, hram - hram_start),
+        (hram_label, hram_start as u16, hram_frames - hram_start),
     ];
     g.startup(main, &images, opts);
     g.runtime(opts);
@@ -489,7 +704,11 @@ pub fn compile(m: &ir::Module, opts: &Options) -> Result<Rom, String> {
             Word::Label(l, off) => addrs[&l.0].wrapping_add(off),
         })
         .collect();
-    Ok(Rom { bytes, globals })
+    Ok(Rom {
+        bytes,
+        globals,
+        report,
+    })
 }
 
 impl Gen<'_> {
@@ -1218,6 +1437,22 @@ impl Gen<'_> {
         }
     }
 
+    /// Whether a load or store of `value` at `addr` is cheaper through `A` with absolute
+    /// addresses than through `HL`: the address is fixed, and either it is high RAM (`ldh`), or
+    /// the value is one byte, or it lives in memory and would pass through `A` anyway.
+    fn through_a(&self, addr: &Addr, value: Operand) -> bool {
+        let Some(at) = self.const_addr(addr) else {
+            return false;
+        };
+        let high = matches!(at, Word::Abs(a) if a >= 0xFF00);
+        let in_memory = matches!(value, Operand::Reg(r) if matches!(self.loc(r), Loc::Mem(_)));
+        let byte = match value {
+            Operand::Reg(r) => self.width(r) == Width::W8,
+            Operand::Imm(_) => false,
+        };
+        high || in_memory || byte
+    }
+
     /// `HL` = the address. Uses `A` and `HL` only.
     fn addr_hl(&mut self, a: &Addr) {
         if let Some(w) = self.const_addr(a) {
@@ -1439,6 +1674,26 @@ impl Gen<'_> {
                     self.store_hl(*dst);
                 }
             },
+            Inst::Load { dst, addr, .. } if self.through_a(addr, Operand::Reg(*dst)) => {
+                let Some(at) = self.const_addr(addr) else {
+                    unreachable!("checked by `through_a`")
+                };
+                for i in 0..self.width(*dst).bytes() {
+                    self.op(Op::LdAAbs(word_add(at, i)));
+                    self.st_a(*dst, i);
+                }
+            }
+            Inst::Store {
+                width, addr, src, ..
+            } if self.through_a(addr, *src) => {
+                let Some(at) = self.const_addr(addr) else {
+                    unreachable!("checked by `through_a`")
+                };
+                for i in 0..width.bytes() {
+                    self.ld_a(*src, i);
+                    self.op(Op::StAAbs(word_add(at, i)));
+                }
+            }
             Inst::Load { dst, addr, .. } => {
                 self.addr_hl(addr);
                 let w = self.width(*dst);
@@ -1950,6 +2205,45 @@ mod tests {
 
     fn error(src: &str) -> String {
         compile_src(src).err().expect("an error")
+    }
+
+    #[test]
+    fn busy_globals_and_frames_go_to_high_ram() {
+        let src = "u8 big[200];
+            u16 ticks;
+            u8 rarely;
+            u8 spin(u8 n) { u8 s = 0; for (u8 i = 0; i < n; i++) { s += big[i] ^ s; } return s; }
+            void main() {
+                rarely = 1;
+                for (u8 k = 0; k < 100; k++) { ticks += spin(k); }
+            }";
+        let (files, _) = load_mem(&[("main.spk", src)]);
+        let (program, _) = crate::sema::check(&files);
+        let module = crate::build::build(&files, &program);
+        let at = |rom: &Rom, name: &str| rom.globals[module.global_named(name).unwrap().0];
+        for opt in OptLevel::ALL {
+            let rom = compile(
+                &module,
+                &Options {
+                    opt,
+                    ..Options::default()
+                },
+            )
+            .unwrap();
+            let high = at(&rom, "ticks") >= 0xFF9C;
+            assert_eq!(high, opt.full(), "{opt:?}");
+            assert!(at(&rom, "big") < 0xE000, "{opt:?}");
+            if opt.full() {
+                let report = rom.report.to_string();
+                assert!(
+                    report.contains(
+                        "ticks:
+  placed in high RAM (2 bytes)"
+                    ),
+                    "{report}"
+                );
+            }
+        }
     }
 
     #[test]

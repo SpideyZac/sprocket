@@ -258,11 +258,13 @@ fn check(src: &str) -> Dump {
 }
 
 fn check_module(module: &Module) -> Dump {
-    let mut interp = Interp::new(module, Hw::default()).expect("fits in memory");
     let main = module.fn_named("main").unwrap();
-    let result = interp.call(main, &[]);
     let runs = run_everywhere(module);
     for (opt, rom, dump) in &runs {
+        // The interpreter places globals where the ROM did, so stored addresses match.
+        let mut interp =
+            Interp::with_layout(module, Hw::default(), &rom.globals).expect("fits in memory");
+        let result = interp.call(main, &[]);
         match result {
             Ok(v) => {
                 assert!(
@@ -753,7 +755,10 @@ fn fast_ram_globals() {
             [at("frames"), at("total"), at("steps")],
             [0xFF9C, 0xFF9D, 0xFF9F]
         );
-        assert!((0xC000..0xE000).contains(&at("plain")));
+        // Only the full pipeline moves other globals to high RAM.
+        if !opt.full() {
+            assert!((0xC000..0xE000).contains(&at("plain")));
+        }
     }
 }
 

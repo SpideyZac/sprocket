@@ -89,6 +89,17 @@ pub struct Interp<'m, I: Io> {
 impl<'m, I: Io> Interp<'m, I> {
     /// Places globals and frames and writes initial values.
     pub fn new(module: &'m Module, io: I) -> Result<Self, Error> {
+        Self::place(module, io, None)
+    }
+
+    /// Like [`Interp::new`], with each global at the address a compiled program gave it, so
+    /// addresses stored in memory compare equal. The layout is the compiler's choice; nothing a
+    /// program does depends on it.
+    pub fn with_layout(module: &'m Module, io: I, globals: &[u16]) -> Result<Self, Error> {
+        Self::place(module, io, Some(globals))
+    }
+
+    fn place(module: &'m Module, io: I, layout: Option<&[u16]>) -> Result<Self, Error> {
         let mut rom = ROM.0;
         let mut ram = RAM.0;
         let mut alloc = |size: u16, readonly: bool| -> Result<u16, Error> {
@@ -110,6 +121,17 @@ impl<'m, I: Io> Interp<'m, I> {
                 Some(addr) => addr,
                 None => alloc(g.size, g.readonly)?,
             });
+        }
+        if let Some(layout) = layout {
+            globals = layout.to_vec();
+            ram = module
+                .globals
+                .iter()
+                .zip(&globals)
+                .filter(|&(_, &at)| (RAM.0..RAM.1).contains(&at))
+                .map(|(g, &at)| at + g.size)
+                .max()
+                .unwrap_or(RAM.0);
         }
         let frames_at = u32::from(ram);
         let mut frames = Vec::new();
