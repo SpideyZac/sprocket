@@ -47,6 +47,7 @@ Sprocket: a C-style language and Rust toolchain (`sprk`) that compiles to origin
 - `= {}` zero-fills an array or struct (not one containing pointers or enums without a 0 variant). Otherwise initializer lists give every element or field.
 - `T name at(addr);` places a global in VRAM, cartridge RAM, OAM, IO or IE (not WRAM/HRAM). No initializer, not `const`, only types where every bit pattern is valid. Every access to it is observable: one access per source access, in order, never removed.
 - `&` of an `at` global (or a field or element of one) is an `io T*`. Accesses through `io` pointers are observable like `at` accesses. `T*` converts implicitly to `io T*`, never back, and only at the top level.
+- Pointers cannot outlive locals (`escape` pass): a function cannot return a pointer that may point to its own locals. Storing a pointer in a global or through a pointer requires one that points only to globals; pointers from parameters may point to a caller's locals.
 - Types may carry array dimensions before `*`: `u8[3]* p` points to a `u8[3]`, and `io u8[32][32]* map` points to a hardware `u8 m[32][32]`. A statement shaped `a[i] * b ...` therefore reads as a declaration.
 - Evaluation is left to right: operands, arguments, then an assignment's target before its value.
 - `x / 0` is all ones and `x % 0` is `x`. Signed division truncates toward zero. Shift amounts are read as unsigned; shifting by the width or more gives 0 (or all sign bits for signed `>>`).
