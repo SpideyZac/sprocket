@@ -778,6 +778,24 @@ mod tests {
         assert_eq!(ret(src, &[3]), 4 + 40 + 2);
     }
 
+    /// Run-time indexes scale by element sizes with shifts and adds, or a multiply past four set
+    /// bits; constant indexes use offsets computed at compile time. Both must agree.
+    #[test]
+    fn run_time_indexes_reach_constant_index_elements() {
+        for size in [3u16, 5, 6, 7, 10, 12, 15, 23, 31] {
+            let src = format!(
+                "u8 a[9][{size}];
+                u8 main(u8 i) {{
+                    a[i][{last}] = 7;
+                    a[i + 1][0] = 9;
+                    return a[3][{last}] * 10 + a[4][0];
+                }}",
+                last = size - 1
+            );
+            assert_eq!(ret(&src, &[3]), 79, "element size {size}");
+        }
+    }
+
     #[test]
     fn halt_runs_the_requested_handler_when_interrupts_are_on() {
         /// Requests these interrupts at successive `halt`s, then none.

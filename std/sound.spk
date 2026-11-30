@@ -93,7 +93,7 @@ public void music_stop() {
 // Keeps the music off channel `ch` (1 to 4) while `mute`, so sound effects can use it. Muting
 // silences the music's note there.
 public void music_mute(u8 ch, bool mute) {
-    u8 bit = (u8)1 << (ch - 1);
+    u8 bit = BIT[ch - 1];
     if (!mute) {
         muted &= ~bit;
         return;
@@ -107,8 +107,24 @@ public void music_mute(u8 ch, bool mute) {
     }
 }
 
+// Each channel's bit, so no shift by a run-time amount is needed.
+const u8 BIT[4] = {1, 2, 4, 8};
+
 bool is_muted(u8 ch) {
-    return (muted >> ch & 1) != 0;
+    return (muted & BIT[ch]) != 0;
+}
+
+// `v % 3`, by subtracting multiples of 3: the driver runs every frame, and shifts and
+// subtractions are much cheaper than division.
+u8 mod3(u8 v) {
+    if (v >= 192) { v -= 192; }
+    if (v >= 96) { v -= 96; }
+    if (v >= 48) { v -= 48; }
+    if (v >= 24) { v -= 24; }
+    if (v >= 12) { v -= 12; }
+    if (v >= 6) { v -= 6; }
+    if (v >= 3) { v -= 3; }
+    return v;
 }
 
 // The noise register value that plays note `n` on channel 4.
@@ -172,7 +188,8 @@ void load_wave(const u8 song[], u8 pos) {
 
 void instrument(const u8 song[], u8 ch, u8 inst) {
     u8 bank = ch == 3 ? 2 : ch == 2 ? 1 : 0;
-    u16 pos = instruments_at + ((u16)bank * 15 + inst - 1) * 6;
+    u16 index = ((u16)bank << 4) - bank + inst - 1;
+    u16 pos = instruments_at + (index << 2) + (index << 1);
     Chan* c = &chans[ch];
     c.table = song[pos + 4];
     c.table_row = 0;
@@ -208,7 +225,7 @@ bool effect(const u8 song[], u8 ch, u8 e, u8 p, bool in_table) {
     bool on = !is_muted(ch);
     switch (e) {
         case 0: {
-            u8 phase = (counter - 1) % 3;
+            u8 phase = mod3(counter - 1);
             u8 n = c.note;
             if (phase == 0) {
                 n += p & 15;
@@ -343,7 +360,9 @@ bool effect(const u8 song[], u8 ch, u8 e, u8 p, bool in_table) {
 // Runs the channel's instrument table for this tick.
 void run_table(const u8 song[], u8 ch) {
     Chan* c = &chans[ch];
-    u16 pos = tables_at + (u16)c.table * 96 + (u16)c.table_row * 3;
+    u16 t = c.table;
+    u16 r = c.table_row;
+    u16 pos = tables_at + (t << 6) + (t << 5) + (r << 1) + r;
     u8 a = song[pos];
     u8 b = song[pos + 1];
     u8 p = song[pos + 2];
@@ -361,8 +380,9 @@ void run_table(const u8 song[], u8 ch) {
 
 // Where the current row's cell for channel `ch` starts.
 u16 cell_at(const u8 song[], u8 ch) {
-    u16 pattern = song[orders_at + (u16)order * 4 + ch];
-    return patterns_at + pattern * 192 + (u16)row * 3;
+    u16 pattern = song[orders_at + ((u16)order << 2) + ch];
+    u16 r = row;
+    return patterns_at + (pattern << 7) + (pattern << 6) + (r << 1) + r;
 }
 
 void row_start(const u8 song[], u8 ch) {

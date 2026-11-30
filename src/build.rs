@@ -1136,11 +1136,21 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                 self.switch_to(in_bounds);
                 let base = self.vreg(Width::W16);
                 self.emit(Inst::AddrOf { dst: base, addr });
-                let scaled = if size == 1 {
-                    i
-                } else if size.is_power_of_two() {
-                    let k = u16::try_from(size.trailing_zeros()).expect("small");
-                    self.binary(crate::ir::BinOp::Shl, Width::W16, i, Operand::Imm(k))
+                // A sum of a few shifts is far cheaper than the multiply routine.
+                let scaled = if size.count_ones() <= 4 {
+                    let mut sum: Option<Operand> = None;
+                    for bit in (0..16u16).filter(|b| size >> b & 1 != 0) {
+                        let part = if bit == 0 {
+                            i
+                        } else {
+                            self.binary(crate::ir::BinOp::Shl, Width::W16, i, Operand::Imm(bit))
+                        };
+                        sum = Some(match sum {
+                            None => part,
+                            Some(s) => self.binary(crate::ir::BinOp::Add, Width::W16, s, part),
+                        });
+                    }
+                    sum.expect("element sizes are not 0")
                 } else {
                     self.binary(crate::ir::BinOp::Mul, Width::W16, i, Operand::Imm(size))
                 };
