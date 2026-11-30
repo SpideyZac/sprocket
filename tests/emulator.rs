@@ -125,6 +125,18 @@ impl Io for Hw {
     }
 }
 
+/// The bits of a hardware byte that read back what was last written. Other bits are fixed or
+/// driven by the hardware, such as `STAT`'s mode bits.
+fn readback_mask(addr: u16) -> u8 {
+    match addr {
+        0x8000..=0x9FFF | 0xFE00..=0xFE9F => 0xFF,
+        0xFF40 | 0xFF42 | 0xFF43 | 0xFF45 | 0xFF47..=0xFF4B | 0xFFFF => 0xFF,
+        0xFF41 => 0x78,
+        0xFF0F => 0x1F,
+        _ => panic!("no readback rule for {addr:#06X}; add one to `readback_mask`"),
+    }
+}
+
 /// Runs `main` in the interpreter and in mGBA and checks they agree. Returns the dump.
 fn check(src: &str) -> Dump {
     let (module, rom) = compile(src);
@@ -156,7 +168,12 @@ fn check(src: &str) -> Dump {
         );
     }
     for (&addr, &value) in interp.io.trace.written() {
-        assert_eq!(dump.byte(addr), value, "hardware byte at {addr:#06X}");
+        let mask = readback_mask(addr);
+        assert_eq!(
+            dump.byte(addr) & mask,
+            value & mask,
+            "hardware byte at {addr:#06X}"
+        );
     }
     dump
 }
@@ -343,4 +360,176 @@ fn casts_and_comparisons() {
     }
     src += &format!("bool out[{n}];\nvoid main() {{\n{body}}}\n");
     check(&src);
+}
+
+#[test]
+fn control_flow() {
+    check(
+        "enum Dir { Up, Down, Left = 7 }
+        u8 calls = 0;
+        bool t() { calls++; return true; }
+        u8 f(Dir d) { u8 r = 0; switch (d) { case Dir.Up: r = 1; case Dir.Down, Dir.Left: r = 2; } return r; }
+        u8 g(u16 x) { switch (x) { case 1000: return 1; case 2: return 3; default: return 9; } }
+        u16 main() {
+            u16 sum = 0;
+            for (u8 i = 1; i <= 10; i++) { sum += i; }
+            u8 j = 0;
+            while (true) { j++; if (j == 5) { break; } }
+            u8 k = 0;
+            do { k += 2; } while (k < 9);
+            u8 odd = 0;
+            for (u8 n = 0; n < 10; n++) { if (n % 2 == 0) { continue; } odd++; }
+            bool x = false && t();
+            bool y = false || t();
+            u8 z = y ? 10 : 20;
+            return sum * 1000 + j * 100 + k * 10 + odd + (u16)f(Dir.Left) + (u16)g(1000) + (u16)g(2)
+                + (u16)g(5) + (u16)calls + z + (x ? 1 : 0);
+        }",
+    );
+}
+
+#[test]
+fn aggregates_and_pointers() {
+    check(
+        "struct P { u8 x; i16 y; }
+        struct S { u8 a; u8 b[3]; }
+        P make(u8 x) { P p = {x, -5}; return p; }
+        u8 bump(P p) { p.x += 1; return p.x; }
+        P pick(bool c, P a, P b) { return c ? a : b; }
+        void inc(u8* p) { *p += 1; }
+        void set(S* s, u8 i) { s.b[i] = s.a; }
+        u16 total(u8[3][4]* g) {
+            u16 s = 0;
+            for (u8 y = 0; y < 3; y++) { for (u8 x = 0; x < 4; x++) { s += g[y][x]; } }
+            return s;
+        }
+        u8 grid[3][4] = {};
+        P saved = {0, 0};
+        u16 main() {
+            P a = make(3);
+            P b = a;
+            b.x = 9;
+            u8 r = bump(a);
+            saved = pick(false, a, b);
+            u8 x = 1; inc(&x); inc(&x);
+            S s = {4, {0, 0, 0}};
+            set(&s, 1);
+            (&s.b)[2] = 7;
+            for (u8 i = 0; i < 4; i++) { grid[1][i] = i * 10; grid[2][i] = s.b[i % 3]; }
+            u8 msg[5] = \"hello\";
+            return (u16)a.x * 1000 + (u16)b.x * 100 + r + x + total(&grid) + msg[1] + (u16)(i8)make(0).y;
+        }",
+    );
+}
+
+#[test]
+fn globals_and_constants() {
+    check(
+        "u8 g = 3; u8* p = &g; const u8 T[4] = {10, 20, 30, 40}; u16 count; i16 neg = -300;
+        const u16 BIG[3] = {1000, 2000, 65535};
+        u8 words[2][3] = {{1, 2, 3}, {4, 5, 6}};
+        void tick() { count++; }
+        u16 main() {
+            *p += 1; tick(); tick();
+            u16 s = 0;
+            for (u8 i = 0; i < 4; i++) { s += T[i]; }
+            words[1][2] = g;
+            return s + BIG[(u8)count] + (u16)neg + g;
+        }",
+    );
+}
+
+#[test]
+fn traps() {
+    let dump = check(
+        "u8 a[3] = {1, 2, 3}; u8 idx(u8 i) { return a[i]; } u8 main() { u8 x = idx(2); a[0] = x; return idx(3); }",
+    );
+    assert!(dump.trapped);
+    let dump = check("u8 main() { i8 i = -1; u8 a[3] = {1, 2, 3}; return a[i]; }");
+    assert!(dump.trapped);
+}
+
+#[test]
+fn hardware_registers() {
+    check(
+        "enum Mode { HBlank, VBlank, Search, Transfer }
+        bits Lcdc: u8 {
+            bool bg_on; bool obj_on; bool tall; bool bg_map;
+            bool tiles; bool win_on; bool win_map; bool lcd_on;
+        }
+        bits Stat: u8 { readonly Mode mode : 2; readonly bool lyc; u8 ints : 4; u8 _ : 1; }
+        enum Shade { White, Light, Dark, Black }
+        bits Palette: u8 { Shade c0 : 2; Shade c1 : 2; Shade c2 : 2; Shade c3 : 2; }
+        Lcdc LCDC at(0xFF40);
+        Stat STAT at(0xFF41);
+        u8 SCY at(0xFF42);
+        u8 SCX at(0xFF43);
+        u8 LY at(0xFF44);
+        Palette BGP at(0xFF47);
+        u8 MAP0[32][32] at(0x9800);
+        u8 MAP1[32][32] at(0x9C00);
+        struct Obj { u8 y; u8 x; u8 tile; u8 flags; }
+        Obj OAM[40] at(0xFE00);
+        void put(io u8[32][32]* map, u8 y, u8 x, u8 t) { map[y][x] = t; }
+        void wait_vblank() { while (LY != 144) {} }
+        u16 main() {
+            wait_vblank();
+            LCDC.lcd_on = false;
+            BGP = { .c0 = Shade.Black, .c1 = Shade.Dark, .c2 = Shade.Light, .c3 = Shade.White };
+            SCX = 4; SCY = 9;
+            put(&MAP0, 1, 2, 7);
+            put(&MAP1, 31, 31, 8);
+            Obj o = {16, 8, 3, 0x20};
+            OAM[0] = o;
+            OAM[39].x = 168;
+            STAT.ints = 9;
+            LCDC = { .lcd_on = true, .bg_on = true, .tiles = true };
+            BGP.c3 = Shade.Light;
+            return (u16)(u8)BGP;
+        }",
+    );
+}
+
+/// Reads background map row `y` as text, matching each tile against `glyphs`.
+fn screen_row(dump: &Dump, y: usize, glyphs: &[(char, [u8; 8])]) -> String {
+    (0..32)
+        .map(|x| {
+            let tile = usize::from(dump.vram[0x1800 + y * 32 + x]);
+            let data = &dump.vram[tile * 16..tile * 16 + 16];
+            glyphs
+                .iter()
+                .find(|(_, rows)| {
+                    (0..8).all(|r| data[r * 2] == rows[r] && data[r * 2 + 1] == rows[r])
+                })
+                .map_or('?', |(c, _)| *c)
+        })
+        .collect()
+}
+
+#[test]
+fn hello_world() {
+    let dump = check(include_str!("../examples/hello.spk"));
+    let glyphs = [
+        (' ', [0; 8]),
+        ('H', [0x66, 0x66, 0x66, 0x7E, 0x66, 0x66, 0x66, 0x00]),
+        ('E', [0x7E, 0x60, 0x60, 0x7C, 0x60, 0x60, 0x7E, 0x00]),
+        ('L', [0x60, 0x60, 0x60, 0x60, 0x60, 0x60, 0x7E, 0x00]),
+        ('O', [0x3C, 0x66, 0x66, 0x66, 0x66, 0x66, 0x3C, 0x00]),
+        ('W', [0x63, 0x63, 0x63, 0x6B, 0x7F, 0x77, 0x63, 0x00]),
+        ('R', [0x7C, 0x66, 0x66, 0x7C, 0x78, 0x6C, 0x66, 0x00]),
+        ('D', [0x78, 0x6C, 0x66, 0x66, 0x66, 0x6C, 0x78, 0x00]),
+        ('!', [0x18, 0x18, 0x18, 0x18, 0x18, 0x00, 0x18, 0x00]),
+    ];
+    assert_eq!(
+        screen_row(&dump, 8, &glyphs),
+        format!("{:<32}", "    HELLO WORLD!")
+    );
+    for y in (0..32).filter(|&y| y != 8) {
+        assert_eq!(screen_row(&dump, y, &glyphs), " ".repeat(32), "row {y}");
+    }
+    assert_eq!(
+        dump.high[0x40], 0x91,
+        "LCDC: LCD and background on, tiles at 0x8000"
+    );
+    assert_eq!(dump.high[0x47], 0xE4, "BGP");
 }

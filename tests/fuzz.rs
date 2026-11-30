@@ -195,6 +195,9 @@ fn check_all(src: &str) {
 /// Builds and verifies the IR, then runs every function with all-zero arguments.
 fn run_all(module: &sprk::ir::Module) {
     module.verify().unwrap_or_else(|e| panic!("{e}\n{module}"));
+    for test_dump in [false, true] {
+        let _ = sprk::codegen::compile(module, &sprk::codegen::Options { test_dump });
+    }
     for (i, f) in module.fns.iter().enumerate() {
         if f.params.iter().any(|p| matches!(p, Param::Mem(_))) {
             continue;

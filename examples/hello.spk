@@ -1,0 +1,59 @@
+// Shows "HELLO WORLD!" on the background layer.
+
+enum Shade { White, Light, Dark, Black }
+
+bits Lcdc: u8 {
+    bool bg_on; bool obj_on; bool tall_objs; bool bg_map_hi;
+    bool tiles_lo; bool win_on; bool win_map_hi; bool lcd_on;
+}
+
+bits Palette: u8 { Shade c0 : 2; Shade c1 : 2; Shade c2 : 2; Shade c3 : 2; }
+
+Lcdc LCDC at(0xFF40);
+u8 SCY at(0xFF42);
+u8 SCX at(0xFF43);
+u8 LY at(0xFF44);
+Palette BGP at(0xFF47);
+u8 TILES[256][16] at(0x8000);
+u8 MAP[32][32] at(0x9800);
+
+// One bit per pixel, top row first, leftmost pixel in the high bit.
+const u8 FONT[9][8] = {
+    {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00},
+    {0x66, 0x66, 0x66, 0x7E, 0x66, 0x66, 0x66, 0x00},
+    {0x7E, 0x60, 0x60, 0x7C, 0x60, 0x60, 0x7E, 0x00},
+    {0x60, 0x60, 0x60, 0x60, 0x60, 0x60, 0x7E, 0x00},
+    {0x3C, 0x66, 0x66, 0x66, 0x66, 0x66, 0x3C, 0x00},
+    {0x63, 0x63, 0x63, 0x6B, 0x7F, 0x77, 0x63, 0x00},
+    {0x7C, 0x66, 0x66, 0x7C, 0x78, 0x6C, 0x66, 0x00},
+    {0x78, 0x6C, 0x66, 0x66, 0x66, 0x6C, 0x78, 0x00},
+    {0x18, 0x18, 0x18, 0x18, 0x18, 0x00, 0x18, 0x00},
+};
+
+// Tile numbers: space H E L O W R D !
+const u8 TEXT[12] = {1, 2, 3, 3, 4, 0, 5, 4, 6, 3, 7, 8};
+
+void main() {
+    // VRAM is only safe to fill with the LCD off, and the LCD may only be turned off in vblank.
+    while (LY != 144) {}
+    LCDC = {};
+    for (u8 t = 0; t < 9; t++) {
+        for (u8 row = 0; row < 8; row++) {
+            // Both bit planes set: shade 3, black.
+            TILES[t][row * 2] = FONT[t][row];
+            TILES[t][row * 2 + 1] = FONT[t][row];
+        }
+    }
+    for (u8 y = 0; y < 32; y++) {
+        for (u8 x = 0; x < 32; x++) {
+            MAP[y][x] = 0;
+        }
+    }
+    for (u8 i = 0; i < 12; i++) {
+        MAP[8][4 + i] = TEXT[i];
+    }
+    SCX = 0;
+    SCY = 0;
+    BGP = { .c0 = Shade.White, .c1 = Shade.Light, .c2 = Shade.Dark, .c3 = Shade.Black };
+    LCDC = { .lcd_on = true, .bg_on = true, .tiles_lo = true };
+}

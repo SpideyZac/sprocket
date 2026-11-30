@@ -1276,3 +1276,80 @@ impl Dump {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::load::load_mem;
+
+    fn compile_src(src: &str) -> Result<Rom, String> {
+        let (files, diags) = load_mem(&[("main.spk", src)]);
+        assert!(diags.is_empty());
+        let (program, diags) = crate::sema::check(&files);
+        assert!(diags.is_empty(), "{diags:?}");
+        compile(&crate::build::build(&files, &program), &Options::default())
+    }
+
+    fn error(src: &str) -> String {
+        compile_src(src).err().expect("an error")
+    }
+
+    #[test]
+    fn program_errors() {
+        assert_eq!(error("void f() {}"), "the program has no `main` function");
+        assert_eq!(error("void main(u8 a) {}"), "`main` cannot take parameters");
+        assert_eq!(
+            error("struct S { u8 a; } S main() { S s = {1}; return s; }"),
+            "`main` must return `void` or a scalar"
+        );
+        assert!(
+            error("u8 big[8000]; void f() { u8 more[200] = {}; } void main() { f(); }")
+                .starts_with("the program needs 82")
+        );
+        assert!(compile_src("u8 big[8000]; void main() { u8 more[150] = {}; }").is_ok());
+        assert!(
+            error(
+                "const u8 T[20000] = {}; const u8 U[20000] = {}; u8 main() { return T[1] + U[2]; }"
+            )
+            .starts_with("the program needs 40")
+        );
+    }
+
+    /// rgbfix rewrites the logo and both checksums; a valid header comes back unchanged.
+    #[test]
+    fn header_matches_rgbfix() {
+        for test_dump in [false, true] {
+            let (files, _) = load_mem(&[("main.spk", "u8 g = 1; void main() { g++; }")]);
+            let (program, _) = crate::sema::check(&files);
+            let module = crate::build::build(&files, &program);
+            let rom = compile(&module, &Options { test_dump }).unwrap();
+            let tools = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tools/rgbds");
+            let exe = tools.join(if cfg!(windows) {
+                "rgbfix.exe"
+            } else {
+                "rgbfix"
+            });
+            assert!(
+                exe.exists(),
+                "missing {}; run `bash scripts/install-tools.sh`",
+                exe.display()
+            );
+            let path = std::env::temp_dir()
+                .join(format!("sprk-header-{}-{test_dump}.gb", std::process::id()));
+            std::fs::write(&path, &rom.bytes).unwrap();
+            let out = std::process::Command::new(exe)
+                .arg("-v")
+                .arg(&path)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let fixed = std::fs::read(&path).unwrap();
+            std::fs::remove_file(&path).unwrap();
+            assert!(fixed == rom.bytes, "rgbfix changed the header");
+        }
+    }
+}
