@@ -427,9 +427,11 @@ impl Gen<'_> {
                 Item::Op(op) => op.encode(&resolve, &mut code),
                 Item::Jump(cc, l) => {
                     let at = CODE_START + code.len();
-                    match jr_offset(at, resolve(*l)) {
-                        Some(off) if !long => Op::Jr(*cc, off).encode(&resolve, &mut code),
-                        _ => Op::Jp(*cc, Word::Label(*l, 0)).encode(&resolve, &mut code),
+                    if long {
+                        Op::Jp(*cc, Word::Label(*l, 0)).encode(&resolve, &mut code);
+                    } else {
+                        let off = jr_offset(at, resolve(*l)).expect("layout checked the range");
+                        Op::Jr(*cc, off).encode(&resolve, &mut code);
                     }
                 }
                 Item::Bytes(b) => code.extend(b),

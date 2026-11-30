@@ -342,6 +342,22 @@ fn constant_shifts_and_powers_of_two() {
     }
 }
 
+/// Loop and branch bodies too long for `jr`, so jumps must take the long form.
+#[test]
+fn long_jumps() {
+    let body: String = (0..40)
+        .map(|i| format!("g[{}] += i * {} + g[{}];\n", i % 8, i + 3, (i + 1) % 8))
+        .collect();
+    check(&format!(
+        "u8 g[8];
+         void main() {{
+             for (u8 i = 0; i < 5; i++) {{
+                 if (g[0] > 3) {{ {body} }} else {{ {body} }}
+             }}
+         }}"
+    ));
+}
+
 #[test]
 fn unary_and_mixed_arithmetic() {
     check(
