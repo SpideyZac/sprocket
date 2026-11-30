@@ -92,9 +92,11 @@ fn every_example_is_tested() {
     for name in names {
         let quoted = format!("\"{name}\"");
         let imported = std::fs::read_dir(examples()).unwrap().any(|e| {
-            std::fs::read_to_string(e.unwrap().path())
-                .unwrap()
-                .contains(&format!("import {quoted}"))
+            let path = e.unwrap().path();
+            path.extension().is_some_and(|x| x == "spk")
+                && std::fs::read_to_string(path)
+                    .unwrap()
+                    .contains(&format!("import {quoted}"))
         });
         assert!(
             imported || src.contains(&format!("play({quoted}")),
@@ -357,4 +359,41 @@ fn png(shades: &[u8]) -> Vec<u8> {
             })
             .collect(),
     })
+}
+
+#[test]
+fn catch() {
+    play("catch.spk", |gb, opt| {
+        // Filling the map and loading the font take a few seconds unoptimized.
+        frames(gb, 400);
+        let sounding = (0..60).any(|_| {
+            gb.run_frame();
+            gb.bus.peek(0xFF26) & 0x0F != 0
+        });
+        assert!(sounding, "{opt:?}: the music plays");
+        let map = |gb: &Gameboy, x: u16, y: u16| gb.bus.peek(0x9800 + 32 * y + x);
+        let label: Vec<u8> = (1..6).map(|x| map(gb, x, 0)).collect();
+        assert_eq!(
+            label, b"SCORE",
+            "{opt:?}: the label, in font tiles that match ASCII"
+        );
+        assert_eq!(map(gb, 0, 16), 5, "{opt:?}: grass from the Tiled map");
+        gb.set_buttons(button::RIGHT);
+        frames(gb, 90);
+        gb.set_buttons(0);
+        frames(gb, 2);
+        assert_eq!(
+            gb.bus.peek(0xFE01),
+            160,
+            "{opt:?}: walked to the right edge"
+        );
+        // Sweeping back and forth catches stars.
+        for _ in 0..8 {
+            gb.set_buttons(button::LEFT);
+            frames(gb, 76);
+            gb.set_buttons(button::RIGHT);
+            frames(gb, 76);
+        }
+        assert_ne!(map(gb, 7, 0), b'0', "{opt:?}: caught a star");
+    });
 }

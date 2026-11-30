@@ -1,0 +1,13 @@
+{ "frames": [
+   { "filename": "player 0", "frame": { "x": 0, "y": 0, "w": 8, "h": 8 }, "duration": 150 },
+   { "filename": "player 1", "frame": { "x": 8, "y": 0, "w": 8, "h": 8 }, "duration": 150 }
+ ],
+ "meta": {
+  "app": "https://www.aseprite.org/",
+  "image": "sprites.png",
+  "size": { "w": 32, "h": 8 },
+  "frameTags": [
+   { "name": "walk", "from": 0, "to": 1, "direction": "forward" }
+  ]
+ }
+}

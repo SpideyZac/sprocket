@@ -1,0 +1,119 @@
+// Catch the falling stars: left and right walk, and each star caught scores. Art, map,
+// animation, and music come from asset files in `catch/`; a vblank handler shows the sprites,
+// redraws the score, and plays the music.
+
+import "std/gb.spk";
+import "std/sprite.spk";
+import "std/input.spk";
+import "std/text.spk";
+import "std/math.spk";
+import "std/collide.spk";
+import "std/sound.spk";
+
+const u8 SPRITES[][16] = tiles("catch/sprites.png");
+const u8 FIELD[][16] = tiles("catch/field.png");
+const u8 LEVEL[][32] = tilemap("catch/field.tmx");
+const u8 WALK[][2] = animation("catch/player.json", "walk");
+const u8 MUSIC[] = song("catch/music.uge");
+
+// Sprite tiles first, then the field's, then the font from tile 32.
+const u8 FIELD_TILES = 4;
+const u8 STAR = 2;
+const u8 STARS = 3;
+const i16 GROUND = 120;
+
+struct Star { i16 x; i16 y; u8 speed; }
+
+Star stars[3];
+u8 frames;
+u8 score;
+u8 shown_score = 255;
+
+interrupt(vblank) void on_vblank() {
+    sprites_flush();
+    if (score != shown_score) {
+        shown_score = score;
+        print_u16(7, 0, score);
+    }
+    frames++;
+    music_tick(MUSIC);
+}
+
+void drop(u8 i) {
+    stars[i] = {(i16)rand_below(152), -8 - (i16)rand_below(64), 1 + rand_below(2)};
+}
+
+void main() {
+    lcd_off();
+    for (u8 t = 0; t < SPRITES.len; t++) {
+        TILES[t] = SPRITES[t];
+    }
+    for (u8 t = 0; t < FIELD.len; t++) {
+        TILES[FIELD_TILES + t] = FIELD[t];
+    }
+    for (u8 y = 0; y < 18; y++) {
+        for (u8 x = 0; x < 32; x++) {
+            MAP[y][x] = LEVEL[y][x] + FIELD_TILES;
+        }
+    }
+    font_load(32, Shade.Black);
+    print(1, 0, "SCORE");
+    sprites_hide_all();
+    BGP = { .c0 = Shade.White, .c1 = Shade.Light, .c2 = Shade.Dark, .c3 = Shade.Black };
+    OBP0 = { .c0 = Shade.White, .c1 = Shade.Light, .c2 = Shade.Dark, .c3 = Shade.Black };
+    LCDC = { .lcd_on = true, .bg_on = true, .obj_on = true, .tiles_lo = true };
+
+    rand_seed(7);
+    for (u8 i = 0; i < STARS; i++) {
+        drop(i);
+    }
+    sound_on();
+    music_start(MUSIC);
+    IF = {};
+    IE = { .vblank = true };
+    enable_interrupts();
+
+    i16 x = 76;
+    u8 step = 0;
+    u8 shown = 0;
+    bool flip = false;
+    u8 last = frames;
+    while (true) {
+        while (frames == last) {
+            halt();
+        }
+        last = frames;
+        pad_update();
+        bool moving = false;
+        if ((pad_held & LEFT) != 0 && x > 0) {
+            x -= 2;
+            moving = true;
+            flip = true;
+        }
+        if ((pad_held & RIGHT) != 0 && x < 152) {
+            x += 2;
+            moving = true;
+            flip = false;
+        }
+        if (moving) {
+            shown++;
+            if (shown >= WALK[step][1]) {
+                shown = 0;
+                step = (step + 1) % (u8)WALK.len;
+            }
+        }
+        sprite_put(0, x, GROUND, WALK[step][0], flip ? FLIP_X : 0);
+        Rect me = {x, GROUND, 8, 8};
+        for (u8 i = 0; i < STARS; i++) {
+            stars[i].y += stars[i].speed;
+            Rect s = {stars[i].x, stars[i].y, 8, 8};
+            if (overlaps(&me, &s)) {
+                score++;
+                drop(i);
+            } else if (stars[i].y > 136) {
+                drop(i);
+            }
+            sprite_put(1 + i, stars[i].x, stars[i].y, STAR, 0);
+        }
+    }
+}
