@@ -89,8 +89,8 @@ pub enum BinOp {
     And,
     Or,
     Xor,
-    /// Shift amounts are unsigned and may have either width; at or past the width the result is
-    /// 0, or all sign bits for `ShrS`.
+    /// Shift amounts are unsigned and may have either width (an immediate is taken whole); at or
+    /// past the width the result is 0, or all sign bits for `ShrS`.
     Shl,
     ShrU,
     ShrS,
@@ -264,6 +264,264 @@ pub struct Function {
     pub slots: Vec<u16>,
     /// The entry block is the first.
     pub blocks: Vec<Block>,
+}
+
+impl Addr {
+    pub fn reg(&self) -> Option<VReg> {
+        match self.base {
+            Base::Reg(r) => Some(r),
+            _ => None,
+        }
+    }
+}
+
+fn operand_reg(o: &Operand) -> Option<VReg> {
+    match o {
+        Operand::Reg(r) => Some(*r),
+        Operand::Imm(_) => None,
+    }
+}
+
+impl Inst {
+    /// The register this instruction writes.
+    pub fn def(&self) -> Option<VReg> {
+        match self {
+            Inst::Copy { dst, .. }
+            | Inst::Unary { dst, .. }
+            | Inst::Binary { dst, .. }
+            | Inst::Cmp { dst, .. }
+            | Inst::Conv { dst, .. }
+            | Inst::AddrOf { dst, .. }
+            | Inst::Load { dst, .. } => Some(*dst),
+            Inst::Call {
+                dst: Some(Dest::Reg(r)),
+                ..
+            } => Some(*r),
+            _ => None,
+        }
+    }
+
+    /// The registers this instruction reads, including address bases.
+    pub fn uses(&self) -> Vec<VReg> {
+        let mut out = Vec::new();
+        let addr = |a: &Addr, out: &mut Vec<VReg>| out.extend(a.reg());
+        match self {
+            Inst::Copy { src, .. } | Inst::Unary { src, .. } | Inst::Conv { src, .. } => {
+                out.extend(operand_reg(src));
+            }
+            Inst::Binary { a, b, .. } | Inst::Cmp { a, b, .. } => {
+                out.extend(operand_reg(a));
+                out.extend(operand_reg(b));
+            }
+            Inst::AddrOf { addr: a, .. } | Inst::Load { addr: a, .. } => addr(a, &mut out),
+            Inst::Store { addr: a, src, .. } => {
+                addr(a, &mut out);
+                out.extend(operand_reg(src));
+            }
+            Inst::MemCopy { dst, src, .. } => {
+                addr(dst, &mut out);
+                addr(src, &mut out);
+            }
+            Inst::MemSet { dst, .. } => addr(dst, &mut out),
+            Inst::Call { args, dst, .. } => {
+                for arg in args {
+                    match arg {
+                        Arg::Value(o) => out.extend(operand_reg(o)),
+                        Arg::Mem(a) => addr(a, &mut out),
+                    }
+                }
+                if let Some(Dest::Mem(a)) = dst {
+                    addr(a, &mut out);
+                }
+            }
+        }
+        out
+    }
+
+    /// Every value operand (not address bases).
+    pub fn operands_mut(&mut self) -> Vec<&mut Operand> {
+        match self {
+            Inst::Copy { src, .. } | Inst::Unary { src, .. } | Inst::Conv { src, .. } => {
+                vec![src]
+            }
+            Inst::Binary { a, b, .. } | Inst::Cmp { a, b, .. } => vec![a, b],
+            Inst::Store { src, .. } => vec![src],
+            Inst::Call { args, .. } => args
+                .iter_mut()
+                .filter_map(|a| match a {
+                    Arg::Value(o) => Some(o),
+                    Arg::Mem(_) => None,
+                })
+                .collect(),
+            Inst::AddrOf { .. }
+            | Inst::Load { .. }
+            | Inst::MemCopy { .. }
+            | Inst::MemSet { .. } => Vec::new(),
+        }
+    }
+
+    /// Whether removing this instruction could change anything besides its register result.
+    pub fn has_effect(&self) -> bool {
+        match self {
+            Inst::Load { volatile, .. } => *volatile,
+            Inst::Store { .. } | Inst::MemCopy { .. } | Inst::MemSet { .. } | Inst::Call { .. } => {
+                true
+            }
+            _ => false,
+        }
+    }
+}
+
+impl Term {
+    pub fn succs(&self) -> Vec<BlockId> {
+        match self {
+            Term::Jump(b) => vec![*b],
+            Term::Branch { then, els, .. } => vec![*then, *els],
+            Term::Switch { cases, default, .. } => {
+                cases.iter().map(|(_, b)| *b).chain([*default]).collect()
+            }
+            Term::Return(_) | Term::Trap(_) => Vec::new(),
+        }
+    }
+
+    pub fn succs_mut(&mut self) -> Vec<&mut BlockId> {
+        match self {
+            Term::Jump(b) => vec![b],
+            Term::Branch { then, els, .. } => vec![then, els],
+            Term::Switch { cases, default, .. } => {
+                cases.iter_mut().map(|(_, b)| b).chain([default]).collect()
+            }
+            Term::Return(_) | Term::Trap(_) => Vec::new(),
+        }
+    }
+
+    /// The registers this terminator reads, including address bases.
+    pub fn uses(&self) -> Vec<VReg> {
+        match self {
+            Term::Branch { cond: o, .. }
+            | Term::Switch { value: o, .. }
+            | Term::Return(Some(RetVal::Value(o))) => operand_reg(o).into_iter().collect(),
+            Term::Return(Some(RetVal::Mem(a))) => a.reg().into_iter().collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    pub fn operand_mut(&mut self) -> Option<&mut Operand> {
+        match self {
+            Term::Branch { cond: o, .. }
+            | Term::Switch { value: o, .. }
+            | Term::Return(Some(RetVal::Value(o))) => Some(o),
+            _ => None,
+        }
+    }
+}
+
+/// A set of virtual registers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RegSet(Vec<u64>);
+
+impl RegSet {
+    pub fn new(n: usize) -> RegSet {
+        RegSet(vec![0; n.div_ceil(64)])
+    }
+
+    pub fn contains(&self, r: VReg) -> bool {
+        self.0[r.0 as usize / 64] >> (r.0 % 64) & 1 != 0
+    }
+
+    pub fn insert(&mut self, r: VReg) {
+        self.0[r.0 as usize / 64] |= 1 << (r.0 % 64);
+    }
+
+    pub fn remove(&mut self, r: VReg) {
+        self.0[r.0 as usize / 64] &= !(1 << (r.0 % 64));
+    }
+
+    /// Adds every member of `other`; returns whether anything was new.
+    pub fn union(&mut self, other: &RegSet) -> bool {
+        let mut changed = false;
+        for (a, b) in self.0.iter_mut().zip(&other.0) {
+            changed |= *b & !*a != 0;
+            *a |= b;
+        }
+        changed
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = VReg> + '_ {
+        self.0.iter().enumerate().flat_map(|(i, &word)| {
+            (0..64)
+                .filter(move |b| word >> b & 1 != 0)
+                .map(move |b| VReg((i * 64 + b) as u32))
+        })
+    }
+}
+
+impl Function {
+    /// For each block, the blocks that jump to it.
+    pub fn preds(&self) -> Vec<Vec<usize>> {
+        let mut preds = vec![Vec::new(); self.blocks.len()];
+        for (i, b) in self.blocks.iter().enumerate() {
+            for s in b.term.succs() {
+                if !preds[s.0 as usize].contains(&i) {
+                    preds[s.0 as usize].push(i);
+                }
+            }
+        }
+        preds
+    }
+
+    /// For each block, the registers live on exit: read later before being written.
+    pub fn live_out(&self) -> Vec<RegSet> {
+        let n = self.vregs.len();
+        let mut live_in = vec![RegSet::new(n); self.blocks.len()];
+        let mut live_out = vec![RegSet::new(n); self.blocks.len()];
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for (i, b) in self.blocks.iter().enumerate().rev() {
+                let mut out = RegSet::new(n);
+                for s in b.term.succs() {
+                    out.union(&live_in[s.0 as usize]);
+                }
+                let mut live = out.clone();
+                step_back_term(&b.term, &mut live);
+                for inst in b.insts.iter().rev() {
+                    step_back(inst, &mut live);
+                }
+                live_out[i] = out;
+                changed |= live_in[i].union(&live);
+            }
+        }
+        live_out
+    }
+
+    /// The registers live on entry to the function.
+    pub fn live_in_entry(&self) -> RegSet {
+        let mut live = self.live_out().swap_remove(0);
+        let entry = &self.blocks[0];
+        step_back_term(&entry.term, &mut live);
+        for inst in entry.insts.iter().rev() {
+            step_back(inst, &mut live);
+        }
+        live
+    }
+}
+
+/// Turns the registers live after `term` into those live before it.
+pub fn step_back_term(term: &Term, live: &mut RegSet) {
+    for r in term.uses() {
+        live.insert(r);
+    }
+}
+
+/// Turns the registers live after `inst` into those live before it.
+pub fn step_back(inst: &Inst, live: &mut RegSet) {
+    if let Some(d) = inst.def() {
+        live.remove(d);
+    }
+    for r in inst.uses() {
+        live.insert(r);
+    }
 }
 
 /// Initial bytes, plus addresses to patch in once globals are placed.
@@ -465,6 +723,18 @@ impl Verifier<'_> {
                 self.inst(inst)?;
             }
             self.term(&block.term)?;
+        }
+        let params: Vec<VReg> = self
+            .f
+            .params
+            .iter()
+            .filter_map(|p| match p {
+                Param::Reg(r) => Some(*r),
+                _ => None,
+            })
+            .collect();
+        if let Some(r) = self.f.live_in_entry().iter().find(|r| !params.contains(r)) {
+            return Err(format!("v{} may be read before it is written", r.0));
         }
         Ok(())
     }

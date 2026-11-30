@@ -294,7 +294,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                 .1
                 .as_ref()
                 .expect("every reachable block is terminated");
-            for t in successors(term) {
+            for t in term.succs() {
                 if let std::collections::hash_map::Entry::Vacant(e) = index.entry(t.0) {
                     e.insert(order.len() as u32);
                     order.push(t);
@@ -1458,16 +1458,5 @@ fn is_zero(c: &Const) -> bool {
         Const::Int(v) => *v == 0,
         Const::List(items) => items.iter().all(is_zero),
         Const::Addr { .. } => false,
-    }
-}
-
-fn successors(term: &Term) -> Vec<BlockId> {
-    match term {
-        Term::Jump(b) => vec![*b],
-        Term::Branch { then, els, .. } => vec![*then, *els],
-        Term::Switch { cases, default, .. } => {
-            cases.iter().map(|(_, b)| *b).chain([*default]).collect()
-        }
-        Term::Return(_) | Term::Trap(_) => Vec::new(),
     }
 }
