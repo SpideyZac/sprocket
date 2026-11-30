@@ -10,7 +10,7 @@ use std::collections::HashMap;
 
 use crate::ir::{
     self, Addr, Arg, Base, BinOp, CmpOp, Conv, Dest, FnId, GlobalId, Inst, Operand, Param, Ret,
-    RetVal, Term, UnOp, VReg, Width,
+    RetVal, SrcPos, Term, UnOp, VReg, Width,
 };
 use crate::opt::Report;
 use crate::regalloc::{self, Home};
@@ -33,6 +33,32 @@ pub struct Rom {
     /// What the optimizer did.
     pub report: Report,
     pub usage: Usage,
+    pub debug: DebugMap,
+}
+
+/// Where the source went in the ROM and RAM, for the debugger, the profiler, and the editor.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DebugMap {
+    /// Where each statement's code starts, in address order. Positions can share an address.
+    pub lines: Vec<(u16, SrcPos)>,
+    /// The code, in address order: each function's and the rest.
+    pub code: Vec<(std::ops::Range<u16>, Code)>,
+    /// Per IR function: each register's address, at `-O0` only (optimized code keeps registers
+    /// in CPU registers and shares memory between them).
+    pub vregs: Vec<Vec<u16>>,
+    /// Per IR function: each slot's address.
+    pub slots: Vec<Vec<u16>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Code {
+    /// The startup code and the interrupt entries.
+    Startup,
+    /// Multiplication, division, shifts, copies, and the trap and exit routines.
+    Runtime,
+    Function(usize),
+    /// Sequences `-Oz` shares between functions.
+    Shared,
 }
 
 /// Where the ROM and RAM go.
@@ -88,6 +114,8 @@ const DMA_CODE: [u8; 8] = [0xE0, 0x46, 0x3E, 0x28, 0x3D, 0x20, 0xFD, 0xC9];
 /// Where the CPU jumps for each interrupt, in the order of [`ir::Interrupt::ALL`].
 const VECTORS: u16 = 0x40;
 
+type Linked = (Vec<u8>, HashMap<u32, u16>, Vec<(u16, SrcPos)>);
+
 /// The DMG boot ROM checks these bytes at 0x104.
 const LOGO: [u8; 48] = [
     0xCE, 0xED, 0x66, 0x66, 0xCC, 0x0D, 0x00, 0x0B, 0x03, 0x73, 0x00, 0x83, 0x00, 0x0C, 0x00, 0x0D,
@@ -102,12 +130,14 @@ pub(crate) enum Item {
     Jump(Option<Cond>, Label),
     Bytes(Vec<u8>),
     Word(Word),
+    /// Where a statement's code starts, for debug information. Takes no space.
+    Loc(SrcPos),
 }
 
 impl Item {
     fn size(&self, long: bool) -> usize {
         match self {
-            Item::Label(_) => 0,
+            Item::Label(_) | Item::Loc(_) => 0,
             Item::Op(op) => op.size(),
             Item::Jump(..) if long => 3,
             Item::Jump(..) => 2,
@@ -245,6 +275,7 @@ fn zero_test(
                 dst,
                 src: Operand::Reg(s),
             } if dst == x && f.vregs[s.0 as usize] == Width::W8 => x = s,
+            Inst::Pos(_) => {}
             Inst::Binary {
                 op: BinOp::Add | BinOp::Sub | BinOp::And | BinOp::Or | BinOp::Xor,
                 dst,
@@ -784,7 +815,7 @@ pub fn compile(m: &ir::Module, opts: &Options) -> Result<Rom, String> {
             WRAM_END - u32::from(WRAM)
         ));
     }
-    let (bytes, addrs) = g.link(opts)?;
+    let (bytes, addrs, lines) = g.link(opts)?;
     let mut usage = Usage {
         rom: u32::from(addrs[&hram_label.0]) + (hram_frames - hram_start),
         code: vec![0; m.fns.len()],
@@ -819,25 +850,21 @@ pub fn compile(m: &ir::Module, opts: &Options) -> Result<Rom, String> {
     };
     // Code runs from the startup to the runtime routines, each function, the shared sequences
     // of `-Oz`, and the interrupt entries.
-    #[derive(Clone, Copy)]
-    enum Part {
-        Runtime,
-        Function(usize),
-        Shared,
-        Entry,
-    }
-    let mut starts: Vec<(u16, Part)> = vec![(addrs[&g.rt.memcpy.0], Part::Runtime)];
+    let mut starts: Vec<(u16, Code)> = vec![
+        (CODE_START as u16, Code::Startup),
+        (addrs[&g.rt.memcpy.0], Code::Runtime),
+    ];
     starts.extend(
         (0..m.fns.len())
             .filter(|&f| live[f])
-            .map(|f| (addrs[&g.fn_labels[f].0], Part::Function(f))),
+            .map(|f| (addrs[&g.fn_labels[f].0], Code::Function(f))),
     );
-    starts.extend(g.outlined.iter().map(|l| (addrs[&l.0], Part::Shared)));
+    starts.extend(g.outlined.iter().map(|l| (addrs[&l.0], Code::Shared)));
     starts.extend(
         g.vectors
             .iter()
             .flatten()
-            .map(|l| (addrs[&l.0], Part::Entry)),
+            .map(|l| (addrs[&l.0], Code::Startup)),
     );
     starts.sort_by_key(|s| s.0);
     // Read-only data and then the RAM images follow the code.
@@ -851,15 +878,17 @@ pub fn compile(m: &ir::Module, opts: &Options) -> Result<Rom, String> {
         .chain([u32::from(addrs[&image_label.0])])
         .min()
         .expect("the RAM image follows the code");
-    usage.startup = u32::from(starts[0].0) - CODE_START as u32;
+    let mut code = Vec::new();
     for (i, &(at, part)) in starts.iter().enumerate() {
-        let len = starts.get(i + 1).map_or(code_end, |s| u32::from(s.0)) - u32::from(at);
+        let end = starts.get(i + 1).map_or(code_end, |s| u32::from(s.0));
+        let len = end - u32::from(at);
         match part {
-            Part::Runtime => usage.runtime += len,
-            Part::Function(f) => usage.code[f] = len,
-            Part::Shared => usage.shared += len,
-            Part::Entry => usage.startup += len,
+            Code::Startup => usage.startup += len,
+            Code::Runtime => usage.runtime += len,
+            Code::Function(f) => usage.code[f] = len,
+            Code::Shared => usage.shared += len,
         }
+        code.push((at..end as u16, part));
     }
     let globals = g
         .global_at
@@ -869,11 +898,32 @@ pub fn compile(m: &ir::Module, opts: &Options) -> Result<Rom, String> {
             Word::Label(l, off) => addrs[&l.0].wrapping_add(off),
         })
         .collect();
+    let vregs = if opts.opt == OptLevel::O0 {
+        g.homes
+            .iter()
+            .map(|h| {
+                h.iter()
+                    .map(|l| match *l {
+                        Loc::Mem(a) => a,
+                        _ => unreachable!("-O0 keeps every register in memory"),
+                    })
+                    .collect()
+            })
+            .collect()
+    } else {
+        vec![Vec::new(); m.fns.len()]
+    };
     Ok(Rom {
         bytes,
         globals,
         report,
         usage,
+        debug: DebugMap {
+            lines,
+            code,
+            vregs,
+            slots: g.slot_at,
+        },
     })
 }
 
@@ -923,13 +973,16 @@ impl Gen<'_> {
 
     /// Lays out the items from `CODE_START`, then builds the whole ROM.
     /// Builds the ROM, and gives each label's address.
-    fn link(&self, opts: &Options) -> Result<(Vec<u8>, HashMap<u32, u16>), String> {
+    /// The ROM image, each label's address, and each source position's.
+    fn link(&self, opts: &Options) -> Result<Linked, String> {
         let (addrs, long) = self.layout();
+        let mut lines = Vec::new();
         let resolve = |l: Label| addrs[&l.0];
         let mut code = Vec::new();
         for (item, &long) in self.items.iter().zip(&long) {
             match item {
                 Item::Label(_) => {}
+                Item::Loc(p) => lines.push(((CODE_START + code.len()) as u16, *p)),
                 Item::Op(op) => op.encode(&resolve, &mut code),
                 Item::Jump(cc, l) => {
                     let at = CODE_START + code.len();
@@ -985,7 +1038,7 @@ impl Gen<'_> {
         rom[0x14D] = check;
         let sum = rom.iter().fold(0u16, |s, &b| s.wrapping_add(u16::from(b)));
         rom[0x14E..0x150].copy_from_slice(&sum.to_be_bytes());
-        Ok((rom, addrs))
+        Ok((rom, addrs, lines))
     }
 
     /// Places the items: each label's address, and which jumps take the long form. When
@@ -1768,6 +1821,7 @@ impl Gen<'_> {
 
     fn inst(&mut self, inst: &Inst) {
         match inst {
+            Inst::Pos(p) => self.items.push(Item::Loc(*p)),
             Inst::Copy { dst, src } => match (self.loc(*dst), src) {
                 (Loc::Pair(R8::C, R8::B), Operand::Imm(v)) => {
                     self.op(Op::Ld16(R16::Bc, Word::Abs(*v)))

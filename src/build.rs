@@ -220,6 +220,9 @@ struct FnBuilder<'a, 'b> {
     slots: Vec<u16>,
     blocks: Vec<(Vec<Inst>, Option<Term>)>,
     cur: BlockId,
+    vars: Vec<Var>,
+    /// Where the innermost enclosing scope ends in the source.
+    scope_end: Vec<u32>,
 }
 
 impl<'a, 'b> FnBuilder<'a, 'b> {
@@ -238,6 +241,8 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
             slots: Vec::new(),
             blocks: vec![(Vec::new(), None)],
             cur: BlockId(0),
+            vars: Vec::new(),
+            scope_end: vec![decl.body.span.end as u32],
         };
         for stmt in &decl.body.stmts {
             fb.find_addr_taken_stmt(stmt);
@@ -248,10 +253,11 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
     fn run(mut self, decl: &ast::FnDecl) -> Function {
         let info = &self.program.fns[self.id];
         debug_assert_eq!(info.name, decl.name.name);
+        self.pos(decl.name.span.start);
         let mut params = Vec::new();
         for ty in &info.params {
             let i = self.next_local;
-            params.push(match self.declare_local(i) {
+            params.push(match self.declare_local(i, decl.body.span.start) {
                 Place::Reg(r) => Param::Reg(r),
                 Place::Mem(
                     Addr {
@@ -279,6 +285,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
             self.stmt(stmt);
         }
         if ret == Ret::Void {
+            self.pos(decl.body.span.end.saturating_sub(1));
             self.terminate(Term::Return(None));
         }
         let blocks = self.reachable_blocks();
@@ -292,6 +299,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
             interrupt: info.interrupt,
             hints: info.hints,
             file: self.file,
+            vars: self.vars,
         }
     }
 
@@ -441,7 +449,8 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
         }
     }
 
-    fn declare_local(&mut self, i: usize) -> Place {
+    /// Declares local `i`, in scope from `from` to the end of the enclosing scope.
+    fn declare_local(&mut self, i: usize, from: usize) -> Place {
         debug_assert_eq!(i, self.locals.len());
         self.next_local += 1;
         let ty = &self.program.fns[self.id].locals[i].ty;
@@ -451,6 +460,23 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
         } else {
             Place::Reg(self.vreg(self.width(ty)))
         };
+        let home = match place {
+            Place::Reg(r) => VarHome::Reg(r),
+            Place::Mem(
+                Addr {
+                    base: Base::Slot(s),
+                    ..
+                },
+                _,
+            ) => VarHome::Slot(s),
+            Place::Mem(..) | Place::Field { .. } => unreachable!("locals live in slots"),
+        };
+        let end = *self.scope_end.last().expect("a function scope");
+        self.vars.push(Var {
+            local: i,
+            home,
+            scope: from as u32..end,
+        });
         self.locals.push(place);
         place
     }
@@ -539,6 +565,15 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
         self.blocks[self.cur.0 as usize].0.push(inst);
     }
 
+    /// Marks where a statement starts, for debug information.
+    fn pos(&mut self, at: usize) {
+        let file = self.file as u32;
+        self.emit(Inst::Pos(SrcPos {
+            file,
+            at: at as u32,
+        }));
+    }
+
     fn new_block(&mut self) -> BlockId {
         self.blocks.push((Vec::new(), None));
         BlockId(self.blocks.len() as u32 - 1)
@@ -564,12 +599,15 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
     }
 
     fn stmt(&mut self, stmt: &ast::Stmt) {
+        if !matches!(stmt.kind, StmtKind::Block(_) | StmtKind::While { .. }) {
+            self.pos(stmt.span.start);
+        }
         match &stmt.kind {
             StmtKind::Var(decl) => {
                 let i = self.next_local;
                 let local = &self.program.fns[self.id].locals[i];
                 debug_assert_eq!(local.name, decl.name.name);
-                let place = self.declare_local(i);
+                let place = self.declare_local(i, stmt.span.start);
                 if local.zeroed
                     && let Place::Mem(addr, _) = place
                 {
@@ -657,6 +695,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                 let body_b = self.new_block();
                 let end = self.new_block();
                 self.jump_to(head);
+                self.pos(stmt.span.start);
                 let c = self.value(cond);
                 self.terminate(Term::Branch {
                     cond: c,
@@ -674,6 +713,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                 self.jump_to(body_b);
                 self.loop_body(body_b, body, end, cond_b);
                 self.jump_to(cond_b);
+                self.pos(cond.span.start);
                 let c = self.value(cond);
                 self.terminate(Term::Branch {
                     cond: c,
@@ -688,6 +728,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                 step,
                 body,
             } => {
+                self.scope_end.push(stmt.span.end as u32);
                 if let Some(init) = init {
                     self.stmt(init);
                 }
@@ -696,6 +737,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                 let step_b = self.new_block();
                 let end = self.new_block();
                 self.jump_to(head);
+                self.pos(cond.as_ref().map_or(stmt.span.start, |c| c.span.start));
                 match cond {
                     Some(cond) => {
                         let c = self.value(cond);
@@ -714,6 +756,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                 }
                 self.jump_to(head);
                 self.switch_to(end);
+                self.scope_end.pop();
             }
             StmtKind::Switch { scrutinee, cases } => self.switch(scrutinee, cases),
             StmtKind::Break => {
@@ -738,9 +781,11 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                 self.terminate(Term::Return(ret));
             }
             StmtKind::Block(block) => {
+                self.scope_end.push(block.span.end as u32);
                 for s in &block.stmts {
                     self.stmt(s);
                 }
+                self.scope_end.pop();
             }
             StmtKind::Error => unreachable!("sema reports broken statements"),
         }

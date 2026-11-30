@@ -177,11 +177,11 @@ fn effect(op: Op, s: &mut State) {
     }
 }
 
-/// Whether `items[i..]` starts with label `l`, past other labels.
+/// Whether `items[i..]` starts with label `l`, past other labels and source positions.
 fn lands_on(items: &[Item], l: Label) -> bool {
     items
         .iter()
-        .take_while(|it| matches!(it, Item::Label(_)))
+        .take_while(|it| matches!(it, Item::Label(_) | Item::Loc(_)))
         .any(|it| matches!(it, Item::Label(x) if *x == l))
 }
 
@@ -216,6 +216,7 @@ pub(crate) fn run(items: Vec<Item>) -> Vec<Item> {
                 out.push(Item::Word(w));
                 s = State::default();
             }
+            Item::Loc(p) => out.push(Item::Loc(p)),
         }
     }
     out
@@ -240,6 +241,21 @@ mod tests {
 
     fn abs(v: u16) -> Word {
         Word::Abs(v)
+    }
+
+    #[test]
+    fn source_positions_change_nothing() {
+        let pos = || Item::Loc(crate::ir::SrcPos { file: 0, at: 5 });
+        let out = run(vec![
+            Item::Op(Op::StAAbs(abs(0xC000))),
+            pos(),
+            Item::Op(Op::LdAAbs(abs(0xC000))),
+            Item::Jump(None, Label(7)),
+            pos(),
+            Item::Label(Label(7)),
+        ]);
+        assert_eq!(out.len(), 4, "the reload and the jump go");
+        assert!(matches!(out[1], Item::Loc(_)) && matches!(out[2], Item::Loc(_)));
     }
 
     #[test]

@@ -130,6 +130,13 @@ pub enum Conv {
     Trunc,
 }
 
+/// A byte offset in a source file, for debug information.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct SrcPos {
+    pub file: u32,
+    pub at: u32,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Arg {
     Value(Operand),
@@ -214,6 +221,9 @@ pub enum Inst {
     SetIme(bool),
     /// Copies 160 bytes from the start of a global to OAM.
     OamDma(GlobalId),
+    /// A statement starts here, at this place in the source. Only for debug information: it does
+    /// nothing, and passes look through it.
+    Pos(SrcPos),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -254,6 +264,13 @@ pub struct Block {
     pub term: Term,
 }
 
+impl Block {
+    /// Whether it does nothing before its terminator (source positions aside).
+    pub fn is_empty(&self) -> bool {
+        self.insts.iter().all(|i| matches!(i, Inst::Pos(_)))
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Param {
     Reg(VReg),
@@ -286,6 +303,24 @@ pub struct Function {
     pub hints: FnHints,
     /// The source file it comes from.
     pub file: usize,
+    /// Where its source variables live, for the debugger. Only kept unoptimized: the optimizer
+    /// clears it.
+    pub vars: Vec<Var>,
+}
+
+/// A parameter or local of the source function: its index in sema's locals, its home, and
+/// the source range where it is in scope.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Var {
+    pub local: usize,
+    pub home: VarHome,
+    pub scope: std::ops::Range<u32>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VarHome {
+    Reg(VReg),
+    Slot(SlotId),
 }
 
 /// Renumbering for copying code between functions: registers, slots, and blocks.
@@ -349,7 +384,7 @@ impl Renumber<'_> {
                     None => {}
                 }
             }
-            Inst::Halt | Inst::SetIme(_) | Inst::OamDma(_) => {}
+            Inst::Halt | Inst::SetIme(_) | Inst::OamDma(_) | Inst::Pos(_) => {}
         }
     }
 
@@ -424,7 +459,7 @@ impl Inst {
                 addr(src, &mut out);
             }
             Inst::MemSet { dst, .. } => addr(dst, &mut out),
-            Inst::Halt | Inst::SetIme(_) | Inst::OamDma(_) => {}
+            Inst::Halt | Inst::SetIme(_) | Inst::OamDma(_) | Inst::Pos(_) => {}
             Inst::Call { args, dst, .. } => {
                 for arg in args {
                     match arg {
@@ -461,7 +496,8 @@ impl Inst {
             | Inst::MemSet { .. }
             | Inst::Halt
             | Inst::SetIme(_)
-            | Inst::OamDma(_) => Vec::new(),
+            | Inst::OamDma(_)
+            | Inst::Pos(_) => Vec::new(),
         }
     }
 
@@ -918,6 +954,7 @@ impl Verifier<'_> {
 
     fn inst(&self, inst: &Inst) -> Result<(), String> {
         match inst {
+            Inst::Pos(_) => Ok(()),
             Inst::Copy { dst, src } | Inst::Unary { dst, src, .. } => {
                 self.op(*src, self.reg(*dst)?)
             }
@@ -1126,6 +1163,7 @@ impl fmt::Display for Inst {
             Inst::Halt => write!(f, "halt"),
             Inst::SetIme(on) => write!(f, "{}", if *on { "ei" } else { "di" }),
             Inst::OamDma(g) => write!(f, "oam_dma g{}", g.0),
+            Inst::Pos(p) => write!(f, "pos {}:{}", p.file, p.at),
         }
     }
 }

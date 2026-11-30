@@ -11,6 +11,7 @@
 use std::collections::HashMap;
 
 use crate::codegen::Item;
+use crate::ir::SrcPos;
 use crate::sm83::{Label, Op, R16, Word};
 
 /// The longest sequence considered, in instructions.
@@ -56,6 +57,39 @@ pub(crate) fn run(
     items: &mut Vec<Item>,
     from: usize,
     next_label: &mut u32,
+) -> (Vec<Item>, Vec<Label>) {
+    // Source positions take no space, so they come out first and go back in after, each before
+    // the instruction it was before (or the call that replaced it).
+    let before = items[..from]
+        .iter()
+        .filter(|i| matches!(i, Item::Loc(_)))
+        .count();
+    let from = from - before;
+    let mut locs = Vec::new();
+    let mut stripped = Vec::with_capacity(items.len());
+    for item in items.drain(..) {
+        match item {
+            Item::Loc(p) => locs.push((stripped.len(), p)),
+            item => stripped.push(item),
+        }
+    }
+    let result = outline(&mut stripped, from, next_label, &mut locs);
+    let mut locs = locs.into_iter().peekable();
+    for (i, item) in stripped.into_iter().enumerate() {
+        while let Some((_, p)) = locs.next_if(|l| l.0 <= i) {
+            items.push(Item::Loc(p));
+        }
+        items.push(item);
+    }
+    items.extend(locs.map(|(_, p)| Item::Loc(p)));
+    result
+}
+
+fn outline(
+    items: &mut Vec<Item>,
+    from: usize,
+    next_label: &mut u32,
+    locs: &mut [(usize, SrcPos)],
 ) -> (Vec<Item>, Vec<Label>) {
     let mut subroutines = Vec::new();
     let mut labels = Vec::new();
@@ -120,6 +154,13 @@ pub(crate) fn run(
         replace.sort_by_key(|r| std::cmp::Reverse(r.0));
         for (s, n, label) in replace {
             items.splice(s..s + n, [Item::Op(Op::Call(None, Word::Label(label, 0)))]);
+            for (at, _) in locs.iter_mut() {
+                if *at >= s + n {
+                    *at -= n - 1;
+                } else if *at > s {
+                    *at = s;
+                }
+            }
         }
     }
     (subroutines, labels)
@@ -154,5 +195,40 @@ mod tests {
         assert_eq!(subs.len(), seq.len() + 2);
         // A push is never moved.
         assert!(!subs.iter().any(|i| matches!(i, Item::Op(Op::Push(_)))));
+    }
+
+    #[test]
+    fn source_positions_neither_block_nor_get_lost() {
+        let seq = [
+            Op::LdAAbs(Word::Abs(0xC000)),
+            Op::ArithI(Alu::Add, 3),
+            Op::StAAbs(Word::Abs(0xC001)),
+        ];
+        let pos = |at| Item::Loc(SrcPos { file: 0, at });
+        let mut items = vec![Item::Op(Op::Nop)];
+        for i in 0..3 {
+            items.push(pos(10 * i));
+            items.push(Item::Op(seq[0]));
+            items.push(pos(10 * i + 1));
+            items.extend(seq[1..].iter().copied().map(Item::Op));
+            items.push(Item::Op(Op::Push(crate::sm83::Stk::Bc)));
+        }
+        items.push(pos(99));
+        let mut next = 100;
+        run(&mut items, 0, &mut next);
+        let shown: Vec<String> = items
+            .iter()
+            .map(|i| match i {
+                Item::Loc(p) => format!("@{}", p.at),
+                Item::Op(Op::Call(..)) => "call".into(),
+                Item::Op(Op::Push(_)) => "push".into(),
+                Item::Op(op) => op.to_string(),
+                _ => "?".into(),
+            })
+            .collect();
+        assert_eq!(
+            shown.join(" "),
+            "nop @0 @1 call push @10 @11 call push @20 @21 call push @99"
+        );
     }
 }

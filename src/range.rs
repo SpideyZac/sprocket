@@ -838,7 +838,7 @@ fn is_bounds_check(f: &Function, b: usize, c: VReg) -> bool {
         return false;
     };
     let target = &f.blocks[els.0 as usize];
-    x == c && target.insts.is_empty() && target.term == Term::Trap(Trap::Bounds)
+    x == c && target.is_empty() && target.term == Term::Trap(Trap::Bounds)
 }
 
 #[cfg(test)]

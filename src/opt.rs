@@ -135,6 +135,9 @@ impl std::fmt::Display for Report {
 /// Optimizes the module for `level`, which must be above `-O0`.
 pub fn optimize(m: &mut Module, level: OptLevel) -> Report {
     let mut report = Report::default();
+    for f in &mut m.fns {
+        f.vars.clear();
+    }
     local(m);
     if level.full() {
         crate::inline::run(m, level, &mut report);
@@ -593,10 +596,10 @@ fn simplify_cfg(f: &mut Function) -> bool {
                 let block = &f.blocks[t.0 as usize];
                 match block.term {
                     // An endless loop of empty blocks stays as it is.
-                    Term::Jump(next) if block.insts.is_empty() && seen[next.0 as usize] => {
+                    Term::Jump(next) if block.is_empty() && seen[next.0 as usize] => {
                         return None;
                     }
-                    Term::Jump(next) if block.insts.is_empty() => t = next,
+                    Term::Jump(next) if block.is_empty() => t = next,
                     _ => break,
                 }
             }
@@ -613,7 +616,7 @@ fn simplify_cfg(f: &mut Function) -> bool {
         // A jump to an empty block that only returns or traps becomes that return or trap.
         if let Term::Jump(t) = f.blocks[b].term {
             let target = &f.blocks[t.0 as usize];
-            if target.insts.is_empty() && matches!(target.term, Term::Return(_) | Term::Trap(_)) {
+            if target.is_empty() && matches!(target.term, Term::Return(_) | Term::Trap(_)) {
                 f.blocks[b].term = target.term.clone();
                 changed = true;
             }
@@ -749,7 +752,13 @@ mod tests {
 
     fn insts(m: &Module, f: &str) -> usize {
         let f = &m.fns[m.fn_named(f).unwrap().0];
-        f.blocks.iter().map(|b| b.insts.len()).sum()
+        let code = |b: &Block| {
+            b.insts
+                .iter()
+                .filter(|i| !matches!(i, Inst::Pos(_)))
+                .count()
+        };
+        f.blocks.iter().map(code).sum()
     }
 
     #[test]

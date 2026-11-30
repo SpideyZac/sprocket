@@ -255,6 +255,9 @@ impl<'m, I: Io> Interp<'m, I> {
         let mut block = &f.blocks[0];
         loop {
             for inst in &block.insts {
+                if let Inst::Pos(_) = inst {
+                    continue;
+                }
                 self.fuel = self.fuel.checked_sub(1).ok_or(Error::OutOfFuel)?;
                 let val = |regs: &[u16], o: Operand| match o {
                     Operand::Reg(r) => regs[r.0 as usize],
@@ -381,6 +384,7 @@ impl<'m, I: Io> Interp<'m, I> {
                             self.ime = true;
                         }
                     }
+                    Inst::Pos(_) => unreachable!("skipped above"),
                 }
             }
             self.fuel = self.fuel.checked_sub(1).ok_or(Error::OutOfFuel)?;
