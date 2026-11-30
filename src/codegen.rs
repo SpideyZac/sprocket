@@ -178,6 +178,46 @@ fn clobbers(inst: &Inst) -> bool {
     }
 }
 
+/// The condition for `a op b` when it tests whether a byte the code just computed with the ALU
+/// (`inc`, `dec`, `add`, `sub`, `and`, `or`, `xor`) is zero: the flags already say. Copies
+/// between the two leave the flags alone.
+fn zero_test(
+    f: &ir::Function,
+    before: &[Inst],
+    op: CmpOp,
+    w: Width,
+    a: Operand,
+    b: Operand,
+) -> Option<Cond> {
+    let cc = match op {
+        CmpOp::Eq => Cond::Z,
+        CmpOp::Ne => Cond::Nz,
+        _ => return None,
+    };
+    let mut x = match (a, b) {
+        (Operand::Reg(x), Operand::Imm(0)) | (Operand::Imm(0), Operand::Reg(x)) => x,
+        _ => return None,
+    };
+    if w != Width::W8 {
+        return None;
+    }
+    for inst in before.iter().rev() {
+        match *inst {
+            Inst::Copy {
+                dst,
+                src: Operand::Reg(s),
+            } if dst == x && f.vregs[s.0 as usize] == Width::W8 => x = s,
+            Inst::Binary {
+                op: BinOp::Add | BinOp::Sub | BinOp::And | BinOp::Or | BinOp::Xor,
+                dst,
+                ..
+            } if dst == x => return Some(cc),
+            _ => return None,
+        }
+    }
+    None
+}
+
 /// An order for a function's blocks that lets each block fall through into a successor where it
 /// can, starting from the entry.
 fn block_order(f: &ir::Function) -> Vec<usize> {
@@ -1310,8 +1350,11 @@ impl Gen<'_> {
                 for inst in &insts[..last] {
                     self.inst(inst);
                 }
+                flags = Some(match zero_test(func, &insts[..last], *op, *width, *a, *b) {
+                    Some(cc) => cc,
+                    None => self.cmp_flags(*op, *width, *a, *b),
+                });
                 insts = &[];
-                flags = Some(self.cmp_flags(*op, *width, *a, *b));
             }
             for inst in insts {
                 self.inst(inst);
@@ -1907,6 +1950,30 @@ mod tests {
 
     fn error(src: &str) -> String {
         compile_src(src).err().expect("an error")
+    }
+
+    #[test]
+    fn counted_loops_end_in_dec_and_jr_nz() {
+        // A global could change in a handler, so the loop reads it each time; a local cannot.
+        let src =
+            "u8 n = 5; u8 g; void main() { u8 m = n; for (u8 i = 0; i < m; i++) { g += 3; } }";
+        let (files, _) = load_mem(&[("main.spk", src)]);
+        let (program, _) = crate::sema::check(&files);
+        let module = crate::build::build(&files, &program);
+        let rom = compile(
+            &module,
+            &Options {
+                opt: OptLevel::O2,
+                ..Options::default()
+            },
+        )
+        .unwrap();
+        let code = &rom.bytes[CODE_START..];
+        // `dec b`, `dec c`, `dec d`, `dec e`, or `dec (hl)`, then `jr nz`.
+        let found = code
+            .windows(2)
+            .any(|w| matches!(w[0], 0x05 | 0x0D | 0x15 | 0x1D | 0x35) && w[1] == 0x20);
+        assert!(found);
     }
 
     #[test]

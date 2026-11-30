@@ -12,6 +12,7 @@ pub mod ir;
 pub mod json;
 pub mod lexer;
 pub mod load;
+pub mod loops;
 pub mod lower;
 pub mod narrow;
 pub mod opt;

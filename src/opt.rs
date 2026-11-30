@@ -146,12 +146,20 @@ pub fn optimize(m: &mut Module, level: OptLevel) -> Report {
             if crate::narrow::run(f, &mut report) {
                 while fold(f) | simplify_cfg(f) | remove_dead(f) {}
             }
+            if crate::loops::run(f, level, &mut report) {
+                local_one(f);
+            }
             if crate::range::run(f, &mut report, true) {
                 while fold(f) | simplify_cfg(f) | remove_dead(f) {}
             }
         }
     }
     report
+}
+
+/// The `-O1` passes on one function, until nothing changes.
+pub(crate) fn local_one(f: &mut Function) {
+    while fold(f) | simplify_cfg(f) | remove_dead(f) {}
 }
 
 /// The `-O1` passes, on each function until nothing changes.
