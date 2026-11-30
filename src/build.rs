@@ -1024,6 +1024,9 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                 self.emit(Inst::AddrOf { dst: base, addr });
                 let scaled = if size == 1 {
                     i
+                } else if size.is_power_of_two() {
+                    let k = u16::try_from(size.trailing_zeros()).expect("small");
+                    self.binary(crate::ir::BinOp::Shl, Width::W16, i, Operand::Imm(k))
                 } else {
                     self.binary(crate::ir::BinOp::Mul, Width::W16, i, Operand::Imm(size))
                 };
