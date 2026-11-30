@@ -9,4 +9,5 @@ pub mod load;
 pub mod lower;
 pub mod parser;
 pub mod sema;
+pub mod sm83;
 pub mod syntax;
