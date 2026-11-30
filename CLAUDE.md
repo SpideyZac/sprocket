@@ -73,4 +73,4 @@ Sprocket: a C-style language and Rust toolchain (`sprk`) that compiles to origin
 - `cargo build`, `cargo test`, `cargo clippy -- -D warnings`, `cargo fmt`
 - `sprk build file.spk [-o out.gb]`
 - `bash scripts/install-tools.sh` (needed by `cargo test`; Linux also needs Xvfb and the libraries listed in CI)
-- `SPRK_FUZZ_SEEDS=N cargo test --release --test fuzz` runs a longer fuzz campaign.
+- `SPRK_FUZZ_SEEDS=N cargo test --release --test fuzz` runs a longer fuzz campaign. `SPRK_EMU_FUZZ=N cargo test --release --test emulator random` runs N random programs in mGBA against the interpreter.

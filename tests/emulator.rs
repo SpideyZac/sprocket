@@ -548,3 +548,297 @@ fn hello_world() {
     );
     assert_eq!(dump.high[0x47], 0xE4, "BGP");
 }
+
+#[test]
+fn parameters_tables_and_fills() {
+    check(
+        "u8 g = 5; u8 h = 6; u16 wide = 0x1234;
+        const u8* PTRS[2] = {&g, &h};
+        u8* chosen = &h;
+        u8 bump_param(u8 p) { u8* q = &p; *q += 10; return p; }
+        u16 bump_wide(u16 p) { u16* q = &p; *q -= 1; return p; }
+        void put(u8* p, bool c) { if (c) { *p = 9; } }
+        struct Big { u8 a[20]; u16 b; }
+        Big blank() { Big z = {}; z.b = 7; return z; }
+        u16 main() {
+            u8 x;
+            put(&x, false);
+            u8 y;
+            put(&y, true);
+            Big k = blank();
+            k.a[19] = *PTRS[1];
+            *PTRS[0] = 50;
+            *chosen += 1;
+            return (u16)bump_param(200) + bump_wide(wide) + x + y + k.a[19] + k.b + k.a[3] + g + h;
+        }",
+    );
+}
+
+/// Random well-typed programs, for comparing compiled code with the interpreter.
+struct Gen {
+    state: u64,
+    /// Variables in scope: name and type.
+    vars: Vec<(String, &'static str)>,
+    /// Helper functions so far: name, parameter types, and return type.
+    fns: Vec<(String, Vec<&'static str>, &'static str)>,
+    depth: u32,
+}
+
+const TYPES: [&str; 6] = ["u8", "i8", "u16", "i16", "fix8_8", "fix4_4"];
+
+impl Gen {
+    fn next(&mut self) -> u64 {
+        self.state ^= self.state << 13;
+        self.state ^= self.state >> 7;
+        self.state ^= self.state << 17;
+        self.state
+    }
+
+    fn below(&mut self, n: usize) -> usize {
+        (self.next() % n as u64) as usize
+    }
+
+    fn pick<T: Copy>(&mut self, items: &[T]) -> T {
+        items[self.below(items.len())]
+    }
+
+    fn literal(&mut self, ty: &str) -> String {
+        let (lo, hi): (i64, i64) = match ty {
+            "u8" => (0, 255),
+            "i8" => (-128, 127),
+            "u16" => (0, 65535),
+            "i16" => (-32768, 32767),
+            "fix8_8" => (-128, 127),
+            _ => (-8, 7),
+        };
+        let edges = [lo, hi, 0, 1, -1, lo + 1, hi - 1];
+        let v = if self.below(2) == 0 {
+            edges[self.below(edges.len())].clamp(lo, hi)
+        } else {
+            lo + (self.next() % (hi - lo + 1) as u64) as i64
+        };
+        format!("({ty})({v})")
+    }
+
+    /// An expression that sema cannot fold to a constant, so dividing by it is allowed.
+    fn variable(&mut self, ty: &'static str) -> String {
+        let vars: Vec<String> = self
+            .vars
+            .iter()
+            .filter(|(_, t)| *t == ty)
+            .map(|(n, _)| n.clone())
+            .collect();
+        if vars.is_empty() {
+            let from = self.pick(&TYPES);
+            let inner = self.variable_any(from);
+            format!("({ty}){inner}")
+        } else {
+            vars[self.below(vars.len())].clone()
+        }
+    }
+
+    fn variable_any(&mut self, ty: &'static str) -> String {
+        let all: Vec<(String, &'static str)> = self.vars.clone();
+        match all.iter().find(|(_, t)| *t == ty) {
+            Some((n, _)) => n.clone(),
+            None => {
+                let (n, t) = all[self.below(all.len())].clone();
+                if t == ty { n } else { format!("({ty}){n}") }
+            }
+        }
+    }
+
+    fn expr(&mut self, ty: &'static str) -> String {
+        self.depth += 1;
+        let leaf = self.depth > 3;
+        let e = match if leaf { self.below(2) } else { self.below(9) } {
+            0 => self.literal(ty),
+            1 => self.variable(ty),
+            2 | 3 => {
+                let fix = ty.starts_with("fix");
+                let ops: &[&str] = if fix {
+                    &["+", "-", "*", "/"]
+                } else {
+                    &["+", "-", "*", "/", "%", "&", "|", "^", "<<", ">>"]
+                };
+                let op = self.pick(ops);
+                let a = self.expr(ty);
+                let b = match op {
+                    "/" | "%" => self.variable(ty),
+                    "<<" | ">>" => {
+                        let t = self.pick(&["u8", "u16"]);
+                        self.expr(t)
+                    }
+                    _ => self.expr(ty),
+                };
+                format!("({a} {op} {b})")
+            }
+            4 => {
+                let signed = matches!(ty, "i8" | "i16" | "fix8_8" | "fix4_4");
+                let a = self.expr(ty);
+                if signed {
+                    format!("(-{a})")
+                } else {
+                    format!("(~{a})")
+                }
+            }
+            5 => {
+                let from = self.pick(&TYPES);
+                let a = self.expr(from);
+                format!("(({ty}){a})")
+            }
+            6 => {
+                let c = self.cond();
+                let a = self.expr(ty);
+                let b = self.expr(ty);
+                format!("({c} ? {a} : {b})")
+            }
+            7 => {
+                let candidates: Vec<usize> = (0..self.fns.len())
+                    .filter(|&i| self.fns[i].2 == ty)
+                    .collect();
+                if candidates.is_empty() {
+                    self.literal(ty)
+                } else {
+                    let i = candidates[self.below(candidates.len())];
+                    let (name, params, _) = self.fns[i].clone();
+                    let args: Vec<String> = params.iter().map(|t| self.expr(t)).collect();
+                    format!("{name}({})", args.join(", "))
+                }
+            }
+            _ => {
+                let i = self.expr("u8");
+                format!("arr_{ty}[{i} % 9]")
+            }
+        };
+        self.depth -= 1;
+        e
+    }
+
+    fn cond(&mut self) -> String {
+        self.depth += 1;
+        let c = match self.below(if self.depth > 3 { 1 } else { 4 }) {
+            0 | 1 => {
+                let ty = self.pick(&TYPES);
+                let op = self.pick(&["==", "!=", "<", ">", "<=", ">="]);
+                let a = self.expr(ty);
+                let b = self.expr(ty);
+                format!("({a} {op} {b})")
+            }
+            2 => {
+                let op = self.pick(&["&&", "||"]);
+                let a = self.cond();
+                let b = self.cond();
+                format!("({a} {op} {b})")
+            }
+            _ => format!("(!{})", self.cond()),
+        };
+        self.depth -= 1;
+        c
+    }
+
+    fn stmts(&mut self, n: usize, out: &mut String, indent: &str) {
+        let nested = indent.len() >= 12;
+        for _ in 0..n {
+            match self.below(if nested { 4 } else { 6 }) {
+                0 | 1 => {
+                    let ty = self.pick(&TYPES);
+                    let e = self.expr(ty);
+                    let name = format!("v{}", self.vars.len());
+                    *out += &format!("{indent}{ty} {name} = {e};\n");
+                    self.vars.push((name, ty));
+                }
+                2 => {
+                    let ty = self.pick(&TYPES);
+                    let i = self.expr("u8");
+                    let e = self.expr(ty);
+                    *out += &format!("{indent}arr_{ty}[({i} + g_u8) % 10] = {e};\n");
+                }
+                3 => {
+                    let ty = self.pick(&TYPES);
+                    let e = self.expr(ty);
+                    let op = self.pick(&["=", "+=", "-=", "^="]);
+                    let op = if ty.starts_with("fix") && op == "^=" {
+                        "="
+                    } else {
+                        op
+                    };
+                    *out += &format!("{indent}g_{ty} {op} {e};\n");
+                }
+                4 => {
+                    let c = self.cond();
+                    let saved = self.vars.len();
+                    *out += &format!("{indent}if ({c}) {{\n");
+                    self.stmts(2, out, &format!("{indent}    "));
+                    self.vars.truncate(saved);
+                    *out += &format!("{indent}}} else {{\n");
+                    self.stmts(1, out, &format!("{indent}    "));
+                    self.vars.truncate(saved);
+                    *out += &format!("{indent}}}\n");
+                }
+                _ => {
+                    let k = 1 + self.below(4);
+                    let saved = self.vars.len();
+                    let name = format!("i{}", self.vars.len());
+                    *out += &format!("{indent}for (u8 {name} = 0; {name} < {k}; {name}++) {{\n");
+                    self.vars.push((name, "u8"));
+                    self.stmts(2, out, &format!("{indent}    "));
+                    self.vars.truncate(saved);
+                    *out += &format!("{indent}}}\n");
+                }
+            }
+        }
+    }
+
+    fn program(seed: u64) -> String {
+        let mut g = Gen {
+            state: seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1,
+            vars: Vec::new(),
+            fns: Vec::new(),
+            depth: 0,
+        };
+        let mut src = String::new();
+        for ty in TYPES {
+            src += &format!("{ty} g_{ty} = {}; {ty} arr_{ty}[9];\n", g.literal(ty));
+        }
+        let globals: Vec<(String, &'static str)> =
+            TYPES.iter().map(|t| (format!("g_{t}"), *t)).collect();
+        for f in 0..3 {
+            let ret = g.pick(&TYPES);
+            let params: Vec<&'static str> = (0..1 + g.below(3)).map(|_| g.pick(&TYPES)).collect();
+            g.vars = globals.clone();
+            let mut body = String::new();
+            let sig: Vec<String> = params
+                .iter()
+                .enumerate()
+                .map(|(i, t)| {
+                    g.vars.push((format!("p{i}"), t));
+                    format!("{t} p{i}")
+                })
+                .collect();
+            g.stmts(2, &mut body, "    ");
+            let r = g.expr(ret);
+            src += &format!(
+                "{ret} f{f}({}) {{\n{body}    return {r};\n}}\n",
+                sig.join(", ")
+            );
+            g.fns.push((format!("f{f}"), params, ret));
+        }
+        g.vars = globals;
+        let mut body = String::new();
+        g.stmts(6, &mut body, "    ");
+        let r = g.expr("u16");
+        src += &format!("u16 main() {{\n{body}    return {r};\n}}\n");
+        src
+    }
+}
+
+#[test]
+fn random_programs_match_interpreter() {
+    let count = std::env::var("SPRK_EMU_FUZZ").map_or(40u64, |s| s.parse().expect("a count"));
+    for seed in 1..=count {
+        let src = Gen::program(seed);
+        let result = std::panic::catch_unwind(|| check(&src));
+        assert!(result.is_ok(), "seed {seed}:\n{src}");
+    }
+}
