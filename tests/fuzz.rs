@@ -148,10 +148,27 @@ fn check_all(src: &str) {
     let (files, mut diags) =
         load::load(Path::new("main.spk"), |_| Ok(src.to_string())).expect("in memory");
     if diags.is_empty() {
-        diags = sema::check(&files).1;
+        let (program, sema_diags) = sema::check(&files);
+        diags = sema_diags;
+        if diags.is_empty() {
+            run_all(&build::build(&files, &program));
+        }
     }
     for (file, diag) in &diags {
         diag.render("main.spk", &files[*file].src);
+    }
+}
+
+/// Builds and verifies the IR, then runs every function with all-zero arguments.
+fn run_all(module: &sprk::ir::Module) {
+    module.verify().unwrap_or_else(|e| panic!("{e}\n{module}"));
+    for (i, f) in module.fns.iter().enumerate() {
+        if f.params.iter().any(|p| matches!(p, Param::Mem(_))) {
+            continue;
+        }
+        let mut interp = Interp::new(module, Trace::default()).expect("fits in memory");
+        interp.fuel = 10_000;
+        let _ = interp.call(FnId(i), &vec![0; f.params.len()]);
     }
 }
 
@@ -160,8 +177,9 @@ fn corpus_is_valid() {
     for src in CORPUS {
         let (files, diags) = load::load(Path::new("main.spk"), |_| Ok(src.to_string())).unwrap();
         assert!(diags.is_empty(), "{diags:?}");
-        let (_, diags) = sema::check(&files);
+        let (program, diags) = sema::check(&files);
         assert!(diags.is_empty(), "{diags:?}");
+        run_all(&build::build(&files, &program));
     }
 }
 
