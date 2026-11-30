@@ -758,6 +758,23 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
             (ExprKind::Call(_, args), None) if !volatile => {
                 self.call(e, args, Some(Dest::Mem(addr)));
             }
+            (ExprKind::Ternary(c, a, b), None) => {
+                let cond = self.value(c);
+                let a_b = self.new_block();
+                let b_b = self.new_block();
+                let end = self.new_block();
+                self.terminate(Term::Branch {
+                    cond,
+                    then: a_b,
+                    els: b_b,
+                });
+                self.switch_to(a_b);
+                self.store(place, ty, a);
+                self.terminate(Term::Jump(end));
+                self.switch_to(b_b);
+                self.store(place, ty, b);
+                self.jump_to(end);
+            }
             _ => {
                 let (src, src_volatile) = self.agg(e);
                 let size = self.b.size(ty);

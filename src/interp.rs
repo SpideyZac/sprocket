@@ -855,4 +855,21 @@ mod tests {
         assert_eq!(folded, Some(0x50 * 4 + 2));
         assert_eq!(folded, computed);
     }
+
+    #[test]
+    fn aggregate_ternaries() {
+        let src = "struct S { u8 a; u8 b; }
+            S pick(bool c, S x, S y) { return c ? x : y; }
+            u8 sum(S s) { return s.a + s.b; }
+            u16 main(bool c) {
+                S x = {1, 2}; S y = {3, 4};
+                S z = c ? x : y;
+                u8 p[2] = {5, 6}; u8 q[2] = {7, 8}; S n = {9, 9};
+                u8 w[2] = c ? p : q;
+                z = !c ? z : n;
+                return (u16)z.a * 1000 + (u16)pick(!c, x, y).b * 100 + (u16)sum(c ? y : x) * 10 + w[0];
+            }";
+        assert_eq!(ret(src, &[1]), 9000 + 400 + 70 + 5);
+        assert_eq!(ret(src, &[0]), 3000 + 200 + 30 + 7);
+    }
 }
