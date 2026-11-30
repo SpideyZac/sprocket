@@ -166,3 +166,181 @@ fn returns_a_value() {
     let dump = check("u16 main() { u16 a = 1200; u8 b = 34; return a + b; }");
     assert_eq!(dump.result, 1234);
 }
+
+const VALUES: [(&str, &[i64]); 4] = [
+    ("u8", &[0, 1, 7, 128, 200, 255]),
+    ("i8", &[-128, -7, -1, 0, 1, 3, 127]),
+    ("u16", &[0, 1, 255, 256, 40000, 65535]),
+    ("i16", &[-32768, -300, -1, 0, 2, 9, 32767]),
+];
+
+/// Every binary operator on edge values of `ty`, computed at run time: each result goes into a
+/// global the check compares.
+fn arithmetic(ty: &str, values: &[i64], half: usize) {
+    let all = [
+        ("add", "+"),
+        ("sub", "-"),
+        ("mul", "*"),
+        ("div", "/"),
+        ("rem", "%"),
+        ("and", "&"),
+        ("or", "|"),
+        ("xor", "^"),
+        ("shl", "<<"),
+        ("shr", ">>"),
+    ];
+    let ops = &all[half * 5..half * 5 + 5];
+    let mut src = String::new();
+    let mut body = String::new();
+    let mut n = 0;
+    for &(name, op) in ops {
+        let bty = if op == "<<" || op == ">>" { "u16" } else { ty };
+        src += &format!("{ty} {name}({ty} a, {bty} b) {{ return a {op} b; }}\n");
+        for &a in values {
+            let bs: Vec<i64> = if bty == "u16" {
+                vec![0, 1, 3, 7, 8, 9, 15, 16, 17, 255, 256, 65535]
+            } else {
+                values.to_vec()
+            };
+            for b in bs {
+                body += &format!("out[{n}] = {name}(({ty})({a}), ({bty})({b}));\n");
+                n += 1;
+            }
+        }
+    }
+    src += &format!("{ty} out[{n}];\nvoid main() {{\n{body}}}\n");
+    check(&src);
+}
+
+#[test]
+fn u8_arithmetic() {
+    arithmetic(VALUES[0].0, VALUES[0].1, 0);
+    arithmetic(VALUES[0].0, VALUES[0].1, 1);
+}
+
+#[test]
+fn i8_arithmetic() {
+    arithmetic(VALUES[1].0, VALUES[1].1, 0);
+    arithmetic(VALUES[1].0, VALUES[1].1, 1);
+}
+
+#[test]
+fn u16_arithmetic() {
+    arithmetic(VALUES[2].0, VALUES[2].1, 0);
+    arithmetic(VALUES[2].0, VALUES[2].1, 1);
+}
+
+#[test]
+fn i16_arithmetic() {
+    arithmetic(VALUES[3].0, VALUES[3].1, 0);
+    arithmetic(VALUES[3].0, VALUES[3].1, 1);
+}
+
+#[test]
+fn unary_and_mixed_arithmetic() {
+    check(
+        "i16 r[16]; u16 w[8]; bool t[8];
+        i8 neg8(i8 a) { return -a; }
+        i16 neg16(i16 a) { return -a; }
+        u8 not8(u8 a) { return ~a; }
+        u16 not16(u16 a) { return ~a; }
+        i16 mixed(u8 a, i8 b) { return a * b - b; }
+        u16 widen(u8 a) { return a + 1000; }
+        bool flip(bool b) { return !b; }
+        void main() {
+            r[0] = neg8(-128); r[1] = neg8(5); r[2] = neg16(-32768); r[3] = neg16(300);
+            r[4] = mixed(200, -128); r[5] = mixed(255, 127); r[6] = mixed(0, -1);
+            w[0] = not16(0); w[1] = not16(0x1234); w[2] = (u16)not8(0x0F); w[3] = widen(255);
+            t[0] = flip(true); t[1] = flip(false);
+        }",
+    );
+}
+
+#[test]
+fn fixed_point() {
+    check(
+        "fix8_8 f[24]; fix4_4 g[12];
+        fix8_8 q(i16 n, i16 d) { return (fix8_8)n / (fix8_8)d; }
+        fix8_8 mul(fix8_8 a, fix8_8 b) { return a * b; }
+        fix8_8 div(fix8_8 a, fix8_8 b) { return a / b; }
+        fix4_4 mul4(fix4_4 a, fix4_4 b) { return a * b; }
+        fix4_4 div4(fix4_4 a, fix4_4 b) { return a / b; }
+        i16 whole(fix8_8 a) { return (i16)a; }
+        void main() {
+            fix8_8 half = q(1, 2); fix8_8 third = q(-1, 3); fix8_8 big = q(127, 1);
+            f[0] = half; f[1] = third; f[2] = mul(half, third); f[3] = mul(big, big);
+            f[4] = div(half, third); f[5] = div(big, q(1, 100)); f[6] = div(half, q(0, 1));
+            f[7] = mul(third, third); f[8] = half + third; f[9] = half - big - big;
+            f[10] = (fix8_8)whole(third); f[11] = (fix8_8)whole(q(-3, 2));
+            f[12] = -third; f[13] = (fix8_8)(fix4_4)third;
+            fix4_4 a = (fix4_4)3; fix4_4 b = (fix4_4)-2;
+            g[0] = mul4(a, b); g[1] = div4(a, b); g[2] = div4(b, (fix4_4)0); g[3] = mul4(a, a);
+            g[4] = (fix4_4)half; g[5] = div4((fix4_4)1, (fix4_4)3);
+        }",
+    );
+}
+
+#[test]
+fn casts_and_comparisons() {
+    let types = ["u8", "i8", "u16", "i16", "fix8_8", "fix4_4", "bool"];
+    let mut src = String::new();
+    let mut body = String::new();
+    let mut n = 0;
+    for from in types {
+        for to in types {
+            src += &format!("{to} c_{from}_{to}({from} a) {{ return ({to})a; }}\n");
+        }
+    }
+    let inputs = |ty: &str| -> Vec<String> {
+        match ty {
+            "bool" => vec!["true".into(), "false".into()],
+            "u8" => [0, 1, 127, 128, 255].map(|v| format!("(u8){v}")).to_vec(),
+            "i8" => [-128, -1, 0, 1, 127].map(|v| format!("(i8)({v})")).to_vec(),
+            "u16" => [0, 255, 256, 32768, 65535]
+                .map(|v| format!("(u16){v}"))
+                .to_vec(),
+            "i16" => [-32768, -257, -1, 0, 300, 32767]
+                .map(|v| format!("(i16)({v})"))
+                .to_vec(),
+            "fix8_8" => [-128, -1, 0, 3, 127]
+                .map(|v| format!("(fix8_8)({v})"))
+                .to_vec(),
+            _ => [-8, -1, 0, 7].map(|v| format!("(fix4_4)({v})")).to_vec(),
+        }
+    };
+    for from in types {
+        for to in types {
+            let conv = if to == "bool" { "(i16)(u8)" } else { "(i16)" };
+            for input in inputs(from) {
+                body += &format!("out[{n}] = {conv}c_{from}_{to}({input});\n");
+                n += 1;
+            }
+        }
+    }
+    src += &format!("i16 out[{n}];\nvoid main() {{\n{body}}}\n");
+    check(&src);
+    let mut src = String::new();
+    let mut body = String::new();
+    let mut n = 0;
+    for ty in ["u8", "i8", "u16", "i16", "fix8_8"] {
+        for (name, op) in [
+            ("eq", "=="),
+            ("ne", "!="),
+            ("lt", "<"),
+            ("gt", ">"),
+            ("le", "<="),
+            ("ge", ">="),
+        ] {
+            src += &format!("bool {name}_{ty}({ty} a, {ty} b) {{ return a {op} b; }}\n");
+            let vals = inputs(ty);
+            for a in &vals {
+                for b in &vals {
+                    body += &format!("out[{n}] = {name}_{ty}({a}, {b});\n");
+                    n += 1;
+                }
+            }
+        }
+    }
+    src += &format!("bool out[{n}];\nvoid main() {{\n{body}}}\n");
+    check(&src);
+}
