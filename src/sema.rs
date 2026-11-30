@@ -85,6 +85,8 @@ pub struct FnInfo {
     pub ret: Ty,
     /// Parameters first, then each local declaration in source order.
     pub locals: Vec<LocalInfo>,
+    /// The interrupt this function handles.
+    pub interrupt: Option<Interrupt>,
 }
 
 #[derive(Debug, Clone)]
@@ -113,6 +115,36 @@ pub enum Res {
     Local(usize),
     Global(usize),
     Fn(usize),
+    Builtin(Builtin),
+}
+
+/// Functions built into the language: each is one CPU instruction. They take no arguments and
+/// return nothing. A program's own function with the same name hides one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Builtin {
+    /// Sleeps until an interrupt is requested, and runs its handler if interrupts are on.
+    Halt,
+    EnableInterrupts,
+    DisableInterrupts,
+}
+
+impl Builtin {
+    fn from_name(name: &str) -> Option<Builtin> {
+        Some(match name {
+            "halt" => Builtin::Halt,
+            "enable_interrupts" => Builtin::EnableInterrupts,
+            "disable_interrupts" => Builtin::DisableInterrupts,
+            _ => return None,
+        })
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Builtin::Halt => "halt",
+            Builtin::EnableInterrupts => "enable_interrupts",
+            Builtin::DisableInterrupts => "disable_interrupts",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -429,6 +461,10 @@ struct Checker<'a> {
     current_fn: usize,
     /// Per function: each call it makes, with the call's span.
     calls: Vec<Vec<(usize, Span)>>,
+    /// Per function: each built-in function it calls, with the call's span.
+    builtin_calls: Vec<Vec<(Builtin, Span)>>,
+    /// Per function: the interrupt it handles.
+    handles: Vec<Option<Interrupt>>,
     diags: Vec<FileDiagnostic>,
 }
 
@@ -463,6 +499,8 @@ impl<'a> Checker<'a> {
             fn_locals: Vec::new(),
             current_fn: 0,
             calls: Vec::new(),
+            builtin_calls: Vec::new(),
+            handles: Vec::new(),
             diags: Vec::new(),
         };
         for (file, source) in files.iter().enumerate() {
@@ -575,6 +613,11 @@ impl<'a> Checker<'a> {
         self.check_struct_cycles();
         self.fn_locals = vec![Vec::new(); self.fns.len()];
         self.calls = vec![Vec::new(); self.fns.len()];
+        self.builtin_calls = vec![Vec::new(); self.fns.len()];
+        self.handles = vec![None; self.fns.len()];
+        for i in 0..self.fn_decls.len() {
+            self.handler(i);
+        }
         for i in 0..self.fn_decls.len() {
             self.check_fn(i);
         }
@@ -582,6 +625,122 @@ impl<'a> Checker<'a> {
         for i in 0..self.fns.len() {
             self.find_recursion(i, &mut state, &mut Vec::new());
         }
+        self.check_handler_calls();
+    }
+
+    /// Checks an `interrupt(name)` function's declaration and records which interrupt it handles.
+    fn handler(&mut self, id: usize) {
+        let decl = self.fn_decls[id];
+        let Some(name) = &decl.interrupt else { return };
+        self.in_file_of(Def::Fn(id), |cx| {
+            if name.name.is_empty() {
+                return;
+            }
+            let Some(kind) = Interrupt::from_name(&name.name) else {
+                let msg = format!("unknown interrupt `{}`", name.name);
+                let help = "the interrupts are `vblank`, `stat`, `timer`, `serial`, and `joypad`";
+                cx.error_help(msg, name.span.clone(), help);
+                return;
+            };
+            if let Some(other) = cx.handles.iter().position(|&h| h == Some(kind)) {
+                let msg = format!(
+                    "`{}` already has a handler, `{}`",
+                    kind.name(),
+                    cx.fn_decls[other].name.name
+                );
+                cx.error(msg, name.span.clone());
+                return;
+            }
+            let sig = cx.sig(id);
+            if !sig.params.is_empty() {
+                cx.error(
+                    "an interrupt handler cannot take parameters",
+                    decl.name.span.clone(),
+                );
+            }
+            if !matches!(sig.ret, Ty::Void | Ty::Error) {
+                cx.error(
+                    "an interrupt handler must return `void`",
+                    decl.ret.span.clone(),
+                );
+            }
+            if decl.name.name == "main" {
+                cx.error(
+                    "`main` cannot be an interrupt handler",
+                    decl.name.span.clone(),
+                );
+            }
+            cx.handles[id] = Some(kind);
+        });
+    }
+
+    /// Functions keep their locals at fixed addresses, so a function a handler runs must never
+    /// be running outside it, and handlers cannot let other interrupts in while they run.
+    fn check_handler_calls(&mut self) {
+        let main = match self.peek_root_main() {
+            Some(m) => self.reach(m),
+            None => vec![false; self.fns.len()],
+        };
+        let mut reported = vec![false; self.fns.len()];
+        let mut checked = vec![false; self.fns.len()];
+        for h in 0..self.fns.len() {
+            if self.handles[h].is_none() {
+                continue;
+            }
+            let handler = self.fn_decls[h].name.name.clone();
+            let runs = self.reach(h);
+            for f in (0..self.fns.len()).filter(|&f| runs[f]) {
+                if main[f] && !reported[f] {
+                    reported[f] = true;
+                    let decl = self.fn_decls[f];
+                    let msg = format!(
+                        "`{}` runs both in interrupt handler `{handler}` and outside it",
+                        decl.name.name
+                    );
+                    let help = "a function's locals live at fixed addresses, so it cannot be \
+                                interrupted by a handler that runs it too";
+                    self.in_file_of(Def::Fn(f), |cx| {
+                        cx.error_help(msg, decl.name.span.clone(), help)
+                    });
+                }
+                if std::mem::replace(&mut checked[f], true) {
+                    continue;
+                }
+                for (b, span) in self.builtin_calls[f].clone() {
+                    if b == Builtin::Halt {
+                        continue;
+                    }
+                    let msg = format!("`{}` cannot run in interrupt handler `{handler}`", b.name());
+                    let help = "interrupts are off while a handler runs, and turn back on when \
+                                it returns";
+                    self.in_file_of(Def::Fn(f), |cx| cx.error_help(msg, span, help));
+                }
+            }
+        }
+    }
+
+    /// The root file's `main`, if it has one.
+    fn peek_root_main(&self) -> Option<usize> {
+        match self.names.first()?.get("main")? {
+            Name::Own(Def::Fn(id)) => Some(*id),
+            _ => None,
+        }
+    }
+
+    /// Which functions `f` runs, itself included.
+    fn reach(&self, f: usize) -> Vec<bool> {
+        let mut seen = vec![false; self.fns.len()];
+        seen[f] = true;
+        let mut work = vec![f];
+        while let Some(g) = work.pop() {
+            for &(callee, _) in &self.calls[g] {
+                if !seen[callee] {
+                    seen[callee] = true;
+                    work.push(callee);
+                }
+            }
+        }
+        seen
     }
 
     /// Reports each call that closes a cycle in the call graph. `state` is 0 for unvisited,
@@ -666,6 +825,7 @@ impl<'a> Checker<'a> {
                     params: sig.params,
                     ret: sig.ret,
                     locals: std::mem::take(&mut self.fn_locals[id]),
+                    interrupt: self.handles[id],
                 }
             })
             .collect();
@@ -2170,7 +2330,19 @@ impl<'a> Checker<'a> {
         let sig = match &f.kind {
             ExprKind::Name(name) if self.lookup_local(name).is_none() => {
                 match self.lookup_item(name, &f.span) {
+                    Ok(Some(Def::Fn(id))) if self.fn_decls[id].interrupt.is_some() => {
+                        self.error_help(
+                            format!("`{name}` is an interrupt handler and cannot be called"),
+                            f.span.clone(),
+                            "the hardware runs it when its interrupt is requested",
+                        );
+                        None
+                    }
                     Ok(Some(Def::Fn(id))) => Some((name, id, self.sig(id))),
+                    Ok(None) if Builtin::from_name(name).is_some() => {
+                        let b = Builtin::from_name(name).expect("checked by the guard");
+                        return self.builtin_call(b, args, span);
+                    }
                     Ok(Some(_)) => {
                         self.error(format!("`{name}` is not a function"), f.span.clone());
                         None
@@ -2222,6 +2394,20 @@ impl<'a> Checker<'a> {
         let mut v = Val::temp(sig.ret, None, span);
         v.res = Some(Res::Fn(id));
         self.calls[self.current_fn].push((id, v.span.clone()));
+        v
+    }
+
+    fn builtin_call(&mut self, b: Builtin, args: &[Expr], span: Span) -> Val {
+        if !args.is_empty() {
+            let msg = format!("`{}` takes no arguments", b.name());
+            self.error(msg, span.clone());
+            for arg in args {
+                self.check_expr(arg, None);
+            }
+        }
+        self.builtin_calls[self.current_fn].push((b, span.clone()));
+        let mut v = Val::temp(Ty::Void, None, span);
+        v.res = Some(Res::Builtin(b));
         v
     }
 
@@ -3175,6 +3361,71 @@ mod tests {
                 src.lines().nth(i).unwrap()
             );
         }
+    }
+
+    #[test]
+    fn interrupt_handlers() {
+        ok("u8 ticks;
+            void tick() { ticks++; }
+            interrupt(vblank) void on_vblank() { tick(); halt(); }
+            interrupt(timer) void on_timer() { tick(); }
+            void main() { enable_interrupts(); halt(); disable_interrupts(); }");
+        // A program's own function hides a built-in one.
+        ok("u8 halt() { return 1; } u8 main() { return halt(); }");
+        fails(
+            "interrupt(hblank) void f() {}",
+            "unknown interrupt `hblank`",
+        );
+        fails(
+            "interrupt(vblank) void f() {} interrupt(vblank) void g() {}",
+            "`vblank` already has a handler, `f`",
+        );
+        fails(
+            "interrupt(stat) void f(u8 a) {}",
+            "an interrupt handler cannot take parameters",
+        );
+        fails(
+            "interrupt(stat) u8 f() { return 1; }",
+            "an interrupt handler must return `void`",
+        );
+        fails(
+            "interrupt(stat) void main() {}",
+            "`main` cannot be an interrupt handler",
+        );
+        fails(
+            "interrupt(stat) void f() {} void main() { f(); }",
+            "`f` is an interrupt handler and cannot be called",
+        );
+        fails(
+            "void g() {} void h() { g(); }
+             interrupt(serial) void f() { h(); } void main() { g(); }",
+            "`g` runs both in interrupt handler `f` and outside it",
+        );
+        fails(
+            "interrupt(serial) void f() {} void main() { main2(); } void main2() {}
+             interrupt(joypad) void j() { main(); }",
+            "`main` runs both in interrupt handler `j` and outside it",
+        );
+        fails(
+            "void on() { enable_interrupts(); }
+             interrupt(timer) void f() { on(); } void main() {}",
+            "`enable_interrupts` cannot run in interrupt handler `f`",
+        );
+        fails(
+            "interrupt(timer) void f() { disable_interrupts(); } void main() {}",
+            "`disable_interrupts` cannot run in interrupt handler `f`",
+        );
+        fails("void main() { halt(1); }", "`halt` takes no arguments");
+        fails(
+            "void main() { u8 x = halt(); }",
+            "expected `u8`, found `void`",
+        );
+        // Two handlers can share a function: handlers never interrupt each other.
+        let errs = errors(
+            "void on() { enable_interrupts(); }
+             interrupt(timer) void f() { on(); } interrupt(stat) void g() { on(); } void main() {}",
+        );
+        assert_eq!(errs.len(), 1, "{errs:?}");
     }
 
     #[test]

@@ -82,7 +82,7 @@ fn is_sync(kind: T) -> bool {
 fn is_item_start(kind: T) -> bool {
     matches!(
         kind,
-        T::KwImport | T::KwPublic | T::KwStruct | T::KwEnum | T::KwBits
+        T::KwImport | T::KwPublic | T::KwStruct | T::KwEnum | T::KwBits | T::KwInterrupt
     )
 }
 
@@ -237,6 +237,26 @@ impl Parser<'_> {
         let cp = self.checkpoint();
         let public = self.cur;
         self.eat(T::KwPublic);
+        let interrupt = self.at(T::KwInterrupt).then(|| self.span());
+        if interrupt.is_some() {
+            self.start(N::Interrupt);
+            self.bump();
+            self.expect(T::LParen, "`(`");
+            self.expect(T::Ident, "an interrupt name");
+            self.expect(T::RParen, "`)`");
+            self.finish();
+        }
+        let not_fn = |p: &mut Self| {
+            if let Some(span) = &interrupt {
+                p.report(Diagnostic::error(
+                    "only functions can be interrupt handlers",
+                    span.clone(),
+                ));
+            }
+        };
+        if !matches!(self.peek(), Some(T::KwVoid | T::Ident | T::KwIo) | None) {
+            not_fn(self);
+        }
         match self.peek() {
             Some(T::KwImport) => {
                 if self.cur != public {
@@ -337,6 +357,7 @@ impl Parser<'_> {
                     self.param_list();
                     self.block();
                 } else {
+                    not_fn(self);
                     self.start_at(cp, N::VarDecl);
                     self.var_decl_tail();
                 }

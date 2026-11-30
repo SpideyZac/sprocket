@@ -161,7 +161,54 @@ fn cc(c: Cond) -> u8 {
     c as u8
 }
 
+/// Register pairs as bits of a mask, for [`Op::writes`].
+pub const AF: u8 = 1;
+pub const BC: u8 = 2;
+pub const DE: u8 = 4;
+pub const HL: u8 = 8;
+
+fn pair_of(r: R8) -> u8 {
+    match r {
+        R8::B | R8::C => BC,
+        R8::D | R8::E => DE,
+        R8::H | R8::L => HL,
+        R8::A => AF,
+        R8::HlInd => 0,
+    }
+}
+
 impl Op {
+    /// The register pairs this instruction changes, flags counting as `AF`. `SP` and the code
+    /// a call or jump goes to are not included.
+    pub fn writes(&self) -> u8 {
+        use Op::*;
+        match *self {
+            Nop | Stop | Halt | Di | Ei | StAAbs(_) | SthA(_) | SthCA | LdSpHl | StSp(_)
+            | Push(_) | Jp(..) | JpHl | Jr(..) | Call(..) | Ret(_) | Reti | Rst(_) => 0,
+            Ld(d, _) | LdI(d, _) | Res(_, d) | Set(_, d) => pair_of(d),
+            LdA(Ind::HlInc | Ind::HlDec) => AF | HL,
+            LdA(_) | LdAAbs(_) | LdhA(_) | LdhAC => AF,
+            StA(Ind::HlInc | Ind::HlDec) => HL,
+            StA(_) => 0,
+            Ld16(r, _) | Inc16(r) | Dec16(r) => match r {
+                R16::Bc => BC,
+                R16::De => DE,
+                R16::Hl => HL,
+                R16::Sp => 0,
+            },
+            Pop(p) => match p {
+                Stk::Bc => BC,
+                Stk::De => DE,
+                Stk::Hl => HL,
+                Stk::Af => AF,
+            },
+            LdHlSp(_) | AddHl(_) => HL | AF,
+            AddSp(_) | Arith(..) | ArithI(..) | Rlca | Rrca | Rla | Rra | Daa | Cpl | Scf | Ccf
+            | Bit(..) => AF,
+            Inc(r) | Dec(r) | Cb(_, r) => pair_of(r) | AF,
+        }
+    }
+
     /// Size in bytes.
     pub fn size(&self) -> usize {
         use Op::*;
@@ -482,6 +529,30 @@ mod tests {
             ops.push(Rst(n));
         }
         ops
+    }
+
+    #[test]
+    fn writes() {
+        use Op::*;
+        let cases = [
+            (Ld(R8::HlInd, R8::A), 0),
+            (Ld(R8::C, R8::HlInd), BC),
+            (LdA(Ind::HlInc), AF | HL),
+            (StA(Ind::De), 0),
+            (Inc(R8::HlInd), AF),
+            (Inc16(R16::De), DE),
+            (Set(3, R8::E), DE),
+            (Cb(Rot::Swap, R8::H), HL | AF),
+            (Bit(0, R8::B), AF),
+            (Pop(Stk::Af), AF),
+            (Push(Stk::Bc), 0),
+            (Ld16(R16::Sp, Word::Abs(0)), 0),
+            (ArithI(Alu::Cp, 1), AF),
+            (Call(None, Word::Abs(0)), 0),
+        ];
+        for (op, want) in cases {
+            assert_eq!(op.writes(), want, "{op:?}");
+        }
     }
 
     /// Assembles every instruction form with rgbasm and compares the bytes.

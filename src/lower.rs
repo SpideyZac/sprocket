@@ -60,6 +60,10 @@ impl Cx<'_> {
                     .unwrap_or_default(),
             ),
             N::Fn => ItemKind::Fn(FnDecl {
+                interrupt: node
+                    .nodes()
+                    .find(|n| n.kind == N::Interrupt)
+                    .map(|n| self.ident(n)),
                 ret: self.ty(node),
                 name: self.ident(node),
                 params: node
@@ -663,6 +667,37 @@ mod tests {
         let diag = first_error("void f() { if (a = b) {} }");
         assert_eq!(diag.message, "assignment is not allowed in a condition");
         assert_eq!(diag.help.as_deref(), Some("use `==` to compare"));
+    }
+
+    #[test]
+    fn interrupt_handlers() {
+        let module = parse_ok(
+            "public interrupt(vblank) void tick() {}
+             interrupt ( timer ) void t() {}
+             void main() {}",
+        );
+        let names: Vec<Option<&str>> = module
+            .items
+            .iter()
+            .map(|i| match &i.kind {
+                ItemKind::Fn(f) => f.interrupt.as_ref().map(|n| n.name.as_str()),
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(names, [Some("vblank"), Some("timer"), None]);
+        assert!(module.items[0].public);
+        for src in [
+            "interrupt(vblank) u8 x;",
+            "interrupt(vblank) struct S { u8 a; }",
+        ] {
+            let diag = first_error(src);
+            assert_eq!(diag.message, "only functions can be interrupt handlers");
+            assert_eq!(diag.span, 0..9);
+        }
+        assert_eq!(
+            first_error("interrupt vblank void f() {}").message,
+            "expected `(`, found `vblank`"
+        );
     }
 
     #[test]

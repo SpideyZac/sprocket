@@ -2,6 +2,9 @@
 //! algebraic simplification, branch folding, dead code elimination, and control-flow cleanup.
 //! None of them changes what a program does: results, memory, and hardware accesses in order.
 //! Folding evaluates with the interpreter's own functions, so it cannot disagree with it.
+//!
+//! An interrupt handler can change any global between two instructions, so no pass may keep a
+//! loaded value across a loop's back edge or a `halt` in place of loading it again.
 
 use crate::interp;
 use crate::ir::*;

@@ -1,6 +1,7 @@
 //! Compiles programs to ROMs, runs them in mGBA and the built-in emulator, and checks that the machine ends up as the IR
 //! interpreter says: same result, same globals, same hardware state.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -9,7 +10,7 @@ use std::time::{Duration, Instant};
 use sprk::codegen::{self, Dump, OptLevel, Options};
 use sprk::emu::{CLOCK_HZ, Gameboy};
 use sprk::interp::{self, Interp, Io, Trace};
-use sprk::ir::Module;
+use sprk::ir::{Interrupt, Module};
 use sprk::{build, load, sema};
 
 fn compile(src: &str) -> Module {
@@ -138,6 +139,14 @@ impl Io for Hw {
     fn write(&mut self, addr: u16, value: u8) {
         self.trace.write(addr, value);
     }
+
+    /// The lowest enabled interrupt is requested next.
+    fn halt(&mut self) -> Option<Interrupt> {
+        let enabled = self.trace.written().get(&0xFFFF).copied().unwrap_or(0);
+        Interrupt::ALL
+            .into_iter()
+            .find(|&i| enabled & (1 << i as u8) != 0)
+    }
 }
 
 /// The bits of a hardware byte that read back what was last written. Other bits are fixed or
@@ -147,7 +156,8 @@ fn readback_mask(addr: u16) -> u8 {
         0x8000..=0x9FFF | 0xFE00..=0xFE9F => 0xFF,
         0xFF40 | 0xFF42 | 0xFF43 | 0xFF45 | 0xFF47..=0xFF4B | 0xFFFF => 0xFF,
         0xFF41 => 0x78,
-        0xFF0F => 0x1F,
+        // The hardware requests interrupts on its own schedule.
+        0xFF0F => 0x00,
         _ => panic!("no readback rule for {addr:#06X}; add one to `readback_mask`"),
     }
 }
@@ -174,19 +184,15 @@ enum Emulator {
     Builtin,
 }
 
-/// Runs `main` in the interpreter, and compiled at each optimization level in mGBA and the
-/// built-in emulator, and checks they all agree. Returns the optimized ROM's dump.
-fn check(src: &str) -> Dump {
-    let module = compile(src);
-    let mut interp = Interp::new(&module, Hw::default()).expect("fits in memory");
-    let main = module.fn_named("main").unwrap();
-    let result = interp.call(main, &[]);
-    let runs: Vec<((OptLevel, Emulator), codegen::Rom, Dump)> = std::thread::scope(|s| {
+type Run = ((OptLevel, Emulator), codegen::Rom, Dump);
+
+/// Compiles at each optimization level and runs the ROM in mGBA and the built-in emulator.
+fn run_everywhere(module: &Module) -> Vec<Run> {
+    std::thread::scope(|s| {
         let jobs: Vec<_> = [OptLevel::O0, OptLevel::O1]
             .into_iter()
             .flat_map(|opt| [(opt, Emulator::Mgba), (opt, Emulator::Builtin)])
             .map(|(opt, emu)| {
-                let module = &module;
                 s.spawn(move || {
                     let rom = codegen::compile(
                         module,
@@ -207,7 +213,17 @@ fn check(src: &str) -> Dump {
         jobs.into_iter()
             .map(|j| j.join().expect("emulates"))
             .collect()
-    });
+    })
+}
+
+/// Runs `main` in the interpreter, and compiled at each optimization level in mGBA and the
+/// built-in emulator, and checks they all agree. Returns the optimized ROM's dump.
+fn check(src: &str) -> Dump {
+    let module = compile(src);
+    let mut interp = Interp::new(&module, Hw::default()).expect("fits in memory");
+    let main = module.fn_named("main").unwrap();
+    let result = interp.call(main, &[]);
+    let runs = run_everywhere(&module);
     for (opt, rom, dump) in &runs {
         match result {
             Ok(v) => {
@@ -579,6 +595,87 @@ fn traps() {
     assert!(dump.trapped);
     let dump = check("u8 main() { i8 i = -1; u8 a[3] = {1, 2, 3}; return a[i]; }");
     assert!(dump.trapped);
+}
+
+const INTS: &str =
+    "bits Ints: u8 { bool vblank; bool stat; bool timer; bool serial; bool joypad; u8 _ : 3; }
+    Ints IE at(0xFFFF);
+    Ints IF at(0xFF0F);";
+
+#[test]
+fn interrupts_at_halt() {
+    let dump = check(&format!(
+        "{INTS}
+        u8 frames;
+        u16 sum;
+        u16 weight(u8 n) {{ return (u16)n * 300 / 7; }}
+        interrupt(vblank) void on_vblank() {{ frames++; sum += weight(frames); }}
+        interrupt(timer) void on_timer() {{ sum = 0xFFFF; }}
+        u16 main() {{
+            IF = {{}};
+            IE = {{ .vblank = true }};
+            enable_interrupts();
+            while (frames < 5) {{ halt(); }}
+            disable_interrupts();
+            return sum + frames;
+        }}"
+    ));
+    assert_eq!(dump.result, (1..=5).map(|n| n * 300 / 7).sum::<u16>() + 5);
+}
+
+/// A timer interrupt keeps landing in the middle of `main`'s multiplications and divisions while
+/// its handler does its own: neither may see the other's registers or runtime scratch change.
+#[test]
+fn interrupts_preserve_registers_and_scratch() {
+    let module = compile(&format!(
+        "{INTS}
+        u8 TIMA at(0xFF05);
+        u8 TMA at(0xFF06);
+        u8 TAC at(0xFF07);
+        u16 hits;
+        u8 bad;
+        interrupt(timer) void on_timer() {{
+            hits++;
+            u16 v = hits * 13;
+            if (v / 13 != hits || v % 13 != 0) {{ bad++; }}
+        }}
+        u16 main() {{
+            TMA = 0;
+            TIMA = 0;
+            TAC = 7;
+            IF = {{}};
+            IE = {{ .timer = true }};
+            enable_interrupts();
+            u16 wrong = 0;
+            for (u8 a = 1; a < 12; a++) {{
+                for (u8 b = 1; b < 12; b++) {{
+                    u16 p = (u16)a * b;
+                    i16 n = -(i16)p;
+                    u8 k = b & 7;
+                    i16 d = (i16)1 << k;
+                    i16 floor = n / d;
+                    if (n % d != 0) {{ floor -= 1; }}
+                    if (p / b != a || p % a != 0 || n >> k != floor) {{ wrong++; }}
+                }}
+            }}
+            disable_interrupts();
+            if (hits < 50) {{ return 0xFFFF; }}
+            return wrong + bad;
+        }}"
+    ));
+    let mut hits = HashMap::new();
+    for ((opt, emu), rom, dump) in run_everywhere(&module) {
+        assert!(!dump.trapped, "{opt:?} {emu:?}");
+        assert_eq!(dump.result, 0, "{opt:?} {emu:?}");
+        let at = rom.globals[module.global_named("hits").unwrap().0];
+        let n = u16::from_le_bytes([dump.byte(at), dump.byte(at + 1)]);
+        // The same code takes interrupts at the same moments in both emulators.
+        assert_eq!(
+            *hits.entry(opt).or_insert(n),
+            n,
+            "{opt:?} {emu:?}: interrupts"
+        );
+    }
 }
 
 #[test]

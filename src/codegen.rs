@@ -13,10 +13,10 @@ use crate::ir::{
     RetVal, Term, UnOp, VReg, Width,
 };
 use crate::regalloc::{self, Home};
-use crate::sm83::{Alu, Cond, Ind, Label, Op, R8, R16, Rot, Word};
+use crate::sm83::{self, Alu, Cond, Ind, Label, Op, R8, R16, Rot, Stk, Word};
 
 /// How hard to optimize.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum OptLevel {
     /// None: every register its own bytes in memory.
     #[default]
@@ -51,7 +51,12 @@ const OPND: u8 = 0x84;
 const REM: u8 = 0x88;
 const CNT: u8 = 0x8C;
 const SGN: u8 = 0x8D;
+/// The scratch bytes above, which an interrupt handler must leave as it found them.
+const SCRATCH: u8 = ACC;
+const SCRATCH_LEN: u16 = (SGN + 2 - ACC) as u16;
 const EXIT: u8 = 0x90;
+/// Where the CPU jumps for each interrupt, in the order of [`ir::Interrupt::ALL`].
+const VECTORS: u16 = 0x40;
 
 /// The DMG boot ROM checks these bytes at 0x104.
 const LOGO: [u8; 48] = [
@@ -99,6 +104,14 @@ struct Runtime {
     exit: Label,
 }
 
+#[derive(Default)]
+struct Region {
+    writes: u8,
+    /// It writes the runtime routines' high RAM scratch.
+    scratch: bool,
+    calls: Vec<u32>,
+}
+
 struct Gen<'m> {
     m: &'m ir::Module,
     items: Vec<Item>,
@@ -116,6 +129,10 @@ struct Gen<'m> {
     /// `-O1`: comparisons feeding only a branch jump on their flags, jumps are relaxed, and
     /// the peephole pass runs.
     optimize: bool,
+    /// The code each interrupt vector jumps to, if the interrupt has a handler.
+    vectors: [Option<Label>; 5],
+    /// A handler saves the runtime routines' high RAM scratch while it runs.
+    saves_scratch: bool,
 }
 
 /// Where a register lives, with frame offsets resolved to addresses.
@@ -180,18 +197,13 @@ fn block_order(f: &ir::Function) -> Vec<usize> {
     order
 }
 
-/// Which functions `main` can reach through calls.
+/// Which functions can run: `main`, the interrupt handlers, and what they call.
 fn reachable(m: &ir::Module, main: FnId) -> Vec<bool> {
-    let mut seen = vec![false; m.fns.len()];
-    seen[main.0] = true;
-    let mut work = vec![main.0];
-    while let Some(f) = work.pop() {
-        for inst in m.fns[f].blocks.iter().flat_map(|b| &b.insts) {
-            if let Inst::Call { func, .. } = inst
-                && !seen[func.0]
-            {
-                seen[func.0] = true;
-                work.push(func.0);
+    let mut seen = m.reach(main.0);
+    for (f, func) in m.fns.iter().enumerate() {
+        if func.interrupt.is_some() {
+            for (g, r) in m.reach(f).into_iter().enumerate() {
+                seen[g] |= r;
             }
         }
     }
@@ -316,16 +328,6 @@ pub fn compile(m: &ir::Module, opts: &Options) -> Result<Rom, String> {
             frames_end = frames_end.max(at);
         }
     }
-    // Return addresses on the stack: one per call from the startup code down the deepest call
-    // chain, plus one for a runtime routine called at the bottom.
-    let stack = 2 * (m.call_depth(main.0) + 1);
-    let ram_needed = frames_end - u32::from(WRAM) + stack;
-    if frames_end + stack > WRAM_END {
-        return Err(format!(
-            "the program needs {ram_needed} bytes of RAM, but the Game Boy has {}",
-            WRAM_END - u32::from(WRAM)
-        ));
-    }
     let mut g = Gen {
         m,
         items: Vec::new(),
@@ -338,6 +340,8 @@ pub fn compile(m: &ir::Module, opts: &Options) -> Result<Rom, String> {
         rt,
         cur: 0,
         optimize: opts.opt == OptLevel::O1,
+        vectors: [None; 5],
+        saves_scratch: false,
     };
     let image_label = g.label();
     g.startup(main, image_label, globals_end - u32::from(WRAM), opts);
@@ -364,6 +368,24 @@ pub fn compile(m: &ir::Module, opts: &Options) -> Result<Rom, String> {
     }
     if g.optimize {
         g.items = crate::peephole::run(std::mem::take(&mut g.items));
+    }
+    // Return addresses on the stack: one per call from the startup code down the deepest call
+    // chain, plus one for a runtime routine called at the bottom. A handler can add its own
+    // chain on top at any point.
+    let save_at = frames_end;
+    let handler_stack = g.handlers(save_at as u16);
+    let save_end = if g.saves_scratch {
+        save_at + u32::from(SCRATCH_LEN)
+    } else {
+        save_at
+    };
+    let stack = 2 * (m.call_depth(main.0) + 1) + handler_stack;
+    let ram_needed = save_end - u32::from(WRAM) + stack;
+    if save_end + stack > WRAM_END {
+        return Err(format!(
+            "the program needs {ram_needed} bytes of RAM, but the Game Boy has {}",
+            WRAM_END - u32::from(WRAM)
+        ));
     }
     let (bytes, addrs) = g.link(opts)?;
     let globals = g
@@ -453,6 +475,15 @@ impl Gen<'_> {
         }
         let mut rom = vec![0u8; ROM_END];
         rom[CODE_START..CODE_START + code.len()].copy_from_slice(&code);
+        for (i, v) in self.vectors.iter().enumerate() {
+            let mut jump = Vec::new();
+            match v {
+                Some(l) => Op::Jp(None, Word::Label(*l, 0)).encode(&resolve, &mut jump),
+                None => Op::Reti.encode(&resolve, &mut jump),
+            }
+            let at = usize::from(VECTORS) + 8 * i;
+            rom[at..at + jump.len()].copy_from_slice(&jump);
+        }
         let start = (CODE_START as u16).to_le_bytes();
         rom[0x100..0x104].copy_from_slice(&[0x00, 0xC3, start[0], start[1]]);
         rom[0x104..0x134].copy_from_slice(&LOGO);
@@ -531,6 +562,8 @@ impl Gen<'_> {
             Op::Jp(None, Word::Label(exit, 0)),
         ]);
         self.at(exit);
+        // Handlers stop once the program ends.
+        self.op(Op::Di);
         if opts.test_dump {
             self.test_exit();
         }
@@ -596,6 +629,117 @@ impl Gen<'_> {
         for (i, b) in DUMP_MARKER.iter().enumerate() {
             self.ops([Op::LdI(R8::A, *b), Op::StAAbs(Word::Abs(0xA000 + i as u16))]);
         }
+    }
+
+    /// Generates the code each interrupt vector jumps to: it saves the registers the handler can
+    /// change, and the runtime routines' scratch if the handler can change that, calls the
+    /// handler, restores them, and returns with interrupts back on. `save_at` is free RAM for
+    /// the scratch. Returns the most stack a handler needs on top of whatever it interrupts.
+    fn handlers(&mut self, save_at: u16) -> u32 {
+        let m = self.m;
+        let regions = self.regions();
+        let mut stack = 0;
+        for (f, func) in m.fns.iter().enumerate() {
+            let Some(int) = func.interrupt else { continue };
+            let mut writes = 0;
+            let mut scratch = false;
+            let mut seen = vec![self.fn_labels[f].0];
+            let mut work = seen.clone();
+            while let Some(l) = work.pop() {
+                let r = &regions[&l];
+                writes |= r.writes;
+                scratch |= r.scratch;
+                for &c in &r.calls {
+                    if !seen.contains(&c) {
+                        seen.push(c);
+                        work.push(c);
+                    }
+                }
+            }
+            if scratch {
+                // The copy uses every register.
+                writes = sm83::AF | sm83::BC | sm83::DE | sm83::HL;
+                self.saves_scratch = true;
+            }
+            let pairs: Vec<Stk> = [
+                (sm83::AF, Stk::Af),
+                (sm83::BC, Stk::Bc),
+                (sm83::DE, Stk::De),
+                (sm83::HL, Stk::Hl),
+            ]
+            .into_iter()
+            .filter(|(bit, _)| writes & bit != 0)
+            .map(|(_, p)| p)
+            .collect();
+            let entry = self.label();
+            self.vectors[int as usize] = Some(entry);
+            self.at(entry);
+            for &p in &pairs {
+                self.op(Op::Push(p));
+            }
+            let hram = 0xFF00 | u16::from(SCRATCH);
+            if scratch {
+                self.ops([
+                    Op::Ld16(R16::Hl, Word::Abs(hram)),
+                    Op::Ld16(R16::De, Word::Abs(save_at)),
+                ]);
+                self.call_memcpy(SCRATCH_LEN);
+            }
+            self.op(Op::Call(None, Word::Label(self.fn_labels[f], 0)));
+            if scratch {
+                self.ops([
+                    Op::Ld16(R16::Hl, Word::Abs(save_at)),
+                    Op::Ld16(R16::De, Word::Abs(hram)),
+                ]);
+                self.call_memcpy(SCRATCH_LEN);
+            }
+            for &p in pairs.iter().rev() {
+                self.op(Op::Pop(p));
+            }
+            self.op(Op::Reti);
+            // The interrupted code's address, the saved pairs, and the handler's own calls.
+            let need = 2 + 2 * pairs.len() as u32 + 2 * (m.call_depth(f) + 1);
+            stack = stack.max(need);
+        }
+        stack
+    }
+
+    /// For each function and runtime routine, by entry label: what its own code changes and
+    /// what it calls.
+    fn regions(&self) -> HashMap<u32, Region> {
+        let rt = &self.rt;
+        let starts: Vec<u32> = [
+            rt.memcpy, rt.memset, rt.mul32, rt.sdiv32, rt.shl32, rt.shr32, rt.sar32,
+        ]
+        .iter()
+        .chain(&self.fn_labels)
+        .map(|l| l.0)
+        .collect();
+        let mut regions: HashMap<u32, Region> = HashMap::new();
+        let mut cur = None;
+        for item in &self.items {
+            match item {
+                Item::Label(l) if starts.contains(&l.0) => {
+                    cur = Some(l.0);
+                    regions.entry(l.0).or_default();
+                }
+                Item::Op(op) => {
+                    let Some(r) = cur.and_then(|c| regions.get_mut(&c)) else {
+                        continue;
+                    };
+                    r.writes |= op.writes();
+                    match *op {
+                        Op::SthA(a) if (SCRATCH..SCRATCH + SCRATCH_LEN as u8).contains(&a) => {
+                            r.scratch = true
+                        }
+                        Op::Call(_, Word::Label(l, _)) => r.calls.push(l.0),
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+        regions
     }
 
     fn runtime(&mut self, _opts: &Options) {
@@ -1225,6 +1369,11 @@ impl Gen<'_> {
                 ]);
             }
             Inst::Call { func, args, dst } => self.call(*func, args, dst.as_ref()),
+            // With interrupts off and one already requested, the CPU runs the byte after `halt`
+            // twice; a `nop` there makes that harmless.
+            Inst::Halt => self.ops([Op::Halt, Op::Nop]),
+            Inst::SetIme(true) => self.op(Op::Ei),
+            Inst::SetIme(false) => self.op(Op::Di),
         }
     }
 

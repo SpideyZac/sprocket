@@ -3,6 +3,8 @@
 
 use std::fmt;
 
+pub use crate::ast::Interrupt;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Width {
     W8,
@@ -197,6 +199,10 @@ pub enum Inst {
         args: Vec<Arg>,
         dst: Option<Dest>,
     },
+    /// Sleeps until an interrupt is requested; then runs its handler if interrupts are on.
+    Halt,
+    /// Turns interrupts on or off.
+    SetIme(bool),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -264,6 +270,8 @@ pub struct Function {
     pub slots: Vec<u16>,
     /// The entry block is the first.
     pub blocks: Vec<Block>,
+    /// The interrupt this function handles. Handlers run with interrupts off.
+    pub interrupt: Option<Interrupt>,
 }
 
 impl Addr {
@@ -323,6 +331,7 @@ impl Inst {
                 addr(src, &mut out);
             }
             Inst::MemSet { dst, .. } => addr(dst, &mut out),
+            Inst::Halt | Inst::SetIme(_) => {}
             Inst::Call { args, dst, .. } => {
                 for arg in args {
                     match arg {
@@ -356,7 +365,9 @@ impl Inst {
             Inst::AddrOf { .. }
             | Inst::Load { .. }
             | Inst::MemCopy { .. }
-            | Inst::MemSet { .. } => Vec::new(),
+            | Inst::MemSet { .. }
+            | Inst::Halt
+            | Inst::SetIme(_) => Vec::new(),
         }
     }
 
@@ -364,9 +375,12 @@ impl Inst {
     pub fn has_effect(&self) -> bool {
         match self {
             Inst::Load { volatile, .. } => *volatile,
-            Inst::Store { .. } | Inst::MemCopy { .. } | Inst::MemSet { .. } | Inst::Call { .. } => {
-                true
-            }
+            Inst::Store { .. }
+            | Inst::MemCopy { .. }
+            | Inst::MemSet { .. }
+            | Inst::Call { .. }
+            | Inst::Halt
+            | Inst::SetIme(_) => true,
             _ => false,
         }
     }
@@ -606,10 +620,47 @@ impl Module {
                 }
             }
         }
-        offsets
+        let mut offsets: Vec<u32> = offsets
             .into_iter()
             .map(|o| o.expect("every function placed"))
-            .collect()
+            .collect();
+        // A handler can interrupt any other code, so what handlers run goes above everything
+        // else. Handlers never interrupt each other, so their frames may share bytes.
+        let mut in_handler = vec![false; n];
+        for (f, func) in self.fns.iter().enumerate() {
+            if func.interrupt.is_some() {
+                for (g, r) in self.reach(f).into_iter().enumerate() {
+                    in_handler[g] |= r;
+                }
+            }
+        }
+        let base = (0..n)
+            .filter(|&f| !in_handler[f])
+            .map(|f| offsets[f] + size(f))
+            .max()
+            .unwrap_or(0);
+        for f in (0..n).filter(|&f| in_handler[f]) {
+            offsets[f] += base;
+        }
+        offsets
+    }
+
+    /// Which functions run when `f` is called, `f` included.
+    pub fn reach(&self, f: usize) -> Vec<bool> {
+        let mut seen = vec![false; self.fns.len()];
+        seen[f] = true;
+        let mut work = vec![f];
+        while let Some(g) = work.pop() {
+            for inst in self.fns[g].blocks.iter().flat_map(|b| &b.insts) {
+                if let Inst::Call { func, .. } = inst
+                    && !seen[func.0]
+                {
+                    seen[func.0] = true;
+                    work.push(func.0);
+                }
+            }
+        }
+        seen
     }
 
     /// The longest chain of calls starting at `f`, counting `f`.
@@ -789,6 +840,7 @@ impl Verifier<'_> {
                 self.addr(src)
             }
             Inst::MemSet { dst, .. } => self.addr(dst),
+            Inst::Halt | Inst::SetIme(_) => Ok(()),
             Inst::Call { func, args, dst } => {
                 let callee = self
                     .m
@@ -941,6 +993,8 @@ impl fmt::Display for Inst {
                 }
                 write!(f, ")")
             }
+            Inst::Halt => write!(f, "halt"),
+            Inst::SetIme(on) => write!(f, "{}", if *on { "ei" } else { "di" }),
         }
     }
 }
@@ -972,6 +1026,9 @@ impl fmt::Display for Term {
 
 impl fmt::Display for Function {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        if let Some(i) = self.interrupt {
+            write!(f, "interrupt({}) ", i.name())?;
+        }
         write!(f, "fn {}(", self.name)?;
         for (i, p) in self.params.iter().enumerate() {
             if i > 0 {

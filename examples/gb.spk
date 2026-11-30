@@ -19,7 +19,12 @@ public bits Palette: u8 { Shade c0 : 2; Shade c1 : 2; Shade c2 : 2; Shade c3 : 2
 // at y = 16, x = 8.
 public struct Obj { u8 y; u8 x; u8 tile; u8 flags; }
 
+// Interrupt sources, as bits of `IE` (enabled) and `IF` (requested).
+public bits Ints: u8 { bool vblank; bool stat; bool timer; bool serial; bool joypad; u8 _ : 3; }
+
 public u8 P1 at(0xFF00);
+public Ints IF at(0xFF0F);
+public Ints IE at(0xFFFF);
 public Lcdc LCDC at(0xFF40);
 public Stat STAT at(0xFF41);
 public u8 SCY at(0xFF42);

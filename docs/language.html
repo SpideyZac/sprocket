@@ -165,6 +165,34 @@ void main() {
   <li><code>&amp;</code> of an <code>at</code> global is an <code>io T*</code>, and accesses through it are just as exact. A plain <code>T*</code> converts to <code>io T*</code>, never back.</li>
 </ul>
 
+<h2>Interrupts</h2>
+<pre><code class="program">bits Ints: u8 { bool vblank; bool stat; bool timer; bool serial; bool joypad; u8 _ : 3; }
+Ints IE at(0xFFFF);
+Ints IF at(0xFF0F);
+
+u8 frames;
+
+interrupt(vblank) void on_vblank() {
+    frames++;
+}
+
+void main() {
+    IF = {};                  // forget requests made before now
+    IE = { .vblank = true };
+    enable_interrupts();
+    while (frames &lt; 60) {
+        halt();               // sleep until the next interrupt
+    }
+}</code></pre>
+<ul>
+  <li><code>interrupt(name)</code> makes a function the handler for <code>vblank</code>, <code>stat</code>, <code>timer</code>, <code>serial</code>, or <code>joypad</code>. A handler takes no parameters, returns <code>void</code>, and cannot be called. Each interrupt has at most one handler.</li>
+  <li>The built-in functions <code>enable_interrupts()</code>, <code>disable_interrupts()</code>, and <code>halt()</code> are single CPU instructions. Interrupts start off. A function of your own with the same name hides the built-in one.</li>
+  <li>A handler saves and restores only the registers it can change. Interrupts are off while it runs and come back on when it returns, so it cannot use <code>enable_interrupts</code> or <code>disable_interrupts</code>.</li>
+  <li>Locals live at fixed addresses, so a function that a handler runs cannot also run outside handlers. Two handlers can share functions.</li>
+  <li>A handler can run between any two instructions. A loop reads globals afresh each time around, so it sees a handler's changes, but a 16-bit value can be read half-updated. Turn the interrupt off around such reads with <code>IE</code>.</li>
+  <li>Interrupts turn off when <code>main</code> returns.</li>
+</ul>
+
 <h2>Modules</h2>
 <pre><code>// player.spk
 public struct Player { u8 x; u8 y; }

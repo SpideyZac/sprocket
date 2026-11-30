@@ -10,6 +10,8 @@ pub enum NodeKind {
 
     Import,
     Fn,
+    /// `interrupt(kind)` before a function.
+    Interrupt,
     ParamList,
     Param,
     Struct,

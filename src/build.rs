@@ -7,7 +7,7 @@ use std::collections::{HashMap, HashSet};
 use crate::ast::{self, BinOp, Expr, ExprKind, StmtKind, UnaryOp};
 use crate::ir::*;
 use crate::load::SourceFile;
-use crate::sema::{Const, ExprInfo, Program, Res, Ty};
+use crate::sema::{Builtin, Const, ExprInfo, Program, Res, Ty};
 
 pub fn build(files: &[SourceFile], program: &Program) -> Module {
     let mut decls = Vec::new();
@@ -281,6 +281,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
             vregs: self.vregs,
             slots: self.slots,
             blocks,
+            interrupt: info.interrupt,
         }
     }
 
@@ -512,8 +513,15 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                     self.store(place, &local.ty, init);
                 }
             }
-            StmtKind::Expr(e) => match &e.kind {
-                ExprKind::Call(_, args) => {
+            StmtKind::Expr(e) => match (&e.kind, self.info(e).res) {
+                (ExprKind::Call(..), Some(Res::Builtin(b))) => {
+                    self.emit(match b {
+                        Builtin::Halt => Inst::Halt,
+                        Builtin::EnableInterrupts => Inst::SetIme(true),
+                        Builtin::DisableInterrupts => Inst::SetIme(false),
+                    });
+                }
+                (ExprKind::Call(_, args), _) => {
                     self.call(e, args, None);
                 }
                 _ => unreachable!("sema allows only calls as statements"),
@@ -962,7 +970,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                     },
                     self.program.globals[g].addr.is_some(),
                 ),
-                Res::Fn(_) => unreachable!("functions are not values"),
+                Res::Fn(_) | Res::Builtin(_) => unreachable!("functions are not values"),
             },
             ExprKind::Field(base, field) if self.bits_of(base).is_some() => {
                 self.bit_field(base, field)

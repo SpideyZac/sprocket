@@ -36,6 +36,8 @@ pub enum ItemKind {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct FnDecl {
+    /// The interrupt from `interrupt(name)`, making this function its handler.
+    pub interrupt: Option<Ident>,
     pub ret: Type,
     pub name: Ident,
     pub params: Vec<Param>,
@@ -214,6 +216,34 @@ pub enum BinOp {
     Ge,
     And,
     Or,
+}
+
+/// The hardware interrupts, in priority order: an interrupt's bit in `IE` and `IF` is its index.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Interrupt {
+    VBlank,
+    Stat,
+    Timer,
+    Serial,
+    Joypad,
+}
+
+impl Interrupt {
+    pub const ALL: [Interrupt; 5] = [
+        Interrupt::VBlank,
+        Interrupt::Stat,
+        Interrupt::Timer,
+        Interrupt::Serial,
+        Interrupt::Joypad,
+    ];
+
+    pub fn name(self) -> &'static str {
+        ["vblank", "stat", "timer", "serial", "joypad"][self as usize]
+    }
+
+    pub fn from_name(name: &str) -> Option<Interrupt> {
+        Interrupt::ALL.into_iter().find(|i| i.name() == name)
+    }
 }
 
 /// Built-in scalar type names. A parenthesized one of these starts a C-style cast.

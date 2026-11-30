@@ -40,6 +40,7 @@ pub enum TokenKind {
     KwBits,
     KwReadonly,
     KwWriteonly,
+    KwInterrupt,
 
     LParen,
     RParen,
@@ -402,6 +403,7 @@ fn keyword(text: &str) -> Option<TokenKind> {
         "bits" => KwBits,
         "readonly" => KwReadonly,
         "writeonly" => KwWriteonly,
+        "interrupt" => KwInterrupt,
         _ => return None,
     })
 }

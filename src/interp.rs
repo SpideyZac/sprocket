@@ -9,6 +9,12 @@ use crate::ir::*;
 pub trait Io {
     fn read(&mut self, addr: u16) -> u8;
     fn write(&mut self, addr: u16, value: u8);
+    /// `halt`: waits for an interrupt request and returns which one woke the CPU. The
+    /// interpreter runs interrupt handlers only here, so programs it checks must take interrupts
+    /// only while halted.
+    fn halt(&mut self) -> Option<Interrupt> {
+        None
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -75,6 +81,9 @@ pub struct Interp<'m, I: Io> {
     /// Per function, the address of each slot.
     frames: Vec<Vec<u16>>,
     pub fuel: u64,
+    /// The interrupt master enable.
+    ime: bool,
+    handlers: HashMap<Interrupt, FnId>,
 }
 
 impl<'m, I: Io> Interp<'m, I> {
@@ -138,6 +147,13 @@ impl<'m, I: Io> Interp<'m, I> {
             globals,
             frames,
             fuel: 10_000_000,
+            ime: false,
+            handlers: module
+                .fns
+                .iter()
+                .enumerate()
+                .filter_map(|(i, f)| Some((f.interrupt?, FnId(i))))
+                .collect(),
         })
     }
 
@@ -323,6 +339,17 @@ impl<'m, I: Io> Interp<'m, I> {
                             }
                             (None, _) => {}
                             _ => panic!("call result does not match its destination"),
+                        }
+                    }
+                    Inst::SetIme(on) => self.ime = *on,
+                    Inst::Halt => {
+                        if let Some(i) = self.io.halt()
+                            && self.ime
+                            && let Some(&h) = self.handlers.get(&i)
+                        {
+                            self.ime = false;
+                            self.run(h, Vec::new())?;
+                            self.ime = true;
                         }
                     }
                 }
@@ -742,6 +769,40 @@ mod tests {
             void tick() { count++; }
             u8 main(u8 i) { *p += 1; tick(); tick(); return g + T[i] + (u8)count; }";
         assert_eq!(ret(src, &[3]), 4 + 40 + 2);
+    }
+
+    #[test]
+    fn halt_runs_the_requested_handler_when_interrupts_are_on() {
+        /// Requests these interrupts at successive `halt`s, then none.
+        struct Requests(Vec<Interrupt>);
+        impl Io for Requests {
+            fn read(&mut self, _: u16) -> u8 {
+                0
+            }
+            fn write(&mut self, _: u16, _: u8) {}
+            fn halt(&mut self) -> Option<Interrupt> {
+                (!self.0.is_empty()).then(|| self.0.remove(0))
+            }
+        }
+        let module = compile(
+            "u8 log;
+            interrupt(vblank) void v() { log = log * 4 + 1; }
+            interrupt(timer) void t() { log = log * 4 + 2; }
+            u8 main() {
+                halt();
+                enable_interrupts();
+                halt(); halt(); halt();
+                disable_interrupts();
+                halt();
+                return log;
+            }",
+        );
+        use Interrupt::*;
+        let io = Requests(vec![VBlank, Timer, Stat, VBlank, Timer]);
+        let mut interp = Interp::new(&module, io).unwrap();
+        let main = module.fn_named("main").unwrap();
+        // The first and last are ignored with interrupts off; `stat` has no handler.
+        assert_eq!(interp.call(main, &[]), Ok(Some(2 * 4 + 1)));
     }
 
     #[test]
