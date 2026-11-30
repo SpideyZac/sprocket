@@ -31,6 +31,7 @@ Sprocket: a C-style language and Rust toolchain (`sprk`) that compiles to origin
 - C-style casts `(T)x` only for built-in scalar types (`u8 i8 u16 i16 bool fixI_F`).
 - A statement starting `T x` or `T* x` is a declaration.
 - Arrays use C declarators: `u8 grid[4][8];`. Initializer lists `{1, 2}` only after `=` (in a declaration or a plain assignment). A declaration initialized with a list or string may leave out the first length: `u8 a[] = {1, 2};`.
+- A parameter `T name[]` (optionally `const` and/or `io`) is a slice: a 4-byte aggregate of start address and `u16` length. Arrays convert to it implicitly (mutable slices need a mutable array). `.len` works on arrays (constant), pointers to arrays, and slices. Slices can only be indexed, measured, and passed on.
 - `switch` cases: `case A, B:` and `default:`; no fallthrough.
 - `struct`/`enum` closing `}` takes an optional `;`.
 - Enum variants are written `Dir.Up`. Enums are stored as `u8`; values must fit.

@@ -86,6 +86,32 @@ void main() {
   <li><code>main</code> takes no parameters and returns <code>void</code> or a scalar. When it returns, the CPU idles.</li>
 </ul>
 
+<h3>Slices</h3>
+<pre><code class="program">u16 sum(const u8 v[]) {
+    u16 s = 0;
+    for (u16 i = 0; i &lt; v.len; i++) {
+        s += v[i];
+    }
+    return s;
+}
+
+void fill(u8 dst[], u8 x) {
+    for (u16 i = 0; i &lt; dst.len; i++) {
+        dst[i] = x;
+    }
+}
+
+u16 main() {
+    u8 a[3] = {1, 2, 3};
+    fill(a, 4);
+    return sum(a) + sum("HI");
+}</code></pre>
+<ul>
+  <li>A parameter declared without its first length, <code>T name[]</code>, is a slice: it takes an array of any length, passed by where it starts and how long it is. <code>name.len</code> is the length as a <code>u16</code>; on an array it is a constant.</li>
+  <li>Indexes are checked against the length at run time. A slice can be indexed, measured, and passed on, but not assigned, compared, or have its address taken.</li>
+  <li><code>const T name[]</code> cannot change its elements, and is the only kind that takes constants and strings. <code>io T name[]</code> takes hardware memory, such as a row of <code>MAP</code>.</li>
+</ul>
+
 <h3>switch</h3>
 <pre><code class="program">enum Dir { Up, Down, Left, Right }
 

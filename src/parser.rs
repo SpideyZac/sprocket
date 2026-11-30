@@ -390,6 +390,7 @@ impl Parser<'_> {
         while !self.at(T::RParen) && !self.at_eof() {
             let before = self.cur;
             self.start(N::Param);
+            self.eat(T::KwConst);
             self.ty();
             self.expect(T::Ident, "a parameter name");
             self.array_suffixes();

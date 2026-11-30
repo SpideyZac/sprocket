@@ -78,7 +78,7 @@ pub fn check(files: &[SourceFile], program: &Program) -> Vec<FileDiagnostic> {
 /// Whether values of `ty` hold a pointer.
 fn has_ptr(program: &Program, ty: &Ty) -> bool {
     match ty {
-        Ty::Ptr(..) => true,
+        Ty::Ptr(..) | Ty::Slice(..) => true,
         Ty::Array(el, _) => has_ptr(program, el),
         Ty::Struct(id) => program.structs[*id]
             .fields
@@ -231,7 +231,7 @@ impl Walk<'_, '_> {
                 _ => Target::Global,
             },
             ExprKind::Field(base, _) | ExprKind::Index(base, _) => match self.info(base).ty {
-                Ty::Ptr(..) => Target::Pointer,
+                Ty::Ptr(..) | Ty::Slice(..) => Target::Pointer,
                 _ => self.target(base),
             },
             _ => Target::Pointer,
@@ -255,10 +255,21 @@ impl Walk<'_, '_> {
             ExprKind::Ternary(_, a, b) => self.level(a).max(self.level(b)),
             ExprKind::Call(_, args) | ExprKind::InitList(args) => args
                 .iter()
-                .map(|a| self.level(a))
+                .map(|a| self.arg_level(a))
                 .max()
                 .unwrap_or(Level::Global),
             _ => Level::Global,
+        }
+    }
+
+    /// The level of an argument: an array passed as a slice is passed by its address.
+    fn arg_level(&self, a: &Expr) -> Level {
+        let info = self.info(a);
+        match (&info.ty, &info.converted) {
+            // Constant data lives in ROM for good.
+            (Ty::Array(..), Some(Ty::Slice(..))) if info.value.is_some() => Level::Global,
+            (Ty::Array(..), Some(Ty::Slice(..))) => self.addr_level(a),
+            _ => self.level(a),
         }
     }
 
@@ -270,7 +281,7 @@ impl Walk<'_, '_> {
                 _ => Level::Global,
             },
             ExprKind::Field(base, _) | ExprKind::Index(base, _) => match self.info(base).ty {
-                Ty::Ptr(..) => self.level(base),
+                Ty::Ptr(..) | Ty::Slice(..) => self.level(base),
                 _ => self.addr_level(base),
             },
             ExprKind::Unary(UnaryOp::Deref, p) => self.level(p),
@@ -332,6 +343,35 @@ mod tests {
         ok("u8* id(u8* p) { return p; } struct S { u8 a; } u8* field(S* s) { return &s.a; }");
         ok("u8 g; u8* f() { u8* p = &g; u8* q = id(p); return q; } u8* id(u8* p) { return p; }");
         ok("u8** f(u8** pp) { return pp; } u8* g(u8** pp) { return *pp; }");
+    }
+
+    #[test]
+    fn slices_are_pointers() {
+        let local_global = "cannot store a pointer that may point to a local variable in a global";
+        let param_global = "cannot store a pointer that came from a parameter in a global";
+        let first = "u8* first(u8 v[]) { return &v[0]; } u8 G[2]; u8* gp = &G[0];";
+        ok(&format!("{first} void g() {{ gp = first(G); }}"));
+        fails(
+            &format!("{first} void g() {{ u8 a[2] = {{}}; gp = first(a); }}"),
+            local_global,
+        );
+        fails(
+            "u8* gp = &G[0]; u8 G[2]; void f(u8 v[]) { gp = &v[1]; }",
+            param_global,
+        );
+        fails(
+            "u8* gp = &G; u8 G; void f(u8* ps[]) { gp = ps[0]; }",
+            param_global,
+        );
+        fails(
+            "u8 G; void f(u8* ps[]) { u8 x = 1; ps[0] = &x; }",
+            "cannot store a pointer that may point to a local variable through a pointer",
+        );
+        ok("u8 G; void f(u8* ps[]) { ps[0] = &G; }");
+        fails(
+            "u8* f() { u8 a[2] = {}; return id(a); } u8* id(u8 v[]) { return &v[0]; }",
+            RETURN,
+        );
     }
 
     #[test]

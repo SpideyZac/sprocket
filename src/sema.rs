@@ -160,6 +160,9 @@ pub enum Ty {
     /// `true` for `io T*`: what it points to is hardware, so every access through it is observable.
     Ptr(Box<Ty>, bool),
     Array(Box<Ty>, u16),
+    /// A slice parameter, `T name[]`: where an array of `T` starts and how long it is, as an
+    /// aggregate of two `u16`s. `true`s: `io` (hardware memory) and `const` (read-only).
+    Slice(Box<Ty>, bool, bool),
     Struct(usize),
     /// Enums are stored as `u8`.
     Enum(usize),
@@ -911,6 +914,18 @@ impl<'a> Checker<'a> {
             Ty::Void => "void".into(),
             Ty::Ptr(t, false) => format!("{}*", self.show(t)),
             Ty::Ptr(t, true) => format!("io {}*", self.show(t)),
+            Ty::Slice(el, io, ro) => {
+                // C declarator order: `u8[][16]` for a slice of `u8[16]`.
+                let inner = self.show(el);
+                let split = inner.find('[').unwrap_or(inner.len());
+                let quals = match (ro, io) {
+                    (true, true) => "const io ",
+                    (true, false) => "const ",
+                    (false, true) => "io ",
+                    (false, false) => "",
+                };
+                format!("{quals}{}[]{}", &inner[..split], &inner[split..])
+            }
             Ty::Array(..) => {
                 let mut dims = String::new();
                 let mut t = ty;
@@ -1284,7 +1299,7 @@ impl<'a> Checker<'a> {
         }
         self.fns[id] = Slot::Busy;
         let sig = Sig {
-            params: decl.params.iter().map(|p| self.value_ty(&p.ty)).collect(),
+            params: decl.params.iter().map(|p| self.param_ty(p)).collect(),
             ret: self.resolve_ty(&decl.ret),
         };
         self.fns[id] = Slot::Done(sig.clone());
@@ -1410,6 +1425,33 @@ impl<'a> Checker<'a> {
         }
     }
 
+    /// A parameter's type. An outermost array length left out, as in `u8 text[]`, makes it a
+    /// slice: any length of array can be passed.
+    fn param_ty(&mut self, p: &Param) -> Ty {
+        let slice = match &p.ty.kind {
+            TypeKind::Array(el, None) => Some(match without_io(el) {
+                Some(plain) => (self.value_ty(&plain), true),
+                None => (self.value_ty(el), false),
+            }),
+            _ => None,
+        };
+        match slice {
+            Some((Ty::Error, _)) => Ty::Error,
+            Some((el, io)) => Ty::Slice(Box::new(el), io, p.is_const),
+            None => {
+                if p.is_const {
+                    let help = "a parameter is already a copy; `const` marks a slice parameter, as in `const u8 text[]`, whose elements cannot change";
+                    self.error_help(
+                        "only slice parameters can be `const`",
+                        p.name.span.clone(),
+                        help,
+                    );
+                }
+                self.value_ty(&p.ty)
+            }
+        }
+    }
+
     /// A declared variable's type. An outermost array length left out, as in `u8 a[] = {1, 2};`,
     /// comes from the initializer.
     fn decl_ty(&mut self, decl: &VarDecl) -> Ty {
@@ -1512,6 +1554,29 @@ impl<'a> Checker<'a> {
             let msg = format!("{n} does not fit in `{}`", self.show(to));
             self.error(msg, v.span.clone());
             return None;
+        }
+        if let Ty::Slice(el, io, ro) = to {
+            let (from_el, from_io, from_ro) = match &v.ty {
+                Ty::Array(e, _) => (&**e, v.io, v.place != Place::Mut),
+                Ty::Slice(e, i, r) => (&**e, *i, *r),
+                _ => (&Ty::Error, false, false),
+            };
+            if from_el == &**el {
+                if from_io && !io {
+                    let help = "declare the parameter `io`, as in `io u8 dst[]`";
+                    self.error_help("this is hardware memory", v.span.clone(), help);
+                } else if from_ro && !ro {
+                    let help = "declare the parameter `const`, as in `const u8 text[]`, or pass a variable";
+                    self.error_help(
+                        "a non-`const` slice needs an array it can change",
+                        v.span.clone(),
+                        help,
+                    );
+                } else {
+                    self.note_conversion(v, to, &v.value);
+                }
+                return None;
+            }
         }
         if widens(&v.ty, to) {
             if v.ty != *to {
@@ -1823,6 +1888,10 @@ impl<'a> Checker<'a> {
     fn require_mut(&mut self, v: &Val) -> bool {
         match v.place {
             _ if v.ty == Ty::Error => false,
+            _ if matches!(v.ty, Ty::Slice(..)) => {
+                self.error("a slice parameter cannot be assigned", v.span.clone());
+                false
+            }
             Place::Mut => true,
             Place::Const => {
                 self.error("cannot assign to a constant", v.span.clone());
@@ -2141,6 +2210,11 @@ impl<'a> Checker<'a> {
                         self.error("cannot take the address of a bit field", span.clone());
                         Val::error(span)
                     }
+                    _ if matches!(v.ty, Ty::Slice(..)) => {
+                        let help = "index it instead: `&s[0]`";
+                        self.error_help("cannot take the address of a slice", span.clone(), help);
+                        Val::error(span)
+                    }
                     Place::Mut => {
                         let value = self
                             .const_addr(x)
@@ -2219,7 +2293,7 @@ impl<'a> Checker<'a> {
                     return Val::error(span);
                 };
                 let ok = if matches!(op, Eq | Ne) {
-                    !matches!(ty, Ty::Array(..) | Ty::Struct(_) | Ty::Void)
+                    !matches!(ty, Ty::Array(..) | Ty::Struct(_) | Ty::Slice(..) | Ty::Void)
                 } else {
                     ty.is_numeric() || ty == Ty::IntLit
                 };
@@ -2599,11 +2673,15 @@ impl<'a> Checker<'a> {
         let b = self.check_expr(base, None);
         let i = self.check_expr(index, None);
         let (el, len, place, io) = match &b.ty {
-            Ty::Array(el, n) => ((**el).clone(), *n, b.place, b.io),
+            Ty::Array(el, n) => ((**el).clone(), Some(*n), b.place, b.io),
             Ty::Ptr(inner, io) => match &**inner {
-                Ty::Array(el, n) => ((**el).clone(), *n, Place::Mut, *io),
+                Ty::Array(el, n) => ((**el).clone(), Some(*n), Place::Mut, *io),
                 _ => return self.cannot_index(&b.ty, span),
             },
+            Ty::Slice(el, io, ro) => {
+                let place = if *ro { Place::Const } else { Place::Mut };
+                ((**el).clone(), None, place, *io)
+            }
             Ty::Error => return Val::error(span),
             t => return self.cannot_index(&t.clone(), span),
         };
@@ -2619,8 +2697,9 @@ impl<'a> Checker<'a> {
             return Val::error(span);
         }
         let k = i.int();
+        // A slice's length is only known at run time; its bounds check traps there.
         if let Some(k) = k
-            && !(0..i64::from(len)).contains(&k)
+            && (k < 0 || len.is_some_and(|n| k >= i64::from(n)))
         {
             let msg = format!("index {k} is out of bounds for `{}`", self.show(&b.ty));
             self.error(msg, index.span.clone());
@@ -2724,6 +2803,25 @@ impl<'a> Checker<'a> {
             };
         }
         let b = self.check_expr(base, None);
+        if field.name == "len" {
+            let n = match &b.ty {
+                Ty::Array(_, n) => Some(Some(*n)),
+                Ty::Ptr(inner, _) => match &**inner {
+                    Ty::Array(_, n) => Some(Some(*n)),
+                    _ => None,
+                },
+                Ty::Slice(..) => Some(None),
+                _ => None,
+            };
+            if let Some(n) = n {
+                if use_ != Use::Read {
+                    self.error("`.len` cannot be assigned", span.clone());
+                    return Val::error(span);
+                }
+                let value = n.map(|n| Const::Int(i64::from(n)));
+                return Val::temp(Ty::U16, value, span);
+            }
+        }
         let bits = match &b.ty {
             Ty::Bits(id) => Some((*id, b.place, b.io)),
             Ty::Ptr(inner, io) => match **inner {
@@ -2936,6 +3034,7 @@ impl Checker<'_> {
             Ty::Bits(id) => self.bits_layout(*id).backing.bits() / 8,
             Ty::Fix(..) => ty.bits() / 8,
             Ty::U16 | Ty::I16 | Ty::Ptr(..) => 2,
+            Ty::Slice(..) => 4,
             Ty::Array(el, n) => self.size_of(el, outer).saturating_mul(u32::from(*n)),
             Ty::Struct(id) if outer.contains(id) || matches!(self.structs[*id], Slot::Busy) => 0,
             Ty::Struct(id) => {
@@ -3657,6 +3756,102 @@ mod tests {
     }
 
     #[test]
+    fn slices() {
+        ok("u16 sum(const u8 v[]) {
+                u16 s = 0;
+                for (u16 i = 0; i < v.len; i++) { s += v[i]; }
+                return s;
+            }
+            void fill(u8 d[], u8 x) { for (u16 i = 0; i < d.len; i++) { d[i] = x; } }
+            void rows(u8 t[][2]) { t[0][1] = 3; fill(t[1], 4); }
+            u16 pass(const u8 v[]) { return sum(v); }
+            void hw(io u8 m[]) { m[0] = 1; }
+            u8 g[4];
+            const u8 C[2] = {1, 2};
+            u8 M[4] at(0x9800);
+            u16 main() {
+                u8 a[3] = {1, 2, 3};
+                fill(a, 2);
+                fill(g, 1);
+                u8 m[2][2] = {};
+                rows(m);
+                hw(M);
+                hw(g);
+                return sum(a) + sum(C) + sum(\"hi\") + pass(g) + a.len + C.len;
+            }");
+        let cases = [
+            (
+                "void f(u8 v[]) {} void g() { f(C); } const u8 C[2] = {1, 2};",
+                "a non-`const` slice needs an array it can change",
+            ),
+            (
+                "void f(u8 v[]) {} void g() { f(\"ab\"); }",
+                "a non-`const` slice needs an array it can change",
+            ),
+            (
+                "void f(u8 v[]) {} void g(const u8 w[]) { f(w); }",
+                "a non-`const` slice needs an array it can change",
+            ),
+            (
+                "void f(const u8 v[]) { v[0] = 1; }",
+                "cannot assign to a constant",
+            ),
+            ("void f(u8 v[]) { v.len = 2; }", "`.len` cannot be assigned"),
+            (
+                "void f(u8 v[], u8 w[]) { v = w; }",
+                "a slice parameter cannot be assigned",
+            ),
+            (
+                "void f(u8 v[]) { u8[]* p = &v; }",
+                "this array needs a length",
+            ),
+            (
+                "u8* f(u8 v[]) { return &v; }",
+                "cannot take the address of a slice",
+            ),
+            (
+                "void f(const u8 x) {}",
+                "only slice parameters can be `const`",
+            ),
+            (
+                "u8 M[4] at(0x9800); void f(u8 v[]) {} void g() { f(M); }",
+                "this is hardware memory",
+            ),
+            (
+                "void f(io u8 v[]) {} void g(io u8 w[]) { f(w); } void h(u8 v[]) { g(v); }",
+                "",
+            ),
+            (
+                "void f(u8 v[]) {} void g() { i8 a[2] = {1, 2}; f(a); }",
+                "expected `u8[]`, found `i8[2]`",
+            ),
+            (
+                "void f(u8 t[][2]) {} void g() { u8 a[3] = {}; f(a); }",
+                "expected `u8[][2]`, found `u8[3]`",
+            ),
+            (
+                "void f(const io u8 t[]) {} void g() { u8 a = 1; f(a); }",
+                "expected `const io u8[]`, found `u8`",
+            ),
+            (
+                "void f(u8 v[]) { v[-1] = 0; }",
+                "index -1 is out of bounds for `u8[]`",
+            ),
+            (
+                "u8 f(u8 v[], u8 w[]) { if (v == w) { return 1; } return 0; }",
+                "cannot compare `u8[]` with `==`",
+            ),
+        ];
+        for (src, want) in cases {
+            if want.is_empty() {
+                ok(src);
+            } else {
+                fails(src, want);
+            }
+        }
+    }
+
+    #[test]
     fn inferred_array_lengths() {
         ok("const u8 T[] = {1, 2, 3};
             u8 grid[][2] = {{1, 2}, {3, 4}};
@@ -3685,7 +3880,6 @@ mod tests {
         );
         fails("u8 a[2][] = {{1}, {2}};", "this array needs a length");
         fails("struct S { u8 a[]; }", "this array needs a length");
-        fails("void f(u8 a[]) {}", "this array needs a length");
         fails("void f() { u8[]* p; }", "this array needs a length");
     }
 

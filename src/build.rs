@@ -76,6 +76,7 @@ impl Builder<'_> {
             Ty::Bits(_) => self.width(ty).bytes(),
             Ty::Fix(i, f) => u16::from(i + f) / 8,
             Ty::U16 | Ty::I16 | Ty::Ptr(..) => 2,
+            Ty::Slice(..) => 4,
             Ty::Array(el, n) => self.size(el) * n,
             Ty::Struct(id) => self.program.structs[*id]
                 .fields
@@ -147,7 +148,7 @@ fn is_signed(ty: &Ty) -> bool {
 }
 
 fn is_agg(ty: &Ty) -> bool {
-    matches!(ty, Ty::Array(..) | Ty::Struct(_))
+    matches!(ty, Ty::Array(..) | Ty::Struct(_) | Ty::Slice(..))
 }
 
 fn frac(ty: &Ty) -> u8 {
@@ -460,6 +461,68 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
             base: Base::Slot(SlotId(self.slots.len() as u32 - 1)),
             offset: 0,
         }
+    }
+
+    /// A register loaded from plain memory.
+    fn load(&mut self, addr: Addr, width: Width) -> VReg {
+        let dst = self.vreg(width);
+        self.emit(Inst::Load {
+            dst,
+            addr,
+            volatile: false,
+        });
+        dst
+    }
+
+    /// A slice argument: a temporary holding where the array `arg` starts and its length.
+    fn slice_arg(&mut self, arg: &Expr) -> Addr {
+        let info = self.info(arg);
+        let Ty::Array(_, n) = info.ty else {
+            unreachable!("only arrays become slices")
+        };
+        let array = match (&arg.kind, &info.value) {
+            (_, Some(c)) => {
+                let mut data = Data::default();
+                self.b.encode(&info.ty, c, &mut data);
+                Addr {
+                    base: Base::Global(self.b.rom_data(data)),
+                    offset: 0,
+                }
+            }
+            (
+                ExprKind::Name(_)
+                | ExprKind::Field(..)
+                | ExprKind::Index(..)
+                | ExprKind::Unary(UnaryOp::Deref, _),
+                None,
+            ) => self.agg(arg).0,
+            (ExprKind::Call(_, args), None) => {
+                let tmp = self.slot(self.b.size(&info.ty));
+                self.call(arg, args, Some(Dest::Mem(tmp)));
+                tmp
+            }
+            (_, None) => {
+                let ty = info.ty.clone();
+                let tmp = self.slot(self.b.size(&ty));
+                self.store(Place::Mem(tmp, false), &ty, arg);
+                tmp
+            }
+        };
+        let start = self.vreg(Width::W16);
+        self.emit(Inst::AddrOf {
+            dst: start,
+            addr: array,
+        });
+        let slice = self.slot(4);
+        for (offset, src) in [(0, Operand::Reg(start)), (2, Operand::Imm(n))] {
+            self.emit(Inst::Store {
+                width: Width::W16,
+                addr: Addr { offset, ..slice },
+                src,
+                volatile: false,
+            });
+        }
+        slice
     }
 
     fn emit(&mut self, inst: Inst) {
@@ -975,6 +1038,16 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
             ExprKind::Field(base, field) if self.bits_of(base).is_some() => {
                 self.bit_field(base, field)
             }
+            ExprKind::Field(base, _) if matches!(self.info(base).ty, Ty::Slice(..)) => {
+                let (slice, _) = self.agg(base);
+                Place::Mem(
+                    Addr {
+                        offset: slice.offset + 2,
+                        ..slice
+                    },
+                    false,
+                )
+            }
             ExprKind::Field(base, field) => {
                 let (addr, volatile, id) = match &self.info(base).ty {
                     Ty::Ptr(inner, _) => {
@@ -1007,25 +1080,41 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                             unreachable!("sema checked")
                         };
                         let (addr, volatile) = self.pointee(base);
-                        (addr, volatile, &**el, *n)
+                        (addr, volatile, &**el, Operand::Imm(*n))
                     }
                     Ty::Array(el, n) => {
                         let (addr, volatile) = self.agg(base);
-                        (addr, volatile, &**el, *n)
+                        (addr, volatile, &**el, Operand::Imm(*n))
+                    }
+                    Ty::Slice(el, io, _) => {
+                        let (slice, _) = self.agg(base);
+                        let start = self.load(slice, Width::W16);
+                        let len = self.load(
+                            Addr {
+                                offset: slice.offset + 2,
+                                ..slice
+                            },
+                            Width::W16,
+                        );
+                        let addr = Addr {
+                            base: Base::Reg(start),
+                            offset: 0,
+                        };
+                        (addr, *io, &**el, Operand::Reg(len))
                     }
                     _ => unreachable!("sema checked"),
                 };
                 let size = self.b.size(el);
-                if let Some(Const::Int(k)) = self.info(index).value {
+                if let (Some(Const::Int(k)), Operand::Imm(_)) = (&self.info(index).value, n) {
                     let at = Addr {
-                        offset: addr.offset + k as u16 * size,
+                        offset: addr.offset + *k as u16 * size,
                         ..addr
                     };
                     return Place::Mem(at, volatile);
                 }
                 let i = self.value(index);
                 let i = self.resize(i, self.final_ty(index), Width::W16);
-                let ok = self.cmp(CmpOp::LtU, Width::W16, i, Operand::Imm(n));
+                let ok = self.cmp(CmpOp::LtU, Width::W16, i, n);
                 let in_bounds = self.new_block();
                 let trap = self.new_block();
                 self.terminate(Term::Branch {
@@ -1435,7 +1524,9 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
         let params = &self.program.fns[id].params;
         let mut ops = Vec::new();
         for (i, (arg, ty)) in args.iter().zip(params).enumerate() {
-            if is_agg(ty) {
+            if matches!(ty, Ty::Slice(..)) && matches!(self.info(arg).ty, Ty::Array(..)) {
+                ops.push(Arg::Mem(self.slice_arg(arg)));
+            } else if is_agg(ty) {
                 let (addr, _) = self.agg(arg);
                 // A later argument could change this one's memory, so copy it now.
                 let later_call = args[i + 1..].iter().any(has_call);

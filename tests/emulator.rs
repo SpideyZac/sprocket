@@ -679,6 +679,46 @@ fn interrupts_preserve_registers_and_scratch() {
 }
 
 #[test]
+fn slices() {
+    let dump = check(
+        "u8 LCDC at(0xFF40);
+        u8 LY at(0xFF44);
+        u8 MAP[32][32] at(0x9800);
+        u16 sum(const u8 v[]) {
+            u16 s = 0;
+            for (u16 i = 0; i < v.len; i++) { s += v[i]; }
+            return s;
+        }
+        void fill(u8 d[], u8 x) { for (u16 i = 0; i < d.len; i++) { d[i] = x; } }
+        void rows(u8 t[][2]) { t[1][0] = 9; fill(t[0], 5); }
+        u8 last(const u8 v[]) { return v[v.len - 1]; }
+        void put(io u8 row[], u8 x, u8 t) { row[x] = t; }
+        u8 pick(bool c, const u8 a[], const u8 b[]) { return last(c ? a : b); }
+        u8 g[5];
+        u16 main() {
+            u8 a[3] = {1, 2, 3};
+            fill(g, 7);
+            u8 m[2][2] = {};
+            rows(m);
+            while (LY != 144) {}
+            LCDC = 0;
+            put(MAP[2], 31, 0x42);
+            return sum(a) + sum(g) * 2 + sum(\"AB\") + last(a) * 1000 + m[0][1] + m[1][0]
+                + g.len + pick(true, \"xy\", a) + pick(false, \"xy\", a);
+        }",
+    );
+    assert_eq!(
+        dump.result,
+        6 + 70 + 131 + 3000 + 5 + 9 + 5 + u16::from(b'y') + 3
+    );
+    assert_eq!(dump.byte(0x9800 + 2 * 32 + 31), 0x42);
+    // Out of bounds through a slice traps.
+    let dump =
+        check("u8 get(const u8 v[], u8 i) { return v[i]; } u8 main() { return get(\"ABC\", 3); }");
+    assert!(dump.trapped);
+}
+
+#[test]
 fn hardware_registers() {
     check(
         "enum Mode { HBlank, VBlank, Search, Transfer }

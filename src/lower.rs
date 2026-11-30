@@ -127,6 +127,7 @@ impl Cx<'_> {
         Param {
             ty: self.declared_type(node),
             name: self.ident(node),
+            is_const: node.token(T::KwConst).is_some(),
         }
     }
 

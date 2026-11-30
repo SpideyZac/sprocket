@@ -48,6 +48,8 @@ pub struct FnDecl {
 pub struct Param {
     pub ty: Type,
     pub name: Ident,
+    /// `const` before a parameter: a slice whose elements are read-only.
+    pub is_const: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
