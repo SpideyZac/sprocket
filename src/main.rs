@@ -1,3 +1,4 @@
+mod audio;
 mod window;
 
 use std::path::{Path, PathBuf};

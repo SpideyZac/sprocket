@@ -1,4 +1,5 @@
-//! `sprk run`: the built-in emulator in a window, paced to the Game Boy's frame rate.
+//! `sprk run`: the built-in emulator in a window with sound, paced to the Game Boy's frame
+//! rate.
 
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -48,6 +49,16 @@ pub fn run(title: &str, rom: Vec<u8>, save: &Path) -> Result<(), String> {
     )
     .map_err(|e| format!("cannot open a window: {e}"))?;
     window.set_target_fps(0);
+    let audio = match crate::audio::Audio::open() {
+        Ok(a) => {
+            gb.bus.apu.set_sample_rate(a.push(&[]));
+            Some(a)
+        }
+        Err(e) => {
+            eprintln!("warning: no sound: {e}");
+            None
+        }
+    };
     let frame = Duration::from_nanos(FRAME_CYCLES * 1_000_000_000 / CLOCK_HZ);
     let mut pixels = vec![0u32; WIDTH * HEIGHT];
     let mut next = Instant::now();
@@ -58,6 +69,11 @@ pub fn run(title: &str, rom: Vec<u8>, save: &Path) -> Result<(), String> {
             .fold(0, |b, (_, v)| b | v);
         gb.set_buttons(pressed);
         gb.run_frame();
+        if let Some(a) = &audio {
+            let rate = a.push(&gb.bus.apu.samples);
+            gb.bus.apu.samples.clear();
+            gb.bus.apu.set_sample_rate(rate);
+        }
         for (p, &s) in pixels.iter_mut().zip(gb.screen()) {
             *p = PALETTE[usize::from(s)];
         }

@@ -257,17 +257,27 @@ impl Apu {
         apu
     }
 
-    /// Starts producing samples at `hz` per second into [`Apu::samples`].
-    pub fn set_sample_rate(&mut self, hz: u32) {
-        let step = super::CLOCK_HZ as f64 / f64::from(hz);
-        self.resampler = Some(Resampler {
-            step,
-            left: step,
-            sum: [0.0; 2],
-            count: 0,
-            cap: [0.0; 2],
-            charge: 0.999_958f32.powf(step as f32),
-        });
+    /// Produces samples at `hz` per second into [`Apu::samples`]. Changing the rate while
+    /// running keeps the output continuous, so a player can nudge it to match its device.
+    pub fn set_sample_rate(&mut self, hz: f64) {
+        let step = super::CLOCK_HZ as f64 / hz;
+        let charge = 0.999_958f32.powf(step as f32);
+        match &mut self.resampler {
+            Some(r) => {
+                r.step = step;
+                r.charge = charge;
+            }
+            None => {
+                self.resampler = Some(Resampler {
+                    step,
+                    left: step,
+                    sum: [0.0; 2],
+                    count: 0,
+                    cap: [0.0; 2],
+                    charge,
+                })
+            }
+        }
     }
 
     /// Advances one machine cycle.
@@ -715,7 +725,7 @@ mod tests {
     #[test]
     fn square_wave_plays_at_its_frequency_on_its_side() {
         let mut apu = Apu::new();
-        apu.set_sample_rate(32768);
+        apu.set_sample_rate(32768.0);
         apu.write(0xFF25, 0x20); // channel 2 on the left only
         apu.write(0xFF16, 0x80); // 50% duty
         apu.write(0xFF17, 0xF0); // full volume, no envelope
@@ -747,7 +757,7 @@ mod tests {
             ][..],
         ] {
             let mut apu = Apu::new();
-            apu.set_sample_rate(32768);
+            apu.set_sample_rate(32768.0);
             for i in 0..16 {
                 apu.wave_ram[i] = if i < 8 { 0xFF } else { 0x00 };
             }
