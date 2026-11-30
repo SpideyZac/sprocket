@@ -14,6 +14,7 @@ const USAGE: &str = "usage: sprk check <file.spk>
        sprk run <file.spk | file.gb> [-O<level>]
        sprk size <file.spk> [-O<level>]
        sprk disasm <file.spk> [-O<level>]
+       sprk profile <file.spk> [-O<level>] [--frames <n>]
        sprk bench [dir] [--check | --save]
        sprk fmt [--check] <file.spk | dir>...
 levels: -O0 (default), -O1, -O2, -Os, -Oz, -Ocycles
@@ -30,6 +31,7 @@ fn main() -> ExitCode {
         [cmd, path, rest @ ..] if cmd == "run" => run(path, rest),
         [cmd, path, rest @ ..] if cmd == "size" => size(path, rest),
         [cmd, path, rest @ ..] if cmd == "disasm" => disasm(path, rest),
+        [cmd, path, rest @ ..] if cmd == "profile" => profile(path, rest),
         [cmd, rest @ ..] if cmd == "bench" => bench(rest),
         [cmd, rest @ ..] if cmd == "fmt" => fmt(rest),
         _ => usage(),
@@ -71,7 +73,15 @@ fn check(path: &str) -> Option<(Vec<SourceFile>, sprk::sema::Program)> {
 
 /// Checks and compiles a program, printing any errors and budget warnings. Also returns the IR
 /// and the files, for reports.
-fn compile(path: &str, opts: &Options, limits: &Limits) -> Option<(Rom, Module, Vec<SourceFile>)> {
+/// A compiled program, with what went into it.
+struct Built {
+    rom: Rom,
+    module: Module,
+    files: Vec<SourceFile>,
+    program: sprk::sema::Program,
+}
+
+fn compile(path: &str, opts: &Options, limits: &Limits) -> Option<Built> {
     let (files, program) = check(path)?;
     let module = sprk::build::build(&files, &program);
     let rom = match sprk::codegen::compile(&module, opts) {
@@ -94,7 +104,12 @@ fn compile(path: &str, opts: &Options, limits: &Limits) -> Option<(Rom, Module, 
         eprintln!("error: {msg}");
         failed = true;
     }
-    (!failed).then_some((rom, module, files))
+    (!failed).then_some(Built {
+        rom,
+        module,
+        files,
+        program,
+    })
 }
 
 /// Reads an optimization level or a `--max-*` limit.
@@ -128,7 +143,7 @@ fn build(path: &str, rest: &[String]) -> ExitCode {
         }
         i += 1;
     }
-    let Some((rom, _, _)) = compile(path, &opts, &limits) else {
+    let Some(Built { rom, .. }) = compile(path, &opts, &limits) else {
         return ExitCode::FAILURE;
     };
     if report {
@@ -157,7 +172,10 @@ fn size(path: &str, rest: &[String]) -> ExitCode {
     if !rest.iter().all(|a| opt_flag(a, &mut opts, &mut limits)) {
         return usage();
     }
-    let Some((rom, module, files)) = compile(path, &opts, &limits) else {
+    let Some(Built {
+        rom, module, files, ..
+    }) = compile(path, &opts, &limits)
+    else {
         return ExitCode::FAILURE;
     };
     let names: Vec<String> = files
@@ -242,13 +260,26 @@ fn run(path: &str, rest: &[String]) -> ExitCode {
         }
     } else {
         match compile(path, &opts, &limits) {
-            Some((rom, _, _)) => rom.bytes,
+            Some(Built { rom, .. }) => rom.bytes,
             None => return ExitCode::FAILURE,
         }
     };
     let name = p.file_name().map_or(path.into(), |n| n.to_string_lossy());
     eprintln!("{}", window::CONTROLS);
-    match window::run(&format!("sprk: {name}"), rom, &p.with_extension("sav")) {
+    let mut gb = match sprk::emu::Gameboy::new(rom) {
+        Ok(gb) => gb,
+        Err(err) => {
+            eprintln!("error: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let title = format!("sprk: {name}");
+    match window::run(
+        &title,
+        &mut gb,
+        &p.with_extension("sav"),
+        &mut window::Plain,
+    ) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             eprintln!("error: {err}");
@@ -350,7 +381,7 @@ fn disasm(path: &str, rest: &[String]) -> ExitCode {
     if !rest.iter().all(|a| opt_flag(a, &mut opts, &mut limits)) {
         return usage();
     }
-    let Some((rom, _, files)) = compile(path, &opts, &limits) else {
+    let Some(Built { rom, files, .. }) = compile(path, &opts, &limits) else {
         return ExitCode::FAILURE;
     };
     let lines: Vec<sprk::debug::Lines> = files
@@ -383,5 +414,79 @@ fn disasm(path: &str, rest: &[String]) -> ExitCode {
             }
         }
     }
+    ExitCode::SUCCESS
+}
+
+/// Profiles in the window, showing how busy the CPU is in the title.
+struct Profiling<'a> {
+    profile: sprk::profile::Profile,
+    info: &'a sprk::debug::Info,
+}
+
+impl window::Hooks for Profiling<'_> {
+    fn advance(&mut self, gb: &mut sprk::emu::Gameboy) {
+        self.profile.frame(gb, self.info);
+    }
+
+    fn status(&mut self) -> Option<String> {
+        let busy = self.profile.last_busy()?;
+        Some(format!("CPU {busy:.0}% busy"))
+    }
+}
+
+/// Runs a program and reports where its cycles go: in a window until it closes, or headless for
+/// `--frames N`.
+fn profile(path: &str, rest: &[String]) -> ExitCode {
+    let mut opts = Options::default();
+    let mut limits = Limits::default();
+    let mut frames = None;
+    let mut i = 0;
+    while i < rest.len() {
+        match rest[i].as_str() {
+            "--frames" if i + 1 < rest.len() => {
+                match rest[i + 1].parse::<u32>() {
+                    Ok(n) => frames = Some(n),
+                    Err(_) => return usage(),
+                }
+                i += 1;
+            }
+            arg if opt_flag(arg, &mut opts, &mut limits) => {}
+            _ => return usage(),
+        }
+        i += 1;
+    }
+    let Some(built) = compile(path, &opts, &limits) else {
+        return ExitCode::FAILURE;
+    };
+    let info = sprk::debug::Info::new(&built.files, &built.program, &built.module, &built.rom);
+    let mut gb = match sprk::emu::Gameboy::new(built.rom.bytes.clone()) {
+        Ok(gb) => gb,
+        Err(err) => {
+            eprintln!("error: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let mut hooks = Profiling {
+        profile: sprk::profile::Profile::default(),
+        info: &info,
+    };
+    match frames {
+        Some(n) => {
+            for _ in 0..n {
+                hooks.profile.frame(&mut gb, &info);
+            }
+        }
+        None => {
+            eprintln!("{}", window::CONTROLS);
+            let p = Path::new(path);
+            let name = p.file_name().map_or(path.into(), |n| n.to_string_lossy());
+            let title = format!("sprk profile: {name}");
+            if let Err(err) = window::run(&title, &mut gb, &p.with_extension("sav"), &mut hooks) {
+                eprintln!("error: {err}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+    print!("{}", hooks.profile.report(&info));
     ExitCode::SUCCESS
 }

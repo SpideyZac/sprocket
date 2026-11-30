@@ -24,6 +24,7 @@ pub mod outline;
 pub mod parser;
 pub mod peephole;
 pub mod png;
+pub mod profile;
 pub mod range;
 pub mod regalloc;
 pub mod sema;

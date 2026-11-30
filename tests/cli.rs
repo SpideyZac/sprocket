@@ -152,3 +152,16 @@ void main() { fill(); }
     assert!(err.contains("usage:"), "{err}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn profile_headless() {
+    let path = program("profile");
+    let (ok, out, err) = sprk(&["profile", path.to_str().unwrap(), "-O1", "--frames", "3"]);
+    assert!(ok, "{err}");
+    assert!(out.starts_with("3 frames;"), "{out}");
+    assert!(out.contains("\nhottest lines\n"), "{out}");
+    assert!(out.contains("game.spk:3"), "{out}");
+    let (ok, _, _) = sprk(&["profile", path.to_str().unwrap(), "--frames", "x"]);
+    assert!(!ok);
+    let _ = std::fs::remove_dir_all(path.parent().unwrap());
+}

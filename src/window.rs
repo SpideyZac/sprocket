@@ -25,10 +25,37 @@ const KEYS: [(Key, u8); 9] = [
     (Key::Enter, button::START),
 ];
 
-/// Runs `rom` until the window closes. Battery-backed cartridge RAM is loaded from and saved to
-/// `save`.
-pub fn run(title: &str, rom: Vec<u8>, save: &Path) -> Result<(), String> {
-    let mut gb = Gameboy::new(rom)?;
+/// What a session in the window does each frame.
+pub trait Hooks {
+    /// Runs the machine for about a frame.
+    fn advance(&mut self, gb: &mut Gameboy) {
+        gb.run_frame();
+    }
+
+    /// Text for the title bar, asked for once a second.
+    fn status(&mut self) -> Option<String> {
+        None
+    }
+
+    /// Whether the session is over.
+    fn done(&mut self) -> bool {
+        false
+    }
+}
+
+/// Just runs the program.
+pub struct Plain;
+
+impl Hooks for Plain {}
+
+/// Runs `gb` until the window closes or `hooks` is done. Battery-backed cartridge RAM is loaded
+/// from and saved to `save`.
+pub fn run(
+    title: &str,
+    gb: &mut Gameboy,
+    save: &Path,
+    hooks: &mut dyn Hooks,
+) -> Result<(), String> {
     let battery = gb.bus.cart.battery();
     if battery
         && let Ok(data) = std::fs::read(save)
@@ -62,13 +89,20 @@ pub fn run(title: &str, rom: Vec<u8>, save: &Path) -> Result<(), String> {
     let frame = Duration::from_nanos(FRAME_CYCLES * 1_000_000_000 / CLOCK_HZ);
     let mut pixels = vec![0u32; WIDTH * HEIGHT];
     let mut next = Instant::now();
-    while window.is_open() && !window.is_key_down(Key::Escape) {
+    let mut second = Instant::now();
+    while window.is_open() && !window.is_key_down(Key::Escape) && !hooks.done() {
         let pressed = KEYS
             .iter()
             .filter(|(k, _)| window.is_key_down(*k))
             .fold(0, |b, (_, v)| b | v);
         gb.set_buttons(pressed);
-        gb.run_frame();
+        hooks.advance(gb);
+        if second.elapsed() >= Duration::from_secs(1) {
+            second = Instant::now();
+            if let Some(s) = hooks.status() {
+                window.set_title(&format!("{title}: {s}"));
+            }
+        }
         if let Some(a) = &audio {
             let rate = a.push(&gb.bus.apu.samples);
             gb.bus.apu.samples.clear();
