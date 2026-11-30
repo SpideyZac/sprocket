@@ -22,7 +22,7 @@ Sprocket: a C-style language and Rust toolchain (`sprk`) that compiles to origin
 - No heap, no recursion by default: locals live at static addresses, frames overlaid by call graph.
 - Optimizations must never change observable behavior.
 - Keep dependencies minimal and pinned.
-- Current milestone: 1 (core compiler: lexer, parser, type checker, mid-level IR, codegen for hello world and arithmetic, checked in an external emulator).
+- Current milestone: 2 (real programs: control flow, structs, enums, register allocation, static frame allocation, folding, dead code, peephole).
 
 ## Syntax decisions (not in PROJECT.md)
 
@@ -63,14 +63,14 @@ Sprocket: a C-style language and Rust toolchain (`sprk`) that compiles to origin
 - `build` turns sema's `Program` plus the AST into the mid-level `ir`: per-function CFGs over 8- and 16-bit virtual registers (not SSA). Scalar locals are registers; aggregates and address-taken locals get static frame slots. `interp` runs the IR and is the reference for what compiled code must do, including the order of hardware accesses.
 - `load` reads the root file and its imports (paths relative to the importer) → `sema` checks all files together, then runs `escape`. Diagnostics carry a file index.
 - Imports bring in the imported file's `public` items, not transitively. A file's own items shadow imports; a name imported from two files is an error only when used.
-- `codegen` turns the IR into a 32 KiB ROM (no banking yet): every virtual register has a static RAM byte or two, frames overlap by call graph (`ir::Module::frame_offsets`), each IR instruction loads, computes, and stores. Multiply, divide and run-time shifts call 32-bit runtime routines in high RAM scratch. `sm83` encodes instructions (checked against `rgbasm`).
+- `codegen` turns the IR into a 32 KiB ROM (no banking yet). `-O0` (default) gives every virtual register its own RAM bytes. `-O1` runs `opt` (constant folding along feasible edges, power-of-two strength reduction, dead code, CFG cleanup), `regalloc` (homes in `B`-`E`/`BC`/`DE` or shared frame bytes; `A` and `HL` stay scratch; registers live across calls and runtime routines go to memory), fuses compare-and-branch, lays blocks out for fallthrough, drops functions `main` never reaches, then `peephole` and `jr` relaxation. Frames overlap by call graph (`ir::Module::frame_offsets`). Multiply, divide and run-time shifts call 32-bit runtime routines in high RAM scratch. `sm83` encodes instructions (checked against `rgbasm`).
 - `main` takes no parameters and returns `void` or a scalar; after it returns the CPU idles. A trap also idles. `Options::test_dump` builds an MBC1 cartridge whose exit saves WRAM, VRAM, OAM, IO and the result to battery RAM (`codegen::Dump`).
-- `tests/emulator.rs` runs test ROMs in mGBA (audio/video sync off; Linux under `xvfb-run`) and checks result, globals and hardware state against `interp`. `examples/hello.spk` is hello world.
+- `tests/emulator.rs` runs test ROMs in mGBA (audio/video sync off; Linux under `xvfb-run`) at `-O0` and `-O1` and checks result, globals and hardware state against `interp` on the unoptimized IR. `examples/hello.spk` is hello world.
 - `scripts/install-tools.sh`: installs `tools/rgbds` (reference assembler and `rgbfix` header check) and `tools/mgba` (external emulator: `mgba-sdl.exe` on Windows, `mGBA.app` on macOS, the AppImage extracted to `app/AppRun` on Linux).
 
 ## Commands
 
 - `cargo build`, `cargo test`, `cargo clippy -- -D warnings`, `cargo fmt`
-- `sprk build file.spk [-o out.gb]`
+- `sprk build file.spk [-o out.gb] [-O0|-O1]`
 - `bash scripts/install-tools.sh` (needed by `cargo test`; Linux also needs Xvfb and the libraries listed in CI)
-- `SPRK_FUZZ_SEEDS=N cargo test --release --test fuzz` runs a longer fuzz campaign. `SPRK_EMU_FUZZ=N cargo test --release --test emulator random` runs N random programs in mGBA against the interpreter.
+- `SPRK_FUZZ_SEEDS=N cargo test --release --test fuzz` runs a longer fuzz campaign. `SPRK_EMU_FUZZ=N cargo test --release --test emulator random` runs N random programs in mGBA against the interpreter. `SPRK_OPT_FUZZ=N cargo test --release --test emulator optimize_like` checks N random programs' optimized IR against the original in the interpreter.
