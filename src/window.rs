@@ -29,11 +29,11 @@ const KEYS: [(Key, u8); 9] = [
 pub fn run(title: &str, rom: Vec<u8>, save: &Path) -> Result<(), String> {
     let mut gb = Gameboy::new(rom)?;
     let battery = gb.bus.cart.battery();
-    if battery && let Ok(data) = std::fs::read(save) {
-        gb.bus
-            .cart
-            .load_ram(&data)
-            .map_err(|e| format!("{}: {e}", save.display()))?;
+    if battery
+        && let Ok(data) = std::fs::read(save)
+        && let Err(e) = gb.bus.cart.load_ram(&data)
+    {
+        eprintln!("warning: {}: {e}; starting with empty RAM", save.display());
     }
     let mut window = Window::new(
         title,

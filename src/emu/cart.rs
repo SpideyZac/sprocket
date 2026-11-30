@@ -80,7 +80,7 @@ impl Cart {
         &self.ram
     }
 
-    /// Restores saved RAM. A save of the wrong size is ignored and reported.
+    /// Restores saved RAM. A save of the wrong size changes nothing and is an error.
     pub fn load_ram(&mut self, data: &[u8]) -> Result<(), String> {
         if data.len() != self.ram.len() {
             return Err(format!(
@@ -206,6 +206,10 @@ mod tests {
         c.write_rom(0x6000, 0);
         assert_eq!(c.read_ram(0xA000), 0);
         assert!(c.battery());
+        assert!(c.load_ram(&[1; 3]).is_err());
+        assert_eq!(c.ram()[2 * 0x2000], 7, "a bad save changes nothing");
+        c.load_ram(&vec![5; 0x8000]).unwrap();
+        assert_eq!(c.read_ram(0xA000), 5);
     }
 
     #[test]
