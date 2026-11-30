@@ -91,7 +91,8 @@ pub enum TypeKind {
     Pointer(Box<Type>),
     /// `io T`: only valid as a pointee, marking hardware memory.
     Io(Box<Type>),
-    Array(Box<Type>, Box<Expr>),
+    /// The length is `None` for `[]`, which only a declaration with an initializer may use.
+    Array(Box<Type>, Option<Box<Expr>>),
     Error,
 }
 

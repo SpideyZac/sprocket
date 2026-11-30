@@ -1155,7 +1155,7 @@ impl<'a> Checker<'a> {
             Slot::Todo => {}
         }
         self.globals[id] = Slot::Busy;
-        let ty = self.value_ty(&decl.ty);
+        let ty = self.decl_ty(decl);
         let addr = decl
             .at
             .as_ref()
@@ -1374,23 +1374,76 @@ impl<'a> Checker<'a> {
                 );
                 Ty::Error
             }
-            TypeKind::Array(el, len) => {
+            TypeKind::Array(el, Some(len)) => {
                 let el = self.value_ty(el);
-                match self.const_int(len) {
-                    Some(n @ 1..=65535) => {
-                        let arr = Ty::Array(Box::new(el), n as u16);
-                        self.limit_size(arr, &ty.span)
-                    }
-                    Some(n) => {
-                        let msg = format!("array length must be between 1 and 65535, found {n}");
-                        self.error(msg, len.span.clone());
-                        Ty::Error
-                    }
-                    None => Ty::Error,
-                }
+                let n = self.const_int(len);
+                self.array_of(el, n, &len.span, &ty.span)
+            }
+            TypeKind::Array(_, None) => {
+                self.error_help(
+                    "this array needs a length",
+                    ty.span.clone(),
+                    "only the first length of a variable with an initializer can be left out, as in `u8 a[] = {1, 2};`",
+                );
+                Ty::Error
             }
             TypeKind::Error => Ty::Error,
         }
+    }
+
+    /// `el[n]`, if `n` is a valid length. `len` is where the length came from.
+    fn array_of(&mut self, el: Ty, n: Option<i64>, len: &Span, whole: &Span) -> Ty {
+        match n {
+            Some(n @ 1..=65535) => {
+                let arr = Ty::Array(Box::new(el), n as u16);
+                self.limit_size(arr, whole)
+            }
+            Some(n) => {
+                let msg = format!("array length must be between 1 and 65535, found {n}");
+                self.error(msg, len.clone());
+                Ty::Error
+            }
+            None => Ty::Error,
+        }
+    }
+
+    /// A declared variable's type. An outermost array length left out, as in `u8 a[] = {1, 2};`,
+    /// comes from the initializer.
+    fn decl_ty(&mut self, decl: &VarDecl) -> Ty {
+        let TypeKind::Array(el, None) = &decl.ty.kind else {
+            return self.value_ty(&decl.ty);
+        };
+        let el = self.value_ty(el);
+        let Some(init) = &decl.init else {
+            let msg = format!(
+                "`{}` needs an initializer to give its length",
+                decl.name.name
+            );
+            self.error(msg, decl.ty.span.clone());
+            return Ty::Error;
+        };
+        let n = match &init.kind {
+            ExprKind::InitList(items) if items.is_empty() => {
+                let msg = "an empty initializer list cannot give an array length";
+                self.error(msg, init.span.clone());
+                return Ty::Error;
+            }
+            ExprKind::InitList(items) => Some(items.len() as i64),
+            ExprKind::Str(s) if !s.is_empty() => Some(s.len() as i64),
+            // The literal reports its own error.
+            ExprKind::Str(_) => return Ty::Error,
+            _ => {
+                let help =
+                    "write the length, or initialize with a list such as `{1, 2}`, or a string";
+                self.error_help(
+                    "only an initializer list or a string literal can give an array its length",
+                    init.span.clone(),
+                    help,
+                );
+                return Ty::Error;
+            }
+        };
+        self.array_of(el, n, &init.span, &decl.ty.span)
     }
 
     /// A type that values can have, so not `void`.
@@ -1577,7 +1630,7 @@ impl<'a> Checker<'a> {
     fn stmt(&mut self, stmt: &Stmt) {
         match &stmt.kind {
             StmtKind::Var(decl) => {
-                let ty = self.value_ty(&decl.ty);
+                let ty = self.decl_ty(decl);
                 let must_be_const = if decl.is_const {
                     "a constant needs a constant value"
                 } else {
@@ -3361,6 +3414,39 @@ mod tests {
                 src.lines().nth(i).unwrap()
             );
         }
+    }
+
+    #[test]
+    fn inferred_array_lengths() {
+        ok("const u8 T[] = {1, 2, 3};
+            u8 grid[][2] = {{1, 2}, {3, 4}};
+            u8 f() { u8 a[] = {4, 5}; return a[1] + T[2] + grid[1][0]; }");
+        assert_eq!(
+            global_init("const u8 T[] = {7, 8};", "T"),
+            Some(Const::List(vec![Const::Int(7), Const::Int(8)]))
+        );
+        fails(
+            "const u8 T[] = {1, 2}; u8 f() { return T[2]; }",
+            "index 2 is out of bounds for `u8[2]`",
+        );
+        ok("const u8 MSG[] = \"HI\"; u8 f() { return MSG[1]; }");
+        assert_eq!(
+            errors("const u8 MSG[] = \"\";"),
+            ["string literal must be 1 to 65535 bytes long"]
+        );
+        fails("u8 a[];", "`a` needs an initializer to give its length");
+        fails(
+            "u8 a[] = {};",
+            "an empty initializer list cannot give an array length",
+        );
+        fails(
+            "const u8 B[2] = {1, 2}; const u8 a[] = B;",
+            "only an initializer list or a string literal can give an array its length",
+        );
+        fails("u8 a[2][] = {{1}, {2}};", "this array needs a length");
+        fails("struct S { u8 a[]; }", "this array needs a length");
+        fails("void f(u8 a[]) {}", "this array needs a length");
+        fails("void f() { u8[]* p; }", "this array needs a length");
     }
 
     #[test]

@@ -132,10 +132,14 @@ impl Cx<'_> {
 
     /// The node's type child with any C array declarators after the name applied.
     fn declared_type(&self, node: &SyntaxNode) -> Type {
-        let dims: Vec<Expr> = node
+        let dims: Vec<Option<Expr>> = node
             .nodes()
             .filter(|n| n.kind == N::ArraySuffix)
-            .map(|s| self.expr_child(s, 0))
+            .map(|s| {
+                s.nodes()
+                    .any(|n| n.kind.is_expr())
+                    .then(|| self.expr_child(s, 0))
+            })
             .collect();
         let mut ty = self.ty(node);
         let end = node
@@ -146,7 +150,7 @@ impl Cx<'_> {
         for len in dims.into_iter().rev() {
             ty = Type {
                 span: ty.span.start..end,
-                kind: TypeKind::Array(Box::new(ty), Box::new(len)),
+                kind: TypeKind::Array(Box::new(ty), len.map(Box::new)),
             };
         }
         ty
@@ -583,8 +587,14 @@ mod tests {
         let TypeKind::Array(inner, len) = &g.ty.kind else {
             panic!()
         };
-        assert_eq!(len.kind, ExprKind::Int(4));
-        assert!(matches!(&inner.kind, TypeKind::Array(_, l) if l.kind == ExprKind::Int(8)));
+        assert_eq!(len.as_ref().unwrap().kind, ExprKind::Int(4));
+        assert!(matches!(&inner.kind, TypeKind::Array(_, Some(l)) if l.kind == ExprKind::Int(8)));
+        let module = parse_ok("u8 t[][2] = {{1, 2}};");
+        let ItemKind::Global(g) = &module.items[0].kind else {
+            panic!()
+        };
+        assert!(matches!(&g.ty.kind, TypeKind::Array(inner, None)
+            if matches!(inner.kind, TypeKind::Array(_, Some(_)))));
     }
 
     #[test]

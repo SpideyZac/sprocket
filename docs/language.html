@@ -26,7 +26,7 @@
   <tr><td><code>u8 i8 u16 i16</code></td><td>Unsigned and signed integers. Arithmetic wraps.</td></tr>
   <tr><td><code>bool</code></td><td><code>true</code> or <code>false</code>. Conditions must be <code>bool</code>.</td></tr>
   <tr><td><code>fixI_F</code></td><td>Signed fixed point with <code>I</code> integer bits (including the sign) and <code>F</code> fraction bits; <code>I + F</code> is 8 or 16. For example <code>fix8_8</code> or <code>fix4_4</code>.</td></tr>
-  <tr><td><code>T name[N]</code></td><td>Fixed-size arrays, nested like C: <code>u8 grid[4][8];</code>. Indexes are checked; out of bounds traps.</td></tr>
+  <tr><td><code>T name[N]</code></td><td>Fixed-size arrays, nested like C: <code>u8 grid[4][8];</code>. With an initializer list or string the first length can be left out: <code>u8 row[] = {1, 2, 3};</code>. Indexes are checked; out of bounds traps.</td></tr>
   <tr><td><code>T*</code></td><td>Pointers. No pointer arithmetic; <code>.</code> reaches through them. <code>u8[3]* p</code> points to a whole array.</td></tr>
   <tr><td><code>struct</code>, <code>enum</code>, <code>bits</code></td><td>Records, named variants stored as <code>u8</code>, and packed bit fields.</td></tr>
 </table>
@@ -45,7 +45,7 @@ void f() {
   <li>Locals must be assigned before they are read; the compiler proves it or reports an error.</li>
   <li>Global initializers must be constant. <code>&amp;g</code>, <code>&amp;g.f</code>, and <code>&amp;g[3]</code> of a global are constants.</li>
   <li>Decimal literals cannot start with <code>0</code>: <code>010</code> is an error, not octal. Use <code>0x</code> and <code>0b</code> for hex and binary.</li>
-  <li>String literals are byte arrays: <code>const u8 MSG[5] = "HELLO";</code>.</li>
+  <li>String literals are byte arrays: <code>const u8 MSG[] = "HELLO";</code> is a <code>u8[5]</code>.</li>
 </ul>
 
 <h2>Conversions and arithmetic</h2>

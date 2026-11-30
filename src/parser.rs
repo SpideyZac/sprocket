@@ -448,7 +448,9 @@ impl Parser<'_> {
         while self.at(T::LBracket) && self.deeper() {
             self.start(N::ArraySuffix);
             self.bump();
-            self.expr();
+            if !self.at(T::RBracket) {
+                self.expr();
+            }
             self.expect(T::RBracket, "`]`");
             self.finish();
         }
