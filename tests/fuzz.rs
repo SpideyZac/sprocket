@@ -3,7 +3,7 @@
 
 use std::path::Path;
 
-use sprk::interp::{Interp, Trace};
+use sprk::interp::{Error, Interp, Trace};
 use sprk::ir::{FnId, Param};
 use sprk::{build, load, parser, sema};
 
@@ -53,6 +53,28 @@ const CORPUS: &[&str] = &[
          w = { .lo = (u16)n, .hi = 3 };
          Stat s = STAT;
          u8 r = (u8)s;
+     }",
+    "struct P { u8 x; i16 y; u8* p; }
+     u8 g[4] = {1, 2, 3, 4};
+     u8 MAP[32][32] at(0x9800);
+     P make(u8 x, u8* p) { P r = {x, -5, p}; return r; }
+     u8* pick(bool c, u8* a, u8* b) { return c ? a : b; }
+     void put(io u8[32][32]* m, u8 i) { m[i % 32][31] = i; }
+     u16 main(u8 i, bool c) {
+         P a = make(i, &g[1]);
+         P b = c ? a : make(2, &g[0]);
+         u8 row[4] = {};
+         u8[4]* r = &row;
+         r[i % 4] = *b.p;
+         u8* q = pick(c, &g[2], &row[0]);
+         put(&MAP, *q);
+         fix8_8 f = 3;
+         f = f * f / 2;
+         i8 n = -3;
+         u16 s = (u16)(i16)f + (u16)(n >> 1) + (u16)(i % 3) + (u16)(i / 0x10);
+         switch (i) { case 0, 1: s++; case 2: s += 2; default: s <<= 1; }
+         while (s > 100) { s -= 7; if (s == 50) { break; } }
+         return s + row[0] + (u16)a.y;
      }",
 ];
 
@@ -177,7 +199,11 @@ fn run_all(module: &sprk::ir::Module) {
         if f.params.iter().any(|p| matches!(p, Param::Mem(_))) {
             continue;
         }
-        let mut interp = Interp::new(module, Trace::default()).expect("fits in memory");
+        let mut interp = match Interp::new(module, Trace::default()) {
+            Ok(interp) => interp,
+            Err(Error::OutOfMemory) => return,
+            Err(e) => panic!("{e:?}"),
+        };
         interp.fuel = 10_000;
         let _ = interp.call(FnId(i), &vec![0; f.params.len()]);
     }
@@ -196,7 +222,9 @@ fn corpus_is_valid() {
 
 #[test]
 fn mutated_programs_never_panic() {
-    for seed in 1..=4000u64 {
+    let seeds =
+        std::env::var("SPRK_FUZZ_SEEDS").map_or(4000u64, |s| s.parse().expect("a seed count"));
+    for seed in 1..=seeds {
         let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
         let base = CORPUS[rng.below(CORPUS.len())];
         let src = mutate(base, &mut rng);

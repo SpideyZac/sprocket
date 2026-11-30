@@ -95,14 +95,19 @@ impl<'m, I: Io> Interp<'m, I> {
                 None => alloc(g.size, g.readonly)?,
             });
         }
+        let frames_at = u32::from(ram);
         let mut frames = Vec::new();
-        for f in &module.fns {
-            frames.push(
-                f.slots
-                    .iter()
-                    .map(|&size| alloc(size, false))
-                    .collect::<Result<Vec<_>, _>>()?,
-            );
+        for (f, base) in module.fns.iter().zip(frame_offsets(module)) {
+            let mut at = frames_at + base;
+            let mut slots = Vec::new();
+            for &size in &f.slots {
+                if at + u32::from(size) > u32::from(RAM.1) {
+                    return Err(Error::OutOfMemory);
+                }
+                slots.push(at as u16);
+                at += u32::from(size);
+            }
+            frames.push(slots);
         }
         let mut mem = vec![0; 0x10000];
         for (g, &at) in module.globals.iter().zip(&globals) {
@@ -182,7 +187,9 @@ impl<'m, I: Io> Interp<'m, I> {
         let mut regs = vec![0u16; f.vregs.len()];
         for (param, arg) in f.params.iter().zip(args) {
             match (param, arg) {
-                (Param::Reg(r), Value::Scalar(v)) => regs[r.0 as usize] = v,
+                (Param::Reg(r), Value::Scalar(v)) => {
+                    regs[r.0 as usize] = v & f.vregs[r.0 as usize].mask();
+                }
                 (Param::Scalar(s, w), Value::Scalar(v)) => {
                     let at = self.frames[fid.0][s.0 as usize];
                     let bytes = v.to_le_bytes();
@@ -369,6 +376,52 @@ impl<'m, I: Io> Interp<'m, I> {
             block = &f.blocks[next.0 as usize];
         }
     }
+}
+
+/// Each function's frame offset. Frames overlap unless one function can be active while the
+/// other is (a call path joins them), as the compiler lays them out.
+fn frame_offsets(module: &Module) -> Vec<u32> {
+    let n = module.fns.len();
+    let mut callers = vec![Vec::new(); n];
+    for (i, f) in module.fns.iter().enumerate() {
+        for block in &f.blocks {
+            for inst in &block.insts {
+                if let Inst::Call { func, .. } = inst
+                    && !callers[func.0].contains(&i)
+                {
+                    callers[func.0].push(i);
+                }
+            }
+        }
+    }
+    let size = |f: usize| -> u32 { module.fns[f].slots.iter().map(|&s| u32::from(s)).sum() };
+    let mut offsets: Vec<Option<u32>> = vec![None; n];
+    for root in 0..n {
+        let mut stack = vec![root];
+        while let Some(&f) = stack.last() {
+            assert!(stack.len() <= n, "sema rejects recursive calls");
+            if offsets[f].is_some() {
+                stack.pop();
+                continue;
+            }
+            match callers[f].iter().find(|&&c| offsets[c].is_none()) {
+                Some(&c) => stack.push(c),
+                None => {
+                    let base = callers[f]
+                        .iter()
+                        .map(|&c| offsets[c].expect("placed above") + size(c))
+                        .max()
+                        .unwrap_or(0);
+                    offsets[f] = Some(base);
+                    stack.pop();
+                }
+            }
+        }
+    }
+    offsets
+        .into_iter()
+        .map(|o| o.expect("every function placed"))
+        .collect()
 }
 
 /// Sign-extends a value of width `w`.
@@ -919,5 +972,161 @@ mod tests {
             }";
         assert_eq!(ret(src, &[3]), 1 + 2 + 3 + 4 + 10 + 11 + 12 + 13 + 100);
         assert_eq!(run(src, &[4]), Err(Error::Trap(Trap::Bounds)));
+    }
+
+    #[test]
+    fn frames_overlap_only_when_never_active_together() {
+        let src = "u8 leaf() { u8 a[2] = {1, 2}; return a[1]; }
+            u8 left() { u8 b[3] = {}; return b[0] + leaf(); }
+            u8 right() { u8 c[4] = {}; return c[0]; }
+            u8 main() { u8 d[5] = {}; return d[0] + left() + right(); }";
+        let module = compile(src);
+        let interp = Interp::new(&module, Trace::default()).unwrap();
+        let at = |name: &str| interp.frames[module.fn_named(name).unwrap().0][0];
+        assert_eq!(at("left"), at("main") + 5);
+        assert_eq!(at("right"), at("left"));
+        assert_eq!(at("leaf"), at("left") + 3);
+        drop(interp);
+        assert_eq!(ret(src, &[]), 2);
+    }
+
+    /// Checks `k{i}()`, folded by sema, against `r{i}(a, b)`, computed at run time, for each case.
+    fn same_folded(src: &str, cases: &[(i64, i64)]) {
+        let module = compile(src);
+        let mut interp = Interp::new(&module, Trace::default()).unwrap();
+        for (i, &(a, b)) in cases.iter().enumerate() {
+            let k = module.fn_named(&format!("k{i}")).unwrap();
+            let r = module.fn_named(&format!("r{i}")).unwrap();
+            let folded = interp.call(k, &[]).unwrap();
+            let computed = interp.call(r, &[a as u16, b as u16]).unwrap();
+            assert_eq!(folded, computed, "case {i} ({a}, {b}) in:\n{src}");
+        }
+    }
+
+    const SCALARS: [(&str, &[i64]); 7] = [
+        ("u8", &[0, 1, 127, 128, 255]),
+        ("i8", &[-128, -1, 0, 1, 127]),
+        ("u16", &[0, 1, 255, 256, 32768, 65535]),
+        ("i16", &[-32768, -257, -1, 0, 1, 300, 32767]),
+        ("fix8_8", &[-128, -3, -1, 0, 1, 3, 127]),
+        ("fix4_4", &[-8, -3, -1, 0, 1, 7]),
+        ("bool", &[0, 1]),
+    ];
+
+    /// A constant of `ty` with value `v`. Fixed-point constants are whole numbers.
+    fn lit(ty: &str, v: i64) -> String {
+        match ty {
+            "bool" => (v != 0).to_string(),
+            _ => format!("({ty})({v})"),
+        }
+    }
+
+    /// `v` in `ty`'s representation, as passed to a function.
+    fn raw(ty: &str, v: i64) -> i64 {
+        match ty {
+            "fix8_8" => v << 8,
+            "fix4_4" => v << 4,
+            _ => v,
+        }
+    }
+
+    #[test]
+    fn casts_and_comparisons_fold_like_run_time() {
+        for (from, values) in SCALARS {
+            for (to, _) in SCALARS {
+                let mut src = String::new();
+                let cases: Vec<(i64, i64)> = values.iter().map(|&v| (raw(from, v), 0)).collect();
+                for (i, &v) in values.iter().enumerate() {
+                    src += &format!(
+                        "const {from} A{i} = {}; {to} k{i}() {{ return ({to})A{i}; }}
+                         {to} r{i}({from} a, u8 b) {{ return ({to})a; }}\n",
+                        lit(from, v)
+                    );
+                }
+                same_folded(&src, &cases);
+            }
+            if from == "bool" {
+                continue;
+            }
+            for op in ["==", "!=", "<", ">", "<=", ">="] {
+                let mut src = String::new();
+                let mut cases = Vec::new();
+                for &a in values {
+                    for &b in values {
+                        let i = cases.len();
+                        src += &format!(
+                            "const {from} A{i} = {}; const {from} B{i} = {};
+                             bool k{i}() {{ return A{i} {op} B{i}; }}
+                             bool r{i}({from} a, {from} b) {{ return a {op} b; }}\n",
+                            lit(from, a),
+                            lit(from, b)
+                        );
+                        cases.push((raw(from, a), raw(from, b)));
+                    }
+                }
+                same_folded(&src, &cases);
+            }
+        }
+    }
+
+    #[test]
+    fn unary_and_mixed_arithmetic_fold_like_run_time() {
+        for (ty, values, ops) in [
+            ("i8", &[-128i64, -1, 0, 5, 127][..], &["-"][..]),
+            ("i16", &[-32768, -1, 0, 5, 32767], &["-"]),
+            ("u8", &[0, 1, 255], &["~"]),
+            ("u16", &[0, 1, 65535], &["~"]),
+            ("fix8_8", &[-128, -1, 0, 3, 127], &["-"]),
+            ("bool", &[0, 1], &["!"]),
+        ] {
+            for op in ops {
+                let mut src = String::new();
+                let cases: Vec<(i64, i64)> = values.iter().map(|&v| (raw(ty, v), 0)).collect();
+                for (i, &v) in values.iter().enumerate() {
+                    src += &format!(
+                        "const {ty} A{i} = {}; {ty} k{i}() {{ return {op}A{i}; }}
+                         {ty} r{i}({ty} a, u8 b) {{ return {op}a; }}\n",
+                        lit(ty, v)
+                    );
+                }
+                same_folded(&src, &cases);
+            }
+        }
+        let mut src = String::new();
+        let mut cases = Vec::new();
+        for &a in &[0i64, 1, 200, 255] {
+            for &b in &[-128i64, -1, 0, 100, 127] {
+                let i = cases.len();
+                src += &format!(
+                    "const u8 A{i} = {a}; const i8 B{i} = {b};
+                     i16 k{i}() {{ return A{i} * B{i} - B{i}; }}
+                     i16 r{i}(u8 a, i8 b) {{ return a * b - b; }}
+                     u16 k{i}w() {{ return A{i} + 1000; }}\n"
+                );
+                cases.push((a, b));
+            }
+        }
+        same_folded(&src, &cases);
+        let mut src = String::new();
+        let mut cases = Vec::new();
+        for &a in &[-128i64, -3, -1, 0, 1, 127] {
+            for &b in &[-128i64, -2, -1, 1, 100, 127] {
+                let i = cases.len();
+                for (j, op) in ["+", "-"].iter().enumerate() {
+                    src += &format!(
+                        "const fix8_8 A{i}x{j} = {}; const fix8_8 B{i}x{j} = {};
+                         fix8_8 k{i}x{j}() {{ return A{i}x{j} {op} B{i}x{j}; }}\n",
+                        lit("fix8_8", a),
+                        lit("fix8_8", b)
+                    );
+                }
+                src += &format!(
+                    "fix8_8 k{i}() {{ return k{i}x0() - k{i}x1(); }}
+                     fix8_8 r{i}(fix8_8 a, fix8_8 b) {{ return (a + b) - (a - b); }}\n"
+                );
+                cases.push((raw("fix8_8", a), raw("fix8_8", b)));
+            }
+        }
+        same_folded(&src, &cases);
     }
 }
