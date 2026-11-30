@@ -71,7 +71,7 @@ impl Profile {
         self.busy += spent;
         let now = gb.cpu.pc;
         let dispatched = (0x40..0x68).contains(&now)
-            && now % 8 == 0
+            && now.is_multiple_of(8)
             && !(0x40..0x68).contains(&pc)
             && gb.cpu.sp != 0
             && u16::from_le_bytes([gb.bus.peek(gb.cpu.sp), gb.bus.peek(gb.cpu.sp + 1)]) == pc;
