@@ -329,7 +329,7 @@ impl Parser<'_> {
                 self.var_decl_rest();
                 self.finish();
             }
-            Some(T::KwVoid | T::Ident) => {
+            Some(T::KwVoid | T::Ident | T::KwIo) => {
                 self.ty();
                 self.expect(T::Ident, "a name");
                 if self.at(T::LParen) {
@@ -381,22 +381,42 @@ impl Parser<'_> {
         self.finish();
     }
 
+    /// `[io] Name`, then any mix of `*` and runs of `[N]`.
     fn ty(&mut self) {
         let cp = self.checkpoint();
-        if matches!(self.peek(), Some(T::KwVoid | T::Ident)) {
+        let io = self.at(T::KwIo);
+        if io {
+            self.start(N::IoType);
+            self.bump();
+        }
+        let named = matches!(self.peek(), Some(T::KwVoid | T::Ident));
+        if named {
             self.start(N::NamedType);
             self.bump();
             self.finish();
         } else {
             let msg = format!("expected a type, found {}", self.found());
             self.report(Diagnostic::error(msg, self.span()));
+        }
+        if io {
+            self.finish();
+        }
+        if !named {
             return;
         }
         let depth = self.depth;
-        while self.at(T::Star) && self.deeper() {
-            self.start_at(cp, N::PointerType);
-            self.bump();
-            self.finish();
+        loop {
+            if self.at(T::Star) && self.deeper() {
+                self.start_at(cp, N::PointerType);
+                self.bump();
+                self.finish();
+            } else if self.at(T::LBracket) && self.deeper() {
+                self.start_at(cp, N::ArrayType);
+                self.array_suffixes();
+                self.finish();
+            } else {
+                break;
+            }
         }
         self.depth = depth;
     }
@@ -495,11 +515,29 @@ impl Parser<'_> {
     /// `const ...`, `T x`, or `T* x`. So `a * b;` declares `b`; as an expression it would do nothing anyway.
     fn at_decl(&self) -> bool {
         match self.peek() {
-            Some(T::KwConst) => true,
+            Some(T::KwConst | T::KwIo) => true,
             Some(T::Ident) => {
                 let mut n = 1;
-                while self.nth(n) == Some(T::Star) {
-                    n += 1;
+                loop {
+                    match self.nth(n) {
+                        Some(T::Star) => n += 1,
+                        Some(T::LBracket) => {
+                            let mut open = 0;
+                            loop {
+                                match self.nth(n) {
+                                    Some(T::LBracket) => open += 1,
+                                    Some(T::RBracket) => open -= 1,
+                                    None => return false,
+                                    _ => {}
+                                }
+                                n += 1;
+                                if open == 0 {
+                                    break;
+                                }
+                            }
+                        }
+                        _ => break,
+                    }
                 }
                 self.nth(n) == Some(T::Ident)
             }

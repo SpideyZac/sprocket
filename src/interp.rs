@@ -872,4 +872,52 @@ mod tests {
         assert_eq!(ret(src, &[1]), 9000 + 400 + 70 + 5);
         assert_eq!(ret(src, &[0]), 3000 + 200 + 30 + 7);
     }
+
+    #[test]
+    fn io_pointers_reach_hardware() {
+        use Access::*;
+        let src = "u8 MAP0[32][32] at(0x9800);
+            u8 MAP1[32][32] at(0x9C00);
+            u8 LCDC at(0xFF40);
+            u8 ram[2];
+            void put(io u8[32][32]* map, u8 y, u8 x, u8 t) { map[y][x] = t; }
+            void bump(io u8* p) { *p += 1; }
+            void main() {
+                put(&MAP0, 1, 2, 7);
+                put(&MAP1, 0, 31, 8);
+                bump(&LCDC);
+                bump(&ram[1]);
+                bump(&ram[1]);
+                LCDC = ram[1];
+            }";
+        assert_eq!(
+            trace(src),
+            [
+                Write(0x9800 + 32 + 2, 7),
+                Write(0x9C00 + 31, 8),
+                Read(0xFF40, 0),
+                Write(0xFF40, 1),
+                Write(0xFF40, 2),
+            ]
+        );
+    }
+
+    #[test]
+    fn pointers_to_arrays() {
+        let src = "void row(u8[4]* r, u8 v) { for (u8 i = 0; i < 4; i++) { r[i] = v + i; } }
+            u16 total(u8[3][4]* g) {
+                u16 s = 0;
+                for (u8 y = 0; y < 3; y++) { for (u8 x = 0; x < 4; x++) { s += g[y][x]; } }
+                return s;
+            }
+            u16 main(u8 i) {
+                u8 grid[3][4] = {};
+                row(&grid[0], 1); row(&grid[2], 10);
+                u8[4]* r = &grid[1];
+                r[i] = 100;
+                return total(&grid);
+            }";
+        assert_eq!(ret(src, &[3]), 1 + 2 + 3 + 4 + 10 + 11 + 12 + 13 + 100);
+        assert_eq!(run(src, &[4]), Err(Error::Trap(Trap::Bounds)));
+    }
 }

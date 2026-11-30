@@ -75,7 +75,7 @@ impl Builder<'_> {
             Ty::U8 | Ty::I8 | Ty::Bool | Ty::Enum(_) => 1,
             Ty::Bits(_) => self.width(ty).bytes(),
             Ty::Fix(i, f) => u16::from(i + f) / 8,
-            Ty::U16 | Ty::I16 | Ty::Ptr(_) => 2,
+            Ty::U16 | Ty::I16 | Ty::Ptr(..) => 2,
             Ty::Array(el, n) => self.size(el) * n,
             Ty::Struct(id) => self.program.structs[*id]
                 .fields
@@ -961,11 +961,12 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
             }
             ExprKind::Field(base, field) => {
                 let (addr, volatile, id) = match &self.info(base).ty {
-                    Ty::Ptr(inner) => {
+                    Ty::Ptr(inner, _) => {
                         let Ty::Struct(id) = **inner else {
                             unreachable!("sema checked")
                         };
-                        (self.pointee(base), false, id)
+                        let (addr, volatile) = self.pointee(base);
+                        (addr, volatile, id)
                     }
                     Ty::Struct(id) => {
                         let id = *id;
@@ -985,11 +986,12 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
             }
             ExprKind::Index(base, index) => {
                 let (addr, volatile, el, n) = match &self.info(base).ty {
-                    Ty::Ptr(inner) => {
+                    Ty::Ptr(inner, _) => {
                         let Ty::Array(el, n) = &**inner else {
                             unreachable!("sema checked")
                         };
-                        (self.pointee(base), false, &**el, *n)
+                        let (addr, volatile) = self.pointee(base);
+                        (addr, volatile, &**el, *n)
                     }
                     Ty::Array(el, n) => {
                         let (addr, volatile) = self.agg(base);
@@ -1042,7 +1044,10 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                     volatile,
                 )
             }
-            ExprKind::Unary(UnaryOp::Deref, p) => Place::Mem(self.pointee(p), false),
+            ExprKind::Unary(UnaryOp::Deref, p) => {
+                let (addr, volatile) = self.pointee(p);
+                Place::Mem(addr, volatile)
+            }
             _ => {
                 let (addr, volatile) = self.agg(e);
                 Place::Mem(addr, volatile)
@@ -1054,7 +1059,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
     fn bits_of(&self, base: &Expr) -> Option<usize> {
         match &self.info(base).ty {
             Ty::Bits(id) => Some(*id),
-            Ty::Ptr(inner) => match **inner {
+            Ty::Ptr(inner, _) => match **inner {
                 Ty::Bits(id) => Some(id),
                 _ => None,
             },
@@ -1065,7 +1070,10 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
     fn bit_field(&mut self, base: &Expr, field: &ast::Ident) -> Place {
         let id = self.bits_of(base).expect("checked by the caller");
         let whole = match (&self.info(base).ty, &base.kind) {
-            (Ty::Ptr(_), _) => Whole::Mem(self.pointee(base), false),
+            (Ty::Ptr(..), _) => {
+                let (addr, volatile) = self.pointee(base);
+                Whole::Mem(addr, volatile)
+            }
             (
                 _,
                 ExprKind::Name(_)
@@ -1097,13 +1105,19 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
         }
     }
 
-    /// The address a pointer-valued expression holds.
-    fn pointee(&mut self, p: &Expr) -> Addr {
+    /// The address a pointer-valued expression holds, and whether it is `io`.
+    fn pointee(&mut self, p: &Expr) -> (Addr, bool) {
+        let Ty::Ptr(_, io) = self.final_ty(p) else {
+            unreachable!("sema checked for a pointer")
+        };
         match self.value(p) {
-            Operand::Reg(r) => Addr {
-                base: Base::Reg(r),
-                offset: 0,
-            },
+            Operand::Reg(r) => (
+                Addr {
+                    base: Base::Reg(r),
+                    offset: 0,
+                },
+                *io,
+            ),
             Operand::Imm(_) => unreachable!("pointers are never immediates"),
         }
     }

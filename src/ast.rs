@@ -87,6 +87,8 @@ pub enum TypeKind {
     Void,
     Named(String),
     Pointer(Box<Type>),
+    /// `io T`: only valid as a pointee, marking hardware memory.
+    Io(Box<Type>),
     Array(Box<Type>, Box<Expr>),
     Error,
 }

@@ -45,7 +45,9 @@ Sprocket: a C-style language and Rust toolchain (`sprk`) that compiles to origin
 - Nesting deeper than 128 levels (statements, expressions, operator chains, types) is an error, so no input can overflow the compiler's stack.
 - An untyped literal whose value is not constant (`c ? 1 : 2`, `1 << n`) takes the expected type, or is an error without one.
 - `= {}` zero-fills an array or struct (not one containing pointers or enums without a 0 variant). Otherwise initializer lists give every element or field.
-- `T name at(addr);` places a global in VRAM, cartridge RAM, OAM, IO or IE (not WRAM/HRAM). No initializer, not `const`, only types where every bit pattern is valid, no `&`. Every access to it is observable: one access per source access, in order, never removed.
+- `T name at(addr);` places a global in VRAM, cartridge RAM, OAM, IO or IE (not WRAM/HRAM). No initializer, not `const`, only types where every bit pattern is valid. Every access to it is observable: one access per source access, in order, never removed.
+- `&` of an `at` global (or a field or element of one) is an `io T*`. Accesses through `io` pointers are observable like `at` accesses. `T*` converts implicitly to `io T*`, never back, and only at the top level.
+- Types may carry array dimensions before `*`: `u8[3]* p` points to a `u8[3]`, and `io u8[32][32]* map` points to a hardware `u8 m[32][32]`. A statement shaped `a[i] * b ...` therefore reads as a declaration.
 - Evaluation is left to right: operands, arguments, then an assignment's target before its value.
 - `x / 0` is all ones and `x % 0` is `x`. Signed division truncates toward zero. Shift amounts are read as unsigned; shifting by the width or more gives 0 (or all sign bits for signed `>>`).
 - Fixed-point `*` and `/` keep full precision, then round down (`*`) or toward zero (`/`), then wrap.

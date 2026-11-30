@@ -165,6 +165,8 @@ impl Cx<'_> {
     fn type_node(&self, node: &SyntaxNode) -> Type {
         let kind = match node.kind {
             N::PointerType => TypeKind::Pointer(Box::new(self.ty(node))),
+            N::ArrayType => return self.declared_type(node),
+            N::IoType => TypeKind::Io(Box::new(self.ty(node))),
             _ => match node.tokens().next() {
                 Some(t) if t.kind == T::KwVoid => TypeKind::Void,
                 Some(t) => TypeKind::Named(self.text(t).to_string()),

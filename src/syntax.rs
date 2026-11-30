@@ -25,6 +25,10 @@ pub enum NodeKind {
 
     NamedType,
     PointerType,
+    /// `T[N]...` in a type, such as the pointee of `u8[3]*`.
+    ArrayType,
+    /// `io T`, the hardware pointee of an `io T*`.
+    IoType,
 
     Block,
     ExprStmt,
@@ -100,7 +104,10 @@ impl NodeKind {
     }
 
     pub fn is_type(self) -> bool {
-        matches!(self, NodeKind::NamedType | NodeKind::PointerType)
+        matches!(
+            self,
+            NodeKind::NamedType | NodeKind::PointerType | NodeKind::ArrayType | NodeKind::IoType
+        )
     }
 }
 

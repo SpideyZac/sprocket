@@ -122,7 +122,8 @@ pub enum Ty {
     /// Signed fixed point: integer bits (including sign) and fraction bits.
     Fix(u8, u8),
     Void,
-    Ptr(Box<Ty>),
+    /// `true` for `io T*`: what it points to is hardware, so every access through it is observable.
+    Ptr(Box<Ty>, bool),
     Array(Box<Ty>, u16),
     Struct(usize),
     /// Enums are stored as `u8`.
@@ -197,7 +198,9 @@ const HW_REGIONS: [(i64, i64, &str); 5] = [
 
 /// Lossless implicit conversions.
 fn widens(from: &Ty, to: &Ty) -> bool {
-    from == to || matches!((from, to), (Ty::U8, Ty::U16 | Ty::I16) | (Ty::I8, Ty::I16))
+    from == to
+        || matches!((from, to), (Ty::U8, Ty::U16 | Ty::I16) | (Ty::I8, Ty::I16))
+        || matches!((from, to), (Ty::Ptr(a, false), Ty::Ptr(b, true)) if a == b)
 }
 
 fn common(a: &Ty, b: &Ty) -> Option<Ty> {
@@ -278,6 +281,8 @@ struct Val {
     res: Option<Res>,
     /// The expression this came from, if any.
     id: Option<ExprId>,
+    /// The place is hardware memory: in an `at` global or reached through an `io` pointer.
+    io: bool,
     /// For a field of a `bits` value: the bits type and the field's index.
     bits_field: Option<(usize, usize)>,
 }
@@ -291,6 +296,7 @@ impl Val {
             span,
             res: None,
             id: None,
+            io: false,
             bits_field: None,
         }
     }
@@ -737,7 +743,8 @@ impl<'a> Checker<'a> {
             Ty::Bool => "bool".into(),
             Ty::Fix(i, f) => format!("fix{i}_{f}"),
             Ty::Void => "void".into(),
-            Ty::Ptr(t) => format!("{}*", self.show(t)),
+            Ty::Ptr(t, false) => format!("{}*", self.show(t)),
+            Ty::Ptr(t, true) => format!("io {}*", self.show(t)),
             Ty::Array(..) => {
                 let mut dims = String::new();
                 let mut t = ty;
@@ -1178,6 +1185,12 @@ impl<'a> Checker<'a> {
                             Ty::Error
                         }
                         Ok(None) => {
+                            if self.lookup_local(name).is_some() {
+                                let msg = format!("`{name}` is a variable, not a type");
+                                let help = "a statement shaped `name[...] * name` reads as a declaration; only calls can be expression statements";
+                                self.error_help(msg, ty.span.clone(), help);
+                                return Ty::Error;
+                            }
                             self.not_found(format!("unknown type `{name}`"), name, &ty.span);
                             Ty::Error
                         }
@@ -1185,7 +1198,19 @@ impl<'a> Checker<'a> {
                     }
                 }
             },
-            TypeKind::Pointer(inner) => Ty::Ptr(Box::new(self.value_ty(inner))),
+            TypeKind::Pointer(inner) => match without_io(inner) {
+                Some(t) => Ty::Ptr(Box::new(self.value_ty(&t)), true),
+                None => Ty::Ptr(Box::new(self.value_ty(inner)), false),
+            },
+            TypeKind::Io(_) => {
+                let help = "write `io T*` for a pointer to hardware memory";
+                self.error_help(
+                    "`io` only applies to what a pointer points to",
+                    ty.span.clone(),
+                    help,
+                );
+                Ty::Error
+            }
             TypeKind::Array(el, len) => {
                 let el = self.value_ty(el);
                 match self.const_int(len) {
@@ -1814,6 +1839,7 @@ impl<'a> Checker<'a> {
                 };
                 let mut v = Val::at(g.ty, value, place, span);
                 v.res = Some(Res::Global(id));
+                v.io = g.addr.is_some();
                 v
             }
             Some(Def::Fn(_)) => {
@@ -1892,15 +1918,6 @@ impl<'a> Checker<'a> {
                         self.error("cannot take the address of a bit field", span.clone());
                         Val::error(span)
                     }
-                    Place::Mut if self.placed_root(x) => {
-                        let help = "a plain pointer would let reads and writes through it be optimized away";
-                        self.error_help(
-                            "cannot take the address of a global placed at an address",
-                            span.clone(),
-                            help,
-                        );
-                        Val::error(span)
-                    }
                     Place::Mut => {
                         let value = self
                             .const_addr(x)
@@ -1908,7 +1925,7 @@ impl<'a> Checker<'a> {
                                 Some((global, u16::try_from(offset).ok()?))
                             })
                             .map(|(global, offset)| Const::Addr { global, offset });
-                        Val::temp(Ty::Ptr(Box::new(v.ty)), value, span)
+                        Val::temp(Ty::Ptr(Box::new(v.ty), v.io), value, span)
                     }
                     Place::Const => {
                         self.error("cannot take the address of a constant", span.clone());
@@ -1923,7 +1940,11 @@ impl<'a> Checker<'a> {
             UnaryOp::Deref => {
                 let v = self.check_expr(x, None);
                 match v.ty {
-                    Ty::Ptr(inner) => Val::at(*inner, None, Place::Mut, span),
+                    Ty::Ptr(inner, io) => {
+                        let mut v = Val::at(*inner, None, Place::Mut, span);
+                        v.io = io;
+                        v
+                    }
                     Ty::Error => Val::error(span),
                     t => {
                         let msg = format!("cannot dereference {}", self.describe(&t));
@@ -2056,7 +2077,7 @@ impl<'a> Checker<'a> {
                 } || ty == Ty::IntLit;
                 if !ok {
                     let msg = format!("cannot apply `{}` to `{}`", op_str(op), self.show(&ty));
-                    if matches!(ty, Ty::Ptr(_)) {
+                    if matches!(ty, Ty::Ptr(..)) {
                         self.error_help(
                             "pointer arithmetic is not allowed",
                             span.clone(),
@@ -2204,10 +2225,10 @@ impl<'a> Checker<'a> {
     fn index(&mut self, base: &Expr, index: &Expr, span: Span) -> Val {
         let b = self.check_expr(base, None);
         let i = self.check_expr(index, None);
-        let (el, len, place) = match &b.ty {
-            Ty::Array(el, n) => ((**el).clone(), *n, b.place),
-            Ty::Ptr(inner) => match &**inner {
-                Ty::Array(el, n) => ((**el).clone(), *n, Place::Mut),
+        let (el, len, place, io) = match &b.ty {
+            Ty::Array(el, n) => ((**el).clone(), *n, b.place, b.io),
+            Ty::Ptr(inner, io) => match &**inner {
+                Ty::Array(el, n) => ((**el).clone(), *n, Place::Mut, *io),
                 _ => return self.cannot_index(&b.ty, span),
             },
             Ty::Error => return Val::error(span),
@@ -2236,7 +2257,9 @@ impl<'a> Checker<'a> {
             (Some(Const::List(items)), Some(k)) => items.get(k as usize).cloned(),
             _ => None,
         };
-        Val::at(el, value, place, span)
+        let mut v = Val::at(el, value, place, span);
+        v.io = io;
+        v
     }
 
     fn cannot_index(&mut self, ty: &Ty, span: Span) -> Val {
@@ -2329,23 +2352,25 @@ impl<'a> Checker<'a> {
         }
         let b = self.check_expr(base, None);
         let bits = match &b.ty {
-            Ty::Bits(id) => Some((*id, b.place)),
-            Ty::Ptr(inner) => match **inner {
-                Ty::Bits(id) => Some((id, Place::Mut)),
+            Ty::Bits(id) => Some((*id, b.place, b.io)),
+            Ty::Ptr(inner, io) => match **inner {
+                Ty::Bits(id) => Some((id, Place::Mut, *io)),
                 _ => None,
             },
             _ => None,
         };
-        if let Some((id, place)) = bits {
-            return self.bit_field(id, place, &b, field, use_, span);
+        if let Some((id, place, io)) = bits {
+            let mut v = self.bit_field(id, place, &b, field, use_, span);
+            v.io = io;
+            return v;
         }
-        let (id, place) = match &b.ty {
-            Ty::Struct(id) => (*id, b.place),
-            Ty::Ptr(inner) if matches!(**inner, Ty::Struct(_)) => {
+        let (id, place, io) = match &b.ty {
+            Ty::Struct(id) => (*id, b.place, b.io),
+            Ty::Ptr(inner, io) if matches!(**inner, Ty::Struct(_)) => {
                 let Ty::Struct(id) = **inner else {
                     unreachable!()
                 };
-                (id, Place::Mut)
+                (id, Place::Mut, *io)
             }
             Ty::Error => return Val::error(span),
             t => {
@@ -2367,7 +2392,9 @@ impl<'a> Checker<'a> {
             Some(Const::List(items)) => items.get(i).cloned(),
             _ => None,
         };
-        Val::at(fields[i].1.clone(), value, place, span)
+        let mut v = Val::at(fields[i].1.clone(), value, place, span);
+        v.io = io;
+        v
     }
 
     fn cast(&mut self, ty: &Type, x: &Expr, span: Span) -> Val {
@@ -2535,7 +2562,7 @@ impl Checker<'_> {
             Ty::U8 | Ty::I8 | Ty::Bool | Ty::Enum(_) => 1,
             Ty::Bits(id) => self.bits_layout(*id).backing.bits() / 8,
             Ty::Fix(..) => ty.bits() / 8,
-            Ty::U16 | Ty::I16 | Ty::Ptr(_) => 2,
+            Ty::U16 | Ty::I16 | Ty::Ptr(..) => 2,
             Ty::Array(el, n) => self.size_of(el, outer).saturating_mul(u32::from(*n)),
             Ty::Struct(id) if outer.contains(id) || matches!(self.structs[*id], Slot::Busy) => 0,
             Ty::Struct(id) => {
@@ -2586,24 +2613,6 @@ impl Checker<'_> {
                 self.locals[i].zeroed = true;
                 self.mark_assigned(i);
             }
-        }
-    }
-
-    /// Whether an already checked place is in a global placed with `at`, not reached through a pointer.
-    fn placed_root(&mut self, e: &Expr) -> bool {
-        let info = |cx: &Self, e: &Expr| cx.exprs[cx.file][e.id.0 as usize].clone();
-        match &e.kind {
-            ExprKind::Name(_) => match info(self, e).and_then(|i| i.res) {
-                Some(Res::Global(g)) => self.global(g).addr.is_some(),
-                _ => false,
-            },
-            ExprKind::Field(base, _) | ExprKind::Index(base, _) => {
-                matches!(
-                    info(self, base).map(|i| i.ty),
-                    Some(Ty::Struct(_) | Ty::Array(..))
-                ) && self.placed_root(base)
-            }
-            _ => false,
         }
     }
 
@@ -2681,10 +2690,22 @@ impl Checker<'_> {
                 outer.pop();
                 Const::List(zeros?)
             }
-            Ty::Ptr(_) => return None,
+            Ty::Ptr(..) => return None,
             Ty::Enum(id) if !self.enum_values(*id).contains(&0) => return None,
             _ => Const::Int(0),
         })
+    }
+}
+
+/// The pointee of `io T*`, `io T[N]*` and so on without its `io`, or `None` if it has none.
+fn without_io(t: &Type) -> Option<Type> {
+    match &t.kind {
+        TypeKind::Io(inner) => Some((**inner).clone()),
+        TypeKind::Array(el, len) => without_io(el).map(|el| Type {
+            kind: TypeKind::Array(Box::new(el), len.clone()),
+            span: t.span.clone(),
+        }),
+        _ => None,
     }
 }
 
@@ -3328,13 +3349,54 @@ mod tests {
         );
         fails(
             "u8 X at(0xFF40); u8* p = &X;",
-            "cannot take the address of a global placed at an address",
+            "expected `u8*`, found `io u8*`",
         );
         fails(
             "u8 X[4] at(0x8000); void f() { u8* p = &X[1]; }",
-            "cannot take the address of a global placed at an address",
+            "expected `u8*`, found `io u8*`",
         );
         ok("struct S { u8 a; } S s; void f(S* p) { u8* q = &p.a; }");
+    }
+
+    #[test]
+    fn io_pointers() {
+        ok("u8 X at(0xFF40); io u8* p = &X; u8 M[32][32] at(0x9800); u8 N[32][32] at(0x9C00);
+            u8 ram;
+            void fill(io u8[32][32]* map, u8 t) { map[0][1] = t; io u8* q = &map[2][3]; *q = t; }
+            void f(bool hi) { fill(hi ? &N : &M, 1); io u8* r = &ram; bool same = r == p; *p = 2; }");
+        fails(
+            "u8 ram; void f(io u8* p) { u8* q = p; }",
+            "expected `u8*`, found `io u8*`",
+        );
+        fails(
+            "u8* r; void f(io u8** p) { u8** q = &r; p = q; }",
+            "expected `io u8**`, found `u8**`",
+        );
+        fails("io u8 x;", "`io` only applies to what a pointer points to");
+        fails(
+            "void f(io u8 x) {}",
+            "`io` only applies to what a pointer points to",
+        );
+        ok(
+            "struct O { u8 y; u8 x; } O OAM[40] at(0xFE00); void f(u8 i) { io O* o = &OAM[i]; o.x = 8; }",
+        );
+    }
+
+    #[test]
+    fn pointers_to_arrays() {
+        ok(
+            "u8 g[4][8]; void f(u8[4][8]* p, u8[3]* q) { p[1][2] = q[0]; } void h() { u8 a[3] = {}; f(&g, &a); }",
+        );
+        ok("struct S { u8[2]* p; } u8 b[2]; S s = {&b};");
+        ok("u8 g[2]; u8* ps[2] = {&g[0], &g[1]}; u8*[2]* pp = &ps;");
+        fails(
+            "void f(u8[3]* q) { u8[4]* r = q; }",
+            "expected `u8[4]*`, found `u8[3]*`",
+        );
+        fails(
+            "void f(u8 a[3]) { a[1] * a[2]; }",
+            "`a` is a variable, not a type",
+        );
     }
 
     const LCDC: &str = "enum ObjSize { Small, Tall }
