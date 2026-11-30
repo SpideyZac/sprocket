@@ -106,6 +106,14 @@ fn every_example_is_tested() {
 }
 
 /// Every `<code class="program">` block on the documentation site compiles.
+/// The same source always builds the same ROM, at every level.
+#[test]
+fn builds_are_reproducible() {
+    for opt in OptLevel::ALL {
+        assert!(rom("catch.spk", opt) == rom("catch.spk", opt), "{opt:?}");
+    }
+}
+
 #[test]
 fn site_programs_compile() {
     let site = Path::new(env!("CARGO_MANIFEST_DIR")).join("docs");

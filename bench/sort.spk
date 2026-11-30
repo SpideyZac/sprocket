@@ -1,0 +1,33 @@
+// Sorts 128 pseudo-random bytes with insertion sort, 4 times over fresh data.
+
+u8 data[128];
+u16 state = 0xACE1;
+
+u8 next() {
+    state ^= state << 7;
+    state ^= state >> 9;
+    state ^= state << 8;
+    return (u8)state;
+}
+
+void sort() {
+    for (u8 i = 1; i < 128; i++) {
+        u8 v = data[i];
+        u8 j = i;
+        while (j > 0 && data[j - 1] > v) {
+            data[j] = data[j - 1];
+            j--;
+        }
+        data[j] = v;
+    }
+}
+
+u16 main() {
+    u16 sum = 0;
+    for (u8 round = 0; round < 4; round++) {
+        for (u8 i = 0; i < 128; i++) { data[i] = next(); }
+        sort();
+        sum += data[0] + data[64] + data[127];
+    }
+    return sum;
+}

@@ -1,0 +1,26 @@
+// Falls 16 particles under gravity with drag in 8.8 fixed point, 100 steps.
+
+fix8_8 ys[16];
+fix8_8 vs[16];
+
+u16 main() {
+    fix8_8 gravity = (fix8_8)1 / (fix8_8)4;
+    fix8_8 floor = (fix8_8)100;
+    for (u8 i = 0; i < 16; i++) {
+        ys[i] = (fix8_8)i;
+        vs[i] = (fix8_8)0;
+    }
+    for (u8 t = 0; t < 100; t++) {
+        for (u8 i = 0; i < 16; i++) {
+            vs[i] = vs[i] - vs[i] / (fix8_8)16 + gravity;
+            ys[i] += vs[i];
+            if (ys[i] > floor) {
+                ys[i] = floor;
+                vs[i] = -(vs[i] * gravity * (fix8_8)2);
+            }
+        }
+    }
+    u16 sum = 0;
+    for (u8 i = 0; i < 16; i++) { sum += (u16)(i16)ys[i]; }
+    return sum;
+}

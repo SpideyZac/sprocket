@@ -1,0 +1,18 @@
+// Streams the columns of a 64x32 tile map into a 32x32 ring buffer as the view scrolls across.
+
+u8 level[32][64];
+u8 ring[32][32];
+
+u16 main() {
+    for (u8 y = 0; y < 32; y++) {
+        for (u8 x = 0; x < 64; x++) { level[y][x] = (x ^ y) & 15; }
+    }
+    u16 sum = 0;
+    for (u8 scroll = 0; scroll < 64; scroll++) {
+        u8 column = (scroll + 31) & 63;
+        u8 slot = column & 31;
+        for (u8 y = 0; y < 32; y++) { ring[y][slot] = level[y][column]; }
+        sum += ring[scroll & 31][slot];
+    }
+    return sum;
+}

@@ -1,0 +1,22 @@
+// Writes 200 numbers out as decimal digits.
+
+u8 text[6];
+
+void decimal(u16 v) {
+    for (u8 i = 0; i < 5; i++) {
+        text[4 - i] = (u8)(v % 10) + 48;
+        v /= 10;
+    }
+    text[5] = 0;
+}
+
+u16 main() {
+    u16 sum = 0;
+    u16 v = 1;
+    for (u8 n = 0; n < 200; n++) {
+        decimal(v);
+        for (u8 i = 0; i < 5; i++) { sum += text[i]; }
+        v = v * 7 + 13;
+    }
+    return sum;
+}

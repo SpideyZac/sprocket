@@ -85,7 +85,12 @@ pub(crate) fn run(
                 (gain > 0).then_some((gain, seq, starts))
             }));
         }
-        candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.2.cmp(&b.2)));
+        // A fixed order whatever the hash map's: the same program always builds the same ROM.
+        candidates.sort_by(|a, b| {
+            (b.0.cmp(&a.0))
+                .then_with(|| a.2.cmp(&b.2))
+                .then_with(|| a.1.len().cmp(&b.1.len()))
+        });
         let mut taken = vec![false; items.len()];
         let mut replace: Vec<(usize, usize, Label)> = Vec::new();
         for (_, seq, starts) in candidates {

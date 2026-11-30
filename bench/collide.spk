@@ -1,0 +1,25 @@
+// Counts overlapping pairs among 16 moving rectangles, 20 times.
+
+struct Rect { u8 x; u8 y; u8 w; u8 h; }
+
+Rect rects[16];
+
+bool overlaps(Rect* a, Rect* b) {
+    return a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h;
+}
+
+u16 main() {
+    for (u8 i = 0; i < 16; i++) {
+        rects[i] = {i * 9, i * 5 + 3, 12 + (i & 7), 10 + (i & 3)};
+    }
+    u16 hits = 0;
+    for (u8 round = 0; round < 20; round++) {
+        for (u8 i = 0; i < 16; i++) {
+            for (u8 j = i + 1; j < 16; j++) {
+                if (overlaps(&rects[i], &rects[j])) { hits++; }
+            }
+        }
+        for (u8 i = 0; i < 16; i++) { rects[i].x += i & 3; }
+    }
+    return hits;
+}

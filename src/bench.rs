@@ -1,0 +1,280 @@
+//! The benchmark suite: each program in `bench/` is compiled at every optimization level and run
+//! to the end in the built-in emulator, which is deterministic, so ROM, RAM, and cycle counts
+//! are exact. `sprk bench --check` compares them with the saved baseline and fails on any that
+//! grew, so CI catches optimizer regressions; `sprk bench --save` records new numbers.
+
+use std::fmt::Write;
+use std::path::Path;
+
+use crate::codegen::{self, OptLevel, Options};
+use crate::emu::Gameboy;
+use crate::interp::{Interp, Trace};
+use crate::json;
+
+/// What one program costs at one level.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Measure {
+    /// Bytes of ROM in use, header included.
+    pub rom: u32,
+    /// Bytes of work RAM and high RAM: globals, frames, and stack.
+    pub ram: u32,
+    /// Machine cycles from power on until `main` returns.
+    pub cycles: u64,
+}
+
+impl Measure {
+    const NAMES: [&'static str; 3] = ["rom", "ram", "cycles"];
+
+    fn values(&self) -> [u64; 3] {
+        [u64::from(self.rom), u64::from(self.ram), self.cycles]
+    }
+}
+
+/// One program's measures at each level, in [`OptLevel::ALL`] order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Results {
+    pub program: String,
+    pub levels: Vec<(OptLevel, Measure)>,
+}
+
+/// A program is cut off after this many machine cycles.
+const LIMIT: u64 = 100_000_000;
+
+/// Compiles and runs one program at every level. Each run must return what the interpreter says
+/// `main` returns.
+pub fn measure(name: &str, src: &str) -> Result<Results, String> {
+    let (files, diags) = crate::load::load_mem(&[(name, src)]);
+    let (program, sema) = crate::sema::check(&files);
+    if let Some((file, d)) = diags.iter().chain(&sema).next() {
+        return Err(d.render(name, &files[*file].src));
+    }
+    let module = crate::build::build(&files, &program);
+    let main = module.fn_named("main").ok_or("no `main`")?;
+    let expected = Interp::new(&module, Trace::default())
+        .map_err(|e| format!("{e:?}"))?
+        .call(main, &[])
+        .map_err(|e| format!("the interpreter stopped: {e:?}"))?
+        .unwrap_or(0);
+    let mut levels = Vec::new();
+    for level in OptLevel::ALL {
+        let opts = Options {
+            opt: level,
+            ..Options::default()
+        };
+        let rom = codegen::compile(&module, &opts)?;
+        let mut gb = Gameboy::new(rom.bytes)?;
+        while !gb.idle() {
+            gb.step();
+            if gb.bus.cycles / 4 > LIMIT {
+                return Err(format!(
+                    "{name} {}: still running after {LIMIT} cycles",
+                    level.flag()
+                ));
+            }
+        }
+        let result = u16::from_be_bytes([gb.cpu.h, gb.cpu.l]);
+        if gb.cpu.b != 0 || result != expected {
+            return Err(format!(
+                "{name} {}: returned {result} (status {}), but the interpreter says {expected}",
+                level.flag(),
+                gb.cpu.b
+            ));
+        }
+        let u = &rom.usage;
+        levels.push((
+            level,
+            Measure {
+                rom: u.rom,
+                ram: u.ram_globals + u.ram_frames + u.stack + u.hram,
+                cycles: gb.bus.cycles / 4,
+            },
+        ));
+    }
+    Ok(Results {
+        program: name.to_string(),
+        levels,
+    })
+}
+
+/// Measures every `.spk` file in `dir`, in name order.
+pub fn measure_dir(dir: &Path) -> Result<Vec<Results>, String> {
+    let mut paths: Vec<_> = std::fs::read_dir(dir)
+        .map_err(|e| format!("cannot read {}: {e}", dir.display()))?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|e| e == "spk"))
+        .collect();
+    paths.sort();
+    paths
+        .iter()
+        .map(|p| {
+            let src = std::fs::read_to_string(p)
+                .map_err(|e| format!("cannot read {}: {e}", p.display()))?;
+            let name = p.file_name().expect("a file").to_string_lossy();
+            measure(&name, &src)
+        })
+        .collect()
+}
+
+/// The results as the baseline file stores them.
+pub fn to_json(all: &[Results]) -> String {
+    let mut out = String::from("{\n");
+    for (i, r) in all.iter().enumerate() {
+        let _ = writeln!(out, "  \"{}\": {{", r.program);
+        for (j, (level, m)) in r.levels.iter().enumerate() {
+            let fields: Vec<String> = Measure::NAMES
+                .iter()
+                .zip(m.values())
+                .map(|(k, v)| format!("\"{k}\": {v}"))
+                .collect();
+            let comma = if j + 1 < r.levels.len() { "," } else { "" };
+            let _ = writeln!(
+                out,
+                "    \"{}\": {{ {} }}{comma}",
+                level.flag(),
+                fields.join(", ")
+            );
+        }
+        let comma = if i + 1 < all.len() { "," } else { "" };
+        let _ = writeln!(out, "  }}{comma}");
+    }
+    out.push_str("}\n");
+    out
+}
+
+/// A baseline file read back.
+pub fn from_json(src: &str) -> Result<Vec<Results>, String> {
+    let json::Value::Object(programs) = json::parse(src)? else {
+        return Err("the baseline is not a JSON object".into());
+    };
+    programs
+        .into_iter()
+        .map(|(program, levels)| {
+            let json::Value::Object(levels) = levels else {
+                return Err(format!("`{program}` is not an object"));
+            };
+            let levels = levels
+                .into_iter()
+                .map(|(flag, m)| {
+                    let level = OptLevel::from_flag(&flag)
+                        .ok_or_else(|| format!("unknown level `{flag}`"))?;
+                    let get = |k: &str| {
+                        m.get(k)
+                            .and_then(json::Value::as_f64)
+                            .ok_or_else(|| format!("`{program}` {flag} has no `{k}`"))
+                    };
+                    Ok((
+                        level,
+                        Measure {
+                            rom: get("rom")? as u32,
+                            ram: get("ram")? as u32,
+                            cycles: get("cycles")? as u64,
+                        },
+                    ))
+                })
+                .collect::<Result<_, String>>()?;
+            Ok(Results { program, levels })
+        })
+        .collect()
+}
+
+/// Every measure that grew past the baseline, or has no baseline, as a sentence.
+pub fn regressions(now: &[Results], baseline: &[Results]) -> Vec<String> {
+    let mut out = Vec::new();
+    for r in now {
+        let Some(base) = baseline.iter().find(|b| b.program == r.program) else {
+            out.push(format!("{} has no baseline", r.program));
+            continue;
+        };
+        for (level, m) in &r.levels {
+            let Some((_, old)) = base.levels.iter().find(|(l, _)| l == level) else {
+                out.push(format!("{} {} has no baseline", r.program, level.flag()));
+                continue;
+            };
+            for ((name, new), was) in Measure::NAMES.iter().zip(m.values()).zip(old.values()) {
+                if new > was {
+                    out.push(format!(
+                        "{} {}: {name} went from {was} to {new}",
+                        r.program,
+                        level.flag()
+                    ));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// A table of the results, with each measure's change from the baseline when there is one.
+pub fn table(now: &[Results], baseline: &[Results]) -> String {
+    let mut out = format!(
+        "{:<14} {:<9} {:>14} {:>12} {:>20}\n",
+        "Program", "Level", "ROM", "RAM", "Cycles"
+    );
+    for r in now {
+        for (level, m) in &r.levels {
+            let old = baseline
+                .iter()
+                .find(|b| b.program == r.program)
+                .and_then(|b| b.levels.iter().find(|(l, _)| l == level))
+                .map(|(_, m)| m.values());
+            let cell = |i: usize, v: u64| match old {
+                Some(o) if o[i] != v => {
+                    let pct = (v as f64 - o[i] as f64) * 100.0 / o[i].max(1) as f64;
+                    format!("{v} ({pct:+.1}%)")
+                }
+                _ => v.to_string(),
+            };
+            let v = m.values();
+            let _ = writeln!(
+                out,
+                "{:<14} {:<9} {:>14} {:>12} {:>20}",
+                r.program,
+                level.flag(),
+                cell(0, v[0]),
+                cell(1, v[1]),
+                cell(2, v[2])
+            );
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn measures_round_trip_and_regressions_show() {
+        let src = "u8 t[20];
+            u16 main() { u16 s = 0; for (u8 i = 0; i < 20; i++) { t[i] = i * 3; s += t[i]; } return s; }";
+        let r = measure("t.spk", src).unwrap();
+        assert_eq!(r.levels.len(), OptLevel::ALL.len());
+        let o0 = r.levels[0].1;
+        let o2 = r.levels[2].1;
+        assert!(o2.cycles < o0.cycles && o2.rom < o0.rom, "{o0:?} {o2:?}");
+        let all = vec![r];
+        assert_eq!(from_json(&to_json(&all)).unwrap(), all);
+        assert!(regressions(&all, &all).is_empty());
+        let mut worse = all.clone();
+        worse[0].levels[3].1.cycles += 1;
+        assert_eq!(
+            regressions(&worse, &all),
+            [format!(
+                "t.spk -Os: cycles went from {} to {}",
+                all[0].levels[3].1.cycles, worse[0].levels[3].1.cycles
+            )]
+        );
+        assert_eq!(regressions(&all, &[]), ["t.spk has no baseline"]);
+        assert!(table(&worse, &all).contains("(+0.0%)") || table(&worse, &all).contains("(+"));
+    }
+
+    #[test]
+    fn wrong_results_are_caught() {
+        assert!(
+            measure("bad.spk", "u8 t[2]; u16 main() { u8 i = 5; return t[i]; }")
+                .unwrap_err()
+                .contains("interpreter stopped")
+        );
+    }
+}

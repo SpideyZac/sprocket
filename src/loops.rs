@@ -634,7 +634,8 @@ pub fn run(f: &mut Function, level: OptLevel, report: &mut Report) -> bool {
     let mut counted = 0;
     let mut rotated = 0;
     let rotate_limit = match (aim, level) {
-        (Aim::Size, _) => None,
+        // A short test copied down lets the bottom branch on flags already set: often smaller.
+        (Aim::Size, _) => Some(8),
         (_, OptLevel::Ocycles) => Some(24),
         _ => Some(12),
     };

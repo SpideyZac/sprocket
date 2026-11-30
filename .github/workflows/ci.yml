@@ -27,3 +27,5 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
+      # Fails when a benchmark's ROM, RAM, or cycles grew past bench/baseline.json.
+      - run: cargo run --release -- bench --check

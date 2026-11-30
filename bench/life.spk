@@ -1,0 +1,36 @@
+// Runs 8 generations of Conway's Game of Life on a 16x16 torus.
+
+bool cells[16][16];
+bool next[16][16];
+
+u16 main() {
+    cells[1][2] = true;
+    cells[2][3] = true;
+    cells[3][1] = true;
+    cells[3][2] = true;
+    cells[3][3] = true;
+    cells[8][8] = true;
+    cells[8][9] = true;
+    cells[8][10] = true;
+    for (u8 gen = 0; gen < 8; gen++) {
+        for (u8 y = 0; y < 16; y++) {
+            for (u8 x = 0; x < 16; x++) {
+                u8 n = 0;
+                for (u8 dy = 15; dy != 18; dy++) {
+                    for (u8 dx = 15; dx != 18; dx++) {
+                        if ((dx != 16 || dy != 16) && cells[(y + dy) & 15][(x + dx) & 15]) { n++; }
+                    }
+                }
+                next[y][x] = n == 3 || (n == 2 && cells[y][x]);
+            }
+        }
+        cells = next;
+    }
+    u16 alive = 0;
+    for (u8 y = 0; y < 16; y++) {
+        for (u8 x = 0; x < 16; x++) {
+            if (cells[y][x]) { alive += (u16)y * 16 + x; }
+        }
+    }
+    return alive;
+}

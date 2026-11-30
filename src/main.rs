@@ -12,6 +12,7 @@ const USAGE: &str = "usage: sprk check <file.spk>
        sprk build <file.spk> [-o <out.gb>] [-O<level>] [--report] [--test-dump]
        sprk run <file.spk | file.gb> [-O<level>]
        sprk size <file.spk> [-O<level>]
+       sprk bench [dir] [--check | --save]
 levels: -O0 (default), -O1, -O2, -Os, -Oz, -Ocycles";
 
 fn main() -> ExitCode {
@@ -24,6 +25,7 @@ fn main() -> ExitCode {
         [cmd, path, rest @ ..] if cmd == "build" => build(path, rest),
         [cmd, path, rest @ ..] if cmd == "run" => run(path, rest),
         [cmd, path, rest @ ..] if cmd == "size" => size(path, rest),
+        [cmd, rest @ ..] if cmd == "bench" => bench(rest),
         _ => usage(),
     }
 }
@@ -136,6 +138,61 @@ fn size(path: &str, rest: &[String]) -> ExitCode {
         .map(|f| f.path.display().to_string().replace('\\', "/"))
         .collect();
     print!("{}", rom.usage.table(&module, &names));
+    ExitCode::SUCCESS
+}
+
+/// Runs the benchmark programs in `dir` (default `bench`) at every level and compares them with
+/// `baseline.json` there. `--check` fails if any measure grew; `--save` records the results.
+fn bench(rest: &[String]) -> ExitCode {
+    let mut dir = PathBuf::from("bench");
+    let (mut check, mut save) = (false, false);
+    for arg in rest {
+        match arg.as_str() {
+            "--check" => check = true,
+            "--save" => save = true,
+            a if !a.starts_with('-') => dir = PathBuf::from(a),
+            _ => return usage(),
+        }
+    }
+    if check && save {
+        return usage();
+    }
+    let results = match sprk::bench::measure_dir(&dir) {
+        Ok(r) => r,
+        Err(err) => {
+            eprintln!("error: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let file = dir.join("baseline.json");
+    let baseline = match std::fs::read_to_string(&file) {
+        Ok(src) => match sprk::bench::from_json(&src) {
+            Ok(b) => b,
+            Err(err) => {
+                eprintln!("error: {}: {err}", file.display());
+                return ExitCode::FAILURE;
+            }
+        },
+        Err(_) => Vec::new(),
+    };
+    print!("{}", sprk::bench::table(&results, &baseline));
+    if save {
+        if let Err(err) = std::fs::write(&file, sprk::bench::to_json(&results)) {
+            eprintln!("error: cannot write {}: {err}", file.display());
+            return ExitCode::FAILURE;
+        }
+        println!("saved {}", file.display());
+    }
+    if check {
+        let worse = sprk::bench::regressions(&results, &baseline);
+        for w in &worse {
+            eprintln!("regression: {w}");
+        }
+        if !worse.is_empty() {
+            eprintln!("if these are intended, run `sprk bench --save` and commit the baseline");
+            return ExitCode::FAILURE;
+        }
+    }
     ExitCode::SUCCESS
 }
 

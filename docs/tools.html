@@ -26,6 +26,7 @@
   <tr><td><code>sprk check file.spk</code></td><td>Type-checks a program and its imports, with no code generation.</td></tr>
   <tr><td><code>sprk build file.spk [-o out.gb] [-O<i>level</i>] [--report]</code></td><td>Compiles to a 32 KiB ROM, by default next to the source as <code>file.gb</code>. <code>--report</code> prints what the optimizer did and, where it held back, why.</td></tr>
   <tr><td><code>sprk size file.spk [-O<i>level</i>]</code></td><td>Shows where the ROM and RAM go: totals, then each module, function, and global.</td></tr>
+  <tr><td><code>sprk bench [dir] [--check | --save]</code></td><td>Runs the benchmark programs in <code>bench/</code> at every level in the built-in emulator and shows ROM, RAM, and cycles against <code>bench/baseline.json</code>. <code>--check</code> fails if any grew; <code>--save</code> records the new numbers.</td></tr>
   <tr><td><code>sprk run file.spk [-O<i>level</i>]</code></td><td>Compiles and plays the program in the built-in emulator.</td></tr>
   <tr><td><code>sprk run game.gb</code></td><td>Plays any DMG ROM that uses no memory bank controller, MBC1, or MBC5.</td></tr>
 </table>
@@ -35,7 +36,7 @@
   <li><code>-O0</code> (the default) gives every value its own RAM bytes and calls runtime routines for multiplication, division, and variable shifts. It is simple and slow.</li>
   <li><code>-O1</code> folds constants, turns multiplication and division by powers of two into shifts, removes dead code and unused constant data, keeps values in CPU registers, overlays the RAM of functions that never run together, lays blocks out for fallthrough, and runs a peephole pass.</li>
   <li><code>-O2</code> adds the full pipeline, for speed: inlining weighed by a cost model, value ranges (array bounds checks proven unneeded go, 16-bit values that never pass 255 become bytes), loop unrolling, moving invariant work out of loops, counters that count down to <code>dec</code> and <code>jr nz</code>, multiplications by constants as shifts and adds, and the busiest globals and frames in high RAM.</li>
-  <li><code>-Os</code> runs the same pipeline but inlines only where code does not grow, and does not unroll or copy loop tests.</li>
+  <li><code>-Os</code> runs the same pipeline but inlines only where code does not grow, does not unroll loops, and multiplies by constants with shifts and adds only where that is no bigger than a call.</li>
   <li><code>-Oz</code> is <code>-Os</code> that also takes slower code for smaller: instruction sequences repeated across the program become shared subroutines, each copy a call.</li>
   <li><code>-Ocycles</code> spends more ROM than <code>-O2</code> to save cycles: larger inlining and unrolling limits.</li>
 </ul>
@@ -74,6 +75,7 @@
 cargo test                      # everything, including both emulators
 cargo clippy -- -D warnings
 cargo fmt</code></pre>
+<p>CI also runs <code>cargo run --release -- bench --check</code>: an optimizer change that makes a benchmark bigger or slower fails the build unless the new baseline is committed with it (<code>sprk bench --save</code>).</p>
 <p>Longer campaigns: <code>SPRK_EMU_FUZZ=N cargo test --release --test emulator random</code> runs N random programs in mGBA and the built-in emulator, and <code>SPRK_SHOTS=dir cargo test --test examples</code> saves each example's final screen as a PNG.</p>
 </main>
 </body>

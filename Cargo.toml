@@ -7,3 +7,7 @@ license = "Apache-2.0"
 [dependencies]
 minifb = { version = "=0.29.0", default-features = false, features = ["x11"] }
 cpal = "=0.18.2"
+
+# The emulator and the test campaigns are too slow without some optimization.
+[profile.dev]
+opt-level = 1

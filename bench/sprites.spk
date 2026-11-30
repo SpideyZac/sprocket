@@ -1,0 +1,37 @@
+// Moves 40 objects that bounce off the screen edges and writes them to a shadow OAM, 60 times.
+
+struct Obj { u8 x; u8 y; i8 vx; i8 vy; u8 tile; }
+
+Obj objs[40];
+u8 oam[160];
+
+void setup() {
+    u8 seed = 7;
+    for (u8 i = 0; i < 40; i++) {
+        seed = seed * 13 + 5;
+        objs[i] = {8 + seed % 152, 16 + seed % 128, (i8)(seed & 3) - 2, (i8)(seed >> 6) - 2, i};
+    }
+}
+
+void step() {
+    for (u8 i = 0; i < 40; i++) {
+        Obj* o = &objs[i];
+        o.x += (u8)o.vx;
+        o.y += (u8)o.vy;
+        if (o.x < 8 || o.x > 160) { o.vx = -o.vx; }
+        if (o.y < 16 || o.y > 152) { o.vy = -o.vy; }
+        u8 k = i * 4;
+        oam[k] = o.y;
+        oam[k + 1] = o.x;
+        oam[k + 2] = o.tile;
+        oam[k + 3] = 0;
+    }
+}
+
+u16 main() {
+    setup();
+    for (u8 frame = 0; frame < 60; frame++) { step(); }
+    u16 sum = 0;
+    for (u8 i = 0; i < 160; i++) { sum = sum * 3 + oam[i]; }
+    return sum;
+}
