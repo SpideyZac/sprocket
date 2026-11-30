@@ -41,6 +41,12 @@ pub enum TokenKind {
     KwReadonly,
     KwWriteonly,
     KwInterrupt,
+    KwInline,
+    KwNoinline,
+    KwHot,
+    KwCold,
+    KwOptimize,
+    KwFastRam,
 
     LParen,
     RParen,
@@ -404,6 +410,12 @@ fn keyword(text: &str) -> Option<TokenKind> {
         "readonly" => KwReadonly,
         "writeonly" => KwWriteonly,
         "interrupt" => KwInterrupt,
+        "inline" => KwInline,
+        "noinline" => KwNoinline,
+        "hot" => KwHot,
+        "cold" => KwCold,
+        "optimize" => KwOptimize,
+        "fast_ram" => KwFastRam,
         _ => return None,
     })
 }

@@ -51,6 +51,9 @@ const EXIT: u8 = 0x90;
 /// reach high RAM meanwhile), then a copy of whether interrupts are on, kept outside handlers.
 const DMA_ROUTINE: u8 = 0x93;
 const IME_SHADOW: u8 = 0x9B;
+/// High RAM from here up to `IE` is free for variables.
+const HRAM_VARS: u8 = 0x9C;
+pub const HRAM_FREE: u16 = 0xFF - HRAM_VARS as u16;
 /// `ldh [$46], a; ld a, 40; .wait: dec a; jr nz, .wait; ret`: 160 machine cycles.
 const DMA_CODE: [u8; 8] = [0xE0, 0x46, 0x3E, 0x28, 0x3D, 0x20, 0xFD, 0xC9];
 /// Where the CPU jumps for each interrupt, in the order of [`ir::Interrupt::ALL`].
@@ -265,7 +268,7 @@ pub fn compile(m: &ir::Module, opts: &Options) -> Result<Rom, String> {
     let mut image = Vec::new();
     for aligned in [true, false] {
         for (i, g) in m.globals.iter().enumerate() {
-            if g.addr.is_none() && !g.readonly && g.dma_source == aligned {
+            if g.addr.is_none() && !g.readonly && !g.fast && g.dma_source == aligned {
                 if aligned {
                     ram = ram.next_multiple_of(256);
                 }
@@ -276,6 +279,22 @@ pub fn compile(m: &ir::Module, opts: &Options) -> Result<Rom, String> {
         }
     }
     let globals_end = ram;
+    let hram_start = 0xFF00 | u32::from(HRAM_VARS);
+    let mut hram = hram_start;
+    let mut hram_image = Vec::new();
+    for (i, g) in m.globals.iter().enumerate() {
+        if g.fast {
+            hram_image.push((GlobalId(i), hram));
+            global_at[i] = Word::Abs(hram as u16);
+            hram += u32::from(g.size);
+        }
+    }
+    if hram > 0xFFFF {
+        return Err(format!(
+            "the `fast_ram` globals need {} bytes of high RAM, but only {HRAM_FREE} are free",
+            hram - hram_start
+        ));
+    }
     let live = match opts.opt {
         OptLevel::O0 => vec![true; m.fns.len()],
         _ => reachable(m, main),
@@ -370,7 +389,12 @@ pub fn compile(m: &ir::Module, opts: &Options) -> Result<Rom, String> {
         uses_dma,
     };
     let image_label = g.label();
-    g.startup(main, image_label, globals_end - u32::from(WRAM), opts);
+    let hram_label = g.label();
+    let images = [
+        (image_label, WRAM, globals_end - u32::from(WRAM)),
+        (hram_label, hram_start as u16, hram - hram_start),
+    ];
+    g.startup(main, &images, opts);
     g.runtime(opts);
     for (f, &live) in live.iter().enumerate() {
         if live {
@@ -383,15 +407,17 @@ pub fn compile(m: &ir::Module, opts: &Options) -> Result<Rom, String> {
             g.data(global.init.as_ref().expect("read-only globals have data"));
         }
     }
-    g.items.push(Item::Label(image_label));
-    let mut at = u32::from(WRAM);
-    for (id, addr) in image {
-        if addr > at {
-            g.items.push(Item::Bytes(vec![0; (addr - at) as usize]));
+    for ((label, start, _), placed) in images.iter().zip([image, hram_image]) {
+        g.items.push(Item::Label(*label));
+        let mut at = u32::from(*start);
+        for (id, addr) in placed {
+            if addr > at {
+                g.items.push(Item::Bytes(vec![0; (addr - at) as usize]));
+            }
+            let global = &m.globals[id.0];
+            g.data(global.init.as_ref().expect("RAM globals start initialized"));
+            at = addr + u32::from(global.size);
         }
-        let global = &m.globals[id.0];
-        g.data(global.init.as_ref().expect("RAM globals start initialized"));
-        at = addr + u32::from(global.size);
     }
     if g.optimize {
         g.items = crate::peephole::run(std::mem::take(&mut g.items));
@@ -432,7 +458,13 @@ impl Gen<'_> {
         Label(self.next_label - 1)
     }
 
+    /// Emits `op`, reaching addresses from `0xFF00` up with the shorter `ldh`.
     fn op(&mut self, op: Op) {
+        let op = match op {
+            Op::LdAAbs(Word::Abs(a)) if a >= 0xFF00 => Op::LdhA(a as u8),
+            Op::StAAbs(Word::Abs(a)) if a >= 0xFF00 => Op::SthA(a as u8),
+            op => op,
+        };
         self.items.push(Item::Op(op));
     }
 
@@ -562,16 +594,19 @@ impl Gen<'_> {
         }
     }
 
-    fn startup(&mut self, main: FnId, image: Label, image_len: u32, opts: &Options) {
+    /// `images` are the initial bytes of RAM: where they are in ROM, where they go, and how many.
+    fn startup(&mut self, main: FnId, images: &[(Label, u16, u32)], opts: &Options) {
         let stack_top = WRAM_END as u16;
         self.ops([Op::Di, Op::Ld16(R16::Sp, Word::Abs(stack_top))]);
-        if image_len > 0 {
-            self.ops([
-                Op::Ld16(R16::Hl, Word::Label(image, 0)),
-                Op::Ld16(R16::De, Word::Abs(WRAM)),
-                Op::Ld16(R16::Bc, Word::Abs(image_len as u16)),
-                Op::Call(None, Word::Label(self.rt.memcpy, 0)),
-            ]);
+        for &(image, to, len) in images {
+            if len > 0 {
+                self.ops([
+                    Op::Ld16(R16::Hl, Word::Label(image, 0)),
+                    Op::Ld16(R16::De, Word::Abs(to)),
+                    Op::Ld16(R16::Bc, Word::Abs(len as u16)),
+                    Op::Call(None, Word::Label(self.rt.memcpy, 0)),
+                ]);
+            }
         }
         let dma_code = self.label();
         if self.uses_dma {

@@ -77,6 +77,8 @@ pub struct GlobalInfo {
     pub addr: Option<u16>,
     /// `oam_dma` copies from it, so it must start at a multiple of 256.
     pub dma_source: bool,
+    /// `fast_ram`: it must live in high RAM.
+    pub fast: bool,
 }
 
 #[derive(Debug)]
@@ -89,6 +91,7 @@ pub struct FnInfo {
     pub locals: Vec<LocalInfo>,
     /// The interrupt this function handles.
     pub interrupt: Option<Interrupt>,
+    pub hints: FnHints,
 }
 
 #[derive(Debug, Clone)]
@@ -476,6 +479,10 @@ struct Checker<'a> {
     handles: Vec<Option<Interrupt>>,
     /// Globals `oam_dma` copies from.
     dma_sources: std::collections::HashSet<usize>,
+    /// Per function: its optimization attributes.
+    fn_hints: Vec<FnHints>,
+    /// Per global: where it says `fast_ram`, if it does.
+    fast_globals: Vec<Option<Span>>,
     /// Converted assets by file and call position, so each converts once.
     assets: HashMap<(usize, usize), Val>,
     diags: Vec<FileDiagnostic>,
@@ -515,6 +522,8 @@ impl<'a> Checker<'a> {
             builtin_calls: Vec::new(),
             handles: Vec::new(),
             dma_sources: Default::default(),
+            fn_hints: Vec::new(),
+            fast_globals: Vec::new(),
             assets: HashMap::new(),
             diags: Vec::new(),
         };
@@ -531,6 +540,7 @@ impl<'a> Checker<'a> {
     fn declare_items(&mut self, module: &'a Module) {
         let cx = self;
         for item in &module.items {
+            cx.attrs(item);
             let (name, def) = match &item.kind {
                 ItemKind::Import(_) => continue,
                 ItemKind::Struct(s) => {
@@ -573,6 +583,100 @@ impl<'a> Checker<'a> {
             } else {
                 names.insert(&name.name, Name::Own(def));
             }
+        }
+    }
+
+    /// Checks that the `fast_ram` globals fit in high RAM together.
+    fn check_fast_ram(&mut self) {
+        let mut used = 0u32;
+        for id in 0..self.globals.len() {
+            let Some(span) = self.fast_globals[id].clone() else {
+                continue;
+            };
+            let ty = self.global(id).ty;
+            used += self.size_of(&ty, &mut Vec::new());
+            if used > u32::from(crate::codegen::HRAM_FREE) {
+                self.in_file_of(Def::Global(id), |cx| {
+                    let msg = format!(
+                        "the `fast_ram` globals need {used} bytes, but high RAM has {} free",
+                        crate::codegen::HRAM_FREE
+                    );
+                    cx.error(msg, span);
+                });
+                return;
+            }
+        }
+    }
+
+    /// Checks an item's optimization attributes and records what they say.
+    fn attrs(&mut self, item: &Item) {
+        let mut hints = FnHints::default();
+        let mut fast = None;
+        let mut seen: Vec<&'static str> = Vec::new();
+        for attr in &item.attrs {
+            let word = attr.kind.keyword();
+            let span = attr.span.clone();
+            if seen.contains(&word) {
+                self.error(format!("`{word}` is repeated"), span);
+                continue;
+            }
+            seen.push(word);
+            let conflict = match attr.kind {
+                AttrKind::Inline => seen.contains(&"noinline").then_some("noinline"),
+                AttrKind::Noinline => seen.contains(&"inline").then_some("inline"),
+                AttrKind::Hot => seen.contains(&"cold").then_some("cold"),
+                AttrKind::Cold => seen.contains(&"hot").then_some("hot"),
+                _ => None,
+            };
+            if let Some(other) = conflict {
+                self.error(format!("`{word}` conflicts with `{other}`"), span);
+                continue;
+            }
+            match (&attr.kind, &item.kind) {
+                (AttrKind::FastRam, ItemKind::Global(g)) => {
+                    if g.is_const {
+                        self.error_help(
+                            "a `const` global lives in ROM, so it cannot be `fast_ram`",
+                            span,
+                            "remove `const` or `fast_ram`",
+                        );
+                    } else if g.at.is_some() {
+                        self.error("a global placed with `at` cannot also be `fast_ram`", span);
+                    } else {
+                        fast = Some(span);
+                    }
+                }
+                (AttrKind::FastRam, _) => {
+                    self.error("only global variables can be `fast_ram`", span);
+                }
+                (_, ItemKind::Fn(f)) => match &attr.kind {
+                    AttrKind::Inline if f.interrupt.is_some() => self.error(
+                        "an interrupt handler is never called, so it cannot be `inline`",
+                        span,
+                    ),
+                    AttrKind::Inline => hints.inline = Inline::Always,
+                    AttrKind::Noinline => hints.inline = Inline::Never,
+                    AttrKind::Hot => hints.heat = Heat::Hot,
+                    AttrKind::Cold => hints.heat = Heat::Cold,
+                    AttrKind::Optimize(goal) => match goal.name.as_str() {
+                        "size" => hints.goal = Some(Goal::Size),
+                        "speed" => hints.goal = Some(Goal::Speed),
+                        "" => {}
+                        other => self.error_help(
+                            format!("unknown optimization goal `{other}`"),
+                            goal.span.clone(),
+                            "write `optimize(size)` or `optimize(speed)`",
+                        ),
+                    },
+                    AttrKind::FastRam => unreachable!("handled above"),
+                },
+                _ => self.error(format!("only functions can be `{word}`"), span),
+            }
+        }
+        match item.kind {
+            ItemKind::Fn(_) => self.fn_hints.push(hints),
+            ItemKind::Global(_) => self.fast_globals.push(fast),
+            _ => {}
         }
     }
 
@@ -636,6 +740,7 @@ impl<'a> Checker<'a> {
         for i in 0..self.fn_decls.len() {
             self.check_fn(i);
         }
+        self.check_fast_ram();
         let mut state = vec![0; self.fns.len()];
         for i in 0..self.fns.len() {
             self.find_recursion(i, &mut state, &mut Vec::new());
@@ -829,6 +934,7 @@ impl<'a> Checker<'a> {
                     init: g.value,
                     addr: g.addr,
                     dma_source: self.dma_sources.contains(&id),
+                    fast: self.fast_globals[id].is_some(),
                 }
             })
             .collect();
@@ -842,6 +948,7 @@ impl<'a> Checker<'a> {
                     ret: sig.ret,
                     locals: std::mem::take(&mut self.fn_locals[id]),
                     interrupt: self.handles[id],
+                    hints: self.fn_hints[id],
                 }
             })
             .collect();
@@ -2743,6 +2850,11 @@ impl<'a> Checker<'a> {
             self.error(msg, arg.span.clone());
             return;
         }
+        if self.fast_globals[global].is_some() {
+            let msg = format!("`{name}` is `fast_ram`; `oam_dma` copies from work RAM");
+            self.error(msg, arg.span.clone());
+            return;
+        }
         let size = self.size_of(&g.ty, &mut Vec::new());
         if size < 160 {
             let msg = format!("`{name}` is {size} bytes; `oam_dma` copies 160");
@@ -4052,6 +4164,95 @@ mod tests {
              interrupt(timer) void f() { on(); } interrupt(stat) void g() { on(); } void main() {}",
         );
         assert_eq!(errs.len(), 1, "{errs:?}");
+    }
+
+    #[test]
+    fn attributes_are_checked() {
+        ok("inline hot u8 f() { return 1; }
+            noinline cold optimize(size) void g() {}
+            optimize(speed) void h() {}
+            fast_ram u8 x = 3;
+            fast_ram u16 y;
+            void main() { g(); h(); x = f(); y = 2; }");
+        let cases = [
+            (
+                "inline noinline void f() {}",
+                "`noinline` conflicts with `inline`",
+            ),
+            (
+                "noinline inline void f() {}",
+                "`inline` conflicts with `noinline`",
+            ),
+            ("cold hot void f() {}", "`hot` conflicts with `cold`"),
+            ("hot hot void f() {}", "`hot` is repeated"),
+            (
+                "optimize(size) optimize(speed) void f() {}",
+                "`optimize` is repeated",
+            ),
+            (
+                "optimize(fast) void f() {}",
+                "unknown optimization goal `fast`",
+            ),
+            ("inline u8 x;", "only functions can be `inline`"),
+            ("cold struct S { u8 a; }", "only functions can be `cold`"),
+            (
+                "fast_ram void f() {}",
+                "only global variables can be `fast_ram`",
+            ),
+            (
+                "fast_ram enum E { A }",
+                "only global variables can be `fast_ram`",
+            ),
+            (
+                "fast_ram const u8 x = 1;",
+                "a `const` global lives in ROM, so it cannot be `fast_ram`",
+            ),
+            (
+                "fast_ram u8 x at(0x8000);",
+                "a global placed with `at` cannot also be `fast_ram`",
+            ),
+            (
+                "inline interrupt(vblank) void f() {}",
+                "an interrupt handler is never called, so it cannot be `inline`",
+            ),
+            (
+                "fast_ram u8 a[60]; fast_ram u8 b[40];",
+                "the `fast_ram` globals need 100 bytes, but high RAM has 99 free",
+            ),
+            (
+                "fast_ram u8 s[160]; void main() { oam_dma(&s); }",
+                "`s` is `fast_ram`; `oam_dma` copies from work RAM",
+            ),
+        ];
+        for (src, msg) in cases {
+            let src = if src.contains("main") {
+                src.to_string()
+            } else {
+                format!("{src} void main() {{}}")
+            };
+            assert!(
+                errors(&src).contains(&msg.to_string()),
+                "{src}: {:?}",
+                errors(&src)
+            );
+        }
+        let (files, _) = load_mem(&[(
+            "main.spk",
+            "inline cold optimize(size) void f() {} fast_ram u8 x; u8 y; void main() { f(); }",
+        )]);
+        let (program, diags) = check(&files);
+        assert!(diags.is_empty());
+        assert_eq!(
+            program.fns[0].hints,
+            FnHints {
+                inline: Inline::Always,
+                heat: Heat::Cold,
+                goal: Some(Goal::Size),
+            }
+        );
+        assert_eq!(program.fns[1].hints, FnHints::default());
+        assert!(program.globals[0].fast);
+        assert!(!program.globals[1].fast);
     }
 
     #[test]

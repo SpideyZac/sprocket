@@ -82,7 +82,18 @@ fn is_sync(kind: T) -> bool {
 fn is_item_start(kind: T) -> bool {
     matches!(
         kind,
-        T::KwImport | T::KwPublic | T::KwStruct | T::KwEnum | T::KwBits | T::KwInterrupt
+        T::KwImport
+            | T::KwPublic
+            | T::KwStruct
+            | T::KwEnum
+            | T::KwBits
+            | T::KwInterrupt
+            | T::KwInline
+            | T::KwNoinline
+            | T::KwHot
+            | T::KwCold
+            | T::KwOptimize
+            | T::KwFastRam
     )
 }
 
@@ -237,14 +248,33 @@ impl Parser<'_> {
         let cp = self.checkpoint();
         let public = self.cur;
         self.eat(T::KwPublic);
-        let interrupt = self.at(T::KwInterrupt).then(|| self.span());
-        if interrupt.is_some() {
-            self.start(N::Interrupt);
-            self.bump();
-            self.expect(T::LParen, "`(`");
-            self.expect(T::Ident, "an interrupt name");
-            self.expect(T::RParen, "`)`");
-            self.finish();
+        let mut interrupt = None;
+        loop {
+            match self.peek() {
+                Some(T::KwInterrupt) => {
+                    interrupt.get_or_insert(self.span());
+                    self.start(N::Interrupt);
+                    self.bump();
+                    self.expect(T::LParen, "`(`");
+                    self.expect(T::Ident, "an interrupt name");
+                    self.expect(T::RParen, "`)`");
+                    self.finish();
+                }
+                Some(T::KwInline | T::KwNoinline | T::KwHot | T::KwCold | T::KwFastRam) => {
+                    self.start(N::Attr);
+                    self.bump();
+                    self.finish();
+                }
+                Some(T::KwOptimize) => {
+                    self.start(N::Attr);
+                    self.bump();
+                    self.expect(T::LParen, "`(`");
+                    self.expect(T::Ident, "`size` or `speed`");
+                    self.expect(T::RParen, "`)`");
+                    self.finish();
+                }
+                _ => break,
+            }
         }
         let not_fn = |p: &mut Self| {
             if let Some(span) = &interrupt {

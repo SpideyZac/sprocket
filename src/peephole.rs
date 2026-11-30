@@ -21,6 +21,11 @@ fn plain_ram(addr: u16) -> bool {
     matches!(addr, 0xC000..=0xDFFF | 0xFF80..=0xFFFE)
 }
 
+/// The address `ldh` reaches with operand `n`.
+fn high(n: u8) -> u16 {
+    0xFF00 | u16::from(n)
+}
+
 #[derive(Default)]
 struct State {
     /// Everything `A` is known to equal.
@@ -90,6 +95,9 @@ fn rewrite(op: Op, s: &State) -> Option<Op> {
         {
             None
         }
+        Op::LdhA(n) | Op::SthA(n) if plain_ram(high(n)) && s.a.contains(&Fact::Mem(high(n))) => {
+            None
+        }
         _ => Some(op),
     }
 }
@@ -108,6 +116,11 @@ fn effect(op: Op, s: &mut State) {
         StAAbs(Word::Abs(m)) if plain_ram(m) => {
             s.a.retain(|f| *f != Fact::Mem(m));
             s.a.push(Fact::Mem(m));
+        }
+        LdhA(n) if plain_ram(high(n)) => s.set_a(Some(Fact::Mem(high(n)))),
+        SthA(n) if plain_ram(high(n)) => {
+            s.a.retain(|f| *f != Fact::Mem(high(n)));
+            s.a.push(Fact::Mem(high(n)));
         }
         // Stores of `A` leave every fact about `A` true.
         StAAbs(_) | SthA(_) | SthCA => {}

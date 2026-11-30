@@ -20,8 +20,74 @@ pub struct Ident {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Item {
     pub public: bool,
+    /// Optimization attributes before the item, in source order.
+    pub attrs: Vec<Attr>,
     pub kind: ItemKind,
     pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Attr {
+    pub kind: AttrKind,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum AttrKind {
+    Inline,
+    Noinline,
+    Hot,
+    Cold,
+    /// `optimize(name)`; the name is checked by sema.
+    Optimize(Ident),
+    FastRam,
+}
+
+impl AttrKind {
+    /// How the attribute is written, without its argument.
+    pub fn keyword(&self) -> &'static str {
+        match self {
+            AttrKind::Inline => "inline",
+            AttrKind::Noinline => "noinline",
+            AttrKind::Hot => "hot",
+            AttrKind::Cold => "cold",
+            AttrKind::Optimize(_) => "optimize",
+            AttrKind::FastRam => "fast_ram",
+        }
+    }
+}
+
+/// Whether the optimizer may, must, or must not inline a function's calls.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum Inline {
+    #[default]
+    Auto,
+    Always,
+    Never,
+}
+
+/// How often a function runs, from `hot` and `cold`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum Heat {
+    #[default]
+    Normal,
+    Hot,
+    Cold,
+}
+
+/// What `optimize(...)` asks the optimizer to favor in one function.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Goal {
+    Size,
+    Speed,
+}
+
+/// The optimization attributes of a function.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct FnHints {
+    pub inline: Inline,
+    pub heat: Heat,
+    pub goal: Option<Goal>,
 }
 
 #[derive(Debug, Clone, PartialEq)]

@@ -56,6 +56,7 @@ Sprocket: a C-style language and Rust toolchain (`sprk`) that compiles to origin
 - Fixed-point `*` and `/` keep full precision, then round down (`*`) or toward zero (`/`), then wrap.
 - An out-of-bounds array index traps.
 - `bits Name: u8 { bool a; Mode m : 2; readonly u8 n : 3; u8 _ : 2; }` packs fields from bit 0 up into a `u8` or `u16`; widths must add up exactly. Fields are `bool`, `u8`/`u16` with a width, or an enum with a variant for every value of its width. `readonly`/`writeonly` are enforced. Setting one field is one read and one write of the whole value, and an error if the type has write-only fields. `x = { .a = true };` sets the whole value, omitted fields 0. A constant too wide for a field is an error; a run-time value wraps to the width.
+- Attributes are keywords before an item (after `public`, any order): `interrupt(x)`, and `inline noinline hot cold optimize(size|speed)` on functions, `fast_ram` on non-`const`, non-`at` globals (high RAM, every level; 99 bytes at `0xFF9C`). Function attributes guide `-O2` and above only.
 
 ## Layout
 

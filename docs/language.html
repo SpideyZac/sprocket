@@ -237,6 +237,21 @@ void main() {
   <li>Interrupts turn off when <code>main</code> returns.</li>
 </ul>
 
+<h2>Optimization attributes</h2>
+<pre><code class="program">fast_ram u8 frames;                  // in high RAM, reached with the shorter ldh
+
+inline u8 clamp8(u8 v) { if (v &gt; 100) { return 100; } return v; }
+noinline void load_level() {}
+hot optimize(speed) void move_objects() {}
+cold optimize(size) void show_menu() {}
+
+void main() { load_level(); move_objects(); show_menu(); frames = clamp8(frames); }</code></pre>
+<ul>
+  <li>Attributes go before a function or global, in any order, after <code>public</code>.</li>
+  <li><code>fast_ram</code> places a global in high RAM, where reading and writing it is faster and smaller. It works at every optimization level. High RAM has 99 bytes for variables; <code>const</code> and <code>at</code> globals cannot be <code>fast_ram</code>, and <code>oam_dma</code> cannot copy from one.</li>
+  <li><code>inline</code> and <code>noinline</code> make the optimizer always or never copy a function into its callers. <code>hot</code> and <code>cold</code> say a function runs often or rarely, and <code>optimize(speed)</code> or <code>optimize(size)</code> overrides the optimization goal for one function. These guide <code>-O2</code>, <code>-Os</code>, <code>-Oz</code>, and <code>-Ocycles</code>; lower levels ignore them.</li>
+</ul>
+
 <h2>Modules</h2>
 <pre><code>// player.spk
 public struct Player { u8 x; u8 y; }

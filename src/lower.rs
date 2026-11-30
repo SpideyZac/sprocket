@@ -115,8 +115,28 @@ impl Cx<'_> {
             N::VarDecl => ItemKind::Global(self.var_decl(node)),
             _ => return None,
         };
+        let attrs = node
+            .nodes()
+            .filter(|n| n.kind == N::Attr)
+            .filter_map(|a| {
+                let kind = match a.tokens().next()?.kind {
+                    T::KwInline => AttrKind::Inline,
+                    T::KwNoinline => AttrKind::Noinline,
+                    T::KwHot => AttrKind::Hot,
+                    T::KwCold => AttrKind::Cold,
+                    T::KwOptimize => AttrKind::Optimize(self.ident(a)),
+                    T::KwFastRam => AttrKind::FastRam,
+                    _ => return None,
+                };
+                Some(Attr {
+                    kind,
+                    span: a.span(),
+                })
+            })
+            .collect();
         Some(Item {
             public: node.token(T::KwPublic).is_some(),
+            attrs,
             kind,
             span: node.span(),
         })
@@ -678,6 +698,52 @@ mod tests {
         let diag = first_error("void f() { if (a = b) {} }");
         assert_eq!(diag.message, "assignment is not allowed in a condition");
         assert_eq!(diag.help.as_deref(), Some("use `==` to compare"));
+    }
+
+    #[test]
+    fn attributes() {
+        let module = parse_ok(
+            "public inline hot u8 f() { return 1; }
+             optimize(size) noinline cold void g() {}
+             fast_ram u8 x;
+             interrupt(vblank) optimize ( speed ) void h() {}",
+        );
+        let attrs: Vec<Vec<String>> = module
+            .items
+            .iter()
+            .map(|i| {
+                i.attrs
+                    .iter()
+                    .map(|a| match &a.kind {
+                        AttrKind::Optimize(goal) => format!("optimize({})", goal.name),
+                        k => k.keyword().to_string(),
+                    })
+                    .collect()
+            })
+            .collect();
+        assert_eq!(
+            attrs,
+            [
+                vec!["inline", "hot"],
+                vec!["optimize(size)", "noinline", "cold"],
+                vec!["fast_ram"],
+                vec!["optimize(speed)"],
+            ]
+        );
+        assert!(module.items[0].public);
+        assert_eq!(module.items[1].attrs[0].span, 52..66);
+        let ItemKind::Fn(h) = &module.items[3].kind else {
+            panic!()
+        };
+        assert_eq!(h.interrupt.as_ref().unwrap().name, "vblank");
+        assert_eq!(
+            first_error("optimize size void f() {}").message,
+            "expected `(`, found `size`"
+        );
+        assert_eq!(
+            first_error("optimize() void f() {}").message,
+            "expected `size` or `speed`, found `)`"
+        );
     }
 
     #[test]

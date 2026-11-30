@@ -3,7 +3,7 @@
 
 use std::fmt;
 
-pub use crate::ast::Interrupt;
+pub use crate::ast::{FnHints, Goal, Heat, Inline, Interrupt};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Width {
@@ -274,6 +274,7 @@ pub struct Function {
     pub blocks: Vec<Block>,
     /// The interrupt this function handles. Handlers run with interrupts off.
     pub interrupt: Option<Interrupt>,
+    pub hints: FnHints,
 }
 
 impl Addr {
@@ -561,6 +562,8 @@ pub struct Global {
     pub readonly: bool,
     /// `oam_dma` copies from it, so it starts at a multiple of 256.
     pub dma_source: bool,
+    /// `fast_ram`: it lives in high RAM.
+    pub fast: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

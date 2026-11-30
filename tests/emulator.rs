@@ -716,6 +716,47 @@ fn interrupts_preserve_registers_and_scratch() {
     }
 }
 
+/// `fast_ram` globals live in high RAM with their initial values, also when a handler uses them.
+#[test]
+fn fast_ram_globals() {
+    let module = compile(&format!(
+        "{INTS}
+        fast_ram u8 frames;
+        fast_ram u16 total = 1000;
+        fast_ram u8 steps[4] = {{1, 20, 3, 40}};
+        u8 plain = 5;
+        interrupt(vblank) void on_vblank() {{ frames++; total += steps[frames & 3]; }}
+        u16 main() {{
+            for (u8 i = 0; i < 4; i++) {{ total += steps[i]; steps[i] += i; }}
+            IF = {{}};
+            IE = {{ .vblank = true }};
+            enable_interrupts();
+            while (frames < 3) {{ halt(); }}
+            disable_interrupts();
+            plain += frames;
+            return total;
+        }}"
+    ));
+    let dump = check_module(&module);
+    assert_eq!(dump.result, 1000 + 64 + (21 + 5 + 43));
+    for opt in OptLevel::ALL {
+        let rom = codegen::compile(
+            &module,
+            &Options {
+                opt,
+                ..Options::default()
+            },
+        )
+        .unwrap();
+        let at = |name: &str| rom.globals[module.global_named(name).unwrap().0];
+        assert_eq!(
+            [at("frames"), at("total"), at("steps")],
+            [0xFF9C, 0xFF9D, 0xFF9F]
+        );
+        assert!((0xC000..0xE000).contains(&at("plain")));
+    }
+}
+
 const OBJS: &str = "struct Obj { u8 y; u8 x; u8 tile; u8 flags; }
     Obj shadow[40];
     void fill_shadow(u8 seed) {
@@ -1478,9 +1519,18 @@ fn random_programs_optimize_like_unoptimized() {
                     .verify()
                     .unwrap_or_else(|e| panic!("{level:?}: {e}\n{optimized}"));
                 let after = interpret(&optimized);
-                assert_eq!(before.0, after.0, "{level:?}: result\n{module}\n{optimized}");
-                assert_eq!(before.1, after.1, "{level:?}: globals\n{module}\n{optimized}");
-                assert_eq!(before.2, after.2, "{level:?}: hardware\n{module}\n{optimized}");
+                assert_eq!(
+                    before.0, after.0,
+                    "{level:?}: result\n{module}\n{optimized}"
+                );
+                assert_eq!(
+                    before.1, after.1,
+                    "{level:?}: globals\n{module}\n{optimized}"
+                );
+                assert_eq!(
+                    before.2, after.2,
+                    "{level:?}: hardware\n{module}\n{optimized}"
+                );
             }
         });
         assert!(result.is_ok(), "seed {seed}:\n{src}");

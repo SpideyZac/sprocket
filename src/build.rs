@@ -41,6 +41,7 @@ pub fn build(files: &[SourceFile], program: &Program) -> Module {
             addr: g.addr,
             readonly: g.is_const,
             dma_source: g.dma_source,
+            fast: g.fast,
         });
     }
     let fns = decls
@@ -139,6 +140,7 @@ impl Builder<'_> {
             addr: None,
             readonly: true,
             dma_source: false,
+            fast: false,
         });
         self.rom.insert(data, g);
         g
@@ -285,6 +287,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
             slots: self.slots,
             blocks,
             interrupt: info.interrupt,
+            hints: info.hints,
         }
     }
 

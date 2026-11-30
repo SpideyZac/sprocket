@@ -12,6 +12,8 @@ pub enum NodeKind {
     Fn,
     /// `interrupt(kind)` before a function.
     Interrupt,
+    /// An optimization attribute before an item, such as `inline` or `optimize(size)`.
+    Attr,
     ParamList,
     Param,
     Struct,
