@@ -253,6 +253,38 @@ void main() { load_level(); move_objects(); show_menu(); frames = clamp8(frames)
   <li><code>cycles(n)</code> and <code>bytes(n)</code> are budgets: the most machine cycles a call of the function (or, for an interrupt handler, the whole interrupt) may take, and the most bytes of ROM its code may take. They hold at every level; the compiler checks them against the code it produced (see <a href="tools.html#budgets">Budgets</a>). Elsewhere, <code>cycles</code> and <code>bytes</code> are ordinary names.</li>
 </ul>
 
+<h2>Saves</h2>
+<pre><code class="program">sram u16 best;
+sram u8 unlocked[8];
+u16 score;
+
+void main() {
+    if (score &gt; best) {
+        best = score;
+        save();
+    }
+}</code></pre>
+<ul>
+  <li><code>sram</code> globals are kept on the cartridge when the power is off. They live in work RAM like other globals; at startup they take the values last saved, or their initial values when there is no save. <code>save()</code> writes them all to battery-backed cartridge RAM.</li>
+  <li>A save keeps two copies, each with a checksum and a hash of the <code>sram</code> globals' names and sizes. <code>save()</code> overwrites the older copy, so a power cut while saving leaves the other one whole, and a save from a program with other <code>sram</code> globals is not read.</li>
+  <li>Only integer and fixed-point data (and arrays, structs, and <code>bits</code> of them) can be <code>sram</code>, at most 4088 bytes together: anything read back after the power was off must be a valid value whatever its bits. <code>sram</code> globals cannot be <code>const</code>, <code>at</code>, or <code>fast_ram</code>.</li>
+  <li><code>save()</code> takes thousands of cycles, so it cannot run in an interrupt handler. Globals placed <code>at</code> cartridge RAM (from <code>0xA000</code>) must stay clear of the two copies, at <code>0xA000</code> and <code>0xB000</code>.</li>
+</ul>
+
+<h2>Banks</h2>
+<pre><code class="program">bank(2) const u8 LEVEL[4] = {1, 2, 3, 4};
+bank(2) u8 level_at(u8 i) { return LEVEL[i]; }
+u8 first;
+
+void main() { first = level_at(1); }</code></pre>
+<ul>
+  <li>The CPU sees 32 KiB of ROM: bank 0 always, and one other 16 KiB bank at a time. A program that fits in 32 KiB needs no banks. A bigger one is spread over banks, with the smallest memory bank controller that holds it; calls between banks go through short trampolines in bank 0 that map the callee's bank and map the caller's back.</li>
+  <li>The compiler follows where the addresses of constant data go, slices included, so code only reads data in bank 0 or in the bank mapped while it runs. A table read from one bank goes there; one read from several banks, or by an interrupt handler, goes in bank 0. A function in bank 0 that is handed a slice of a table (a copy routine, say) is called with the table's bank mapped, so one function can pass data from many banks to it.</li>
+  <li>Interrupt handlers, and everything they call, stay in bank 0.</li>
+  <li><code>bank(n)</code> puts a function or a <code>const</code> global in bank <code>n</code> (0 to 511). The compiler says so when code would read such data with another bank mapped. A function with <code>bank(n)</code> is not copied into callers in other banks.</li>
+  <li>One function sees at most bank 0 and one other bank, about 32 KiB, so read big tables from separate functions.</li>
+</ul>
+
 <h2>Modules</h2>
 <pre><code>// player.spk
 public struct Player { u8 x; u8 y; }

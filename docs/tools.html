@@ -24,7 +24,8 @@
 <table>
   <tr><th>Command</th><th>What it does</th></tr>
   <tr><td><code>sprk check file.spk</code></td><td>Type-checks a program and its imports, with no code generation.</td></tr>
-  <tr><td><code>sprk build file.spk [-o out.gb] [-O<i>level</i>] [--report]</code></td><td>Compiles to a 32 KiB ROM, by default next to the source as <code>file.gb</code>, with a symbol file (<code>file.sym</code>) beside it that BGB, SameBoy, mGBA, and Emulicious read. <code>--report</code> prints what the optimizer did and, where it held back, why.</td></tr>
+  <tr><td><code>sprk build file.spk [-o out.gb] [-O<i>level</i>] [--report]</code></td><td>Compiles to a ROM, by default next to the source as <code>file.gb</code>, with a symbol file (<code>file.sym</code>) beside it that BGB, SameBoy, mGBA, and Emulicious read. <code>--report</code> prints what the optimizer did and, where it held back, why.</td></tr>
+  <tr><td><code>sprk pack file.spk | dir [-o out.gb] [-O<i>level</i>] [--verify] [--label out.svg]</code></td><td>Builds the ROM for a cartridge, at <code>-O2</code> unless the manifest or a flag says otherwise, and prints the cartridge, warnings for nearly full banks, and an info card with the checksums and a build hash. <code>--verify</code> reads the file back, checks its header and both checksums, and runs it ten seconds in the emulator, which must not lock up or trap. <code>--label</code> draws a 44 by 37 mm label. A directory's manifest names the root file.</td></tr>
   <tr><td><code>sprk size file.spk [-O<i>level</i>]</code></td><td>Shows where the ROM and RAM go: totals, then each module, function, and global, then each function's budgets.</td></tr>
   <tr><td><code>sprk disasm file.spk [-O<i>level</i>]</code></td><td>Prints the compiled code as assembly, each run of instructions under the source line it comes from.</td></tr>
   <tr><td><code>sprk fmt [--check] file.spk | dir ...</code></td><td>Formats source files in place: spacing, indentation, blank lines, and where braces and <code>else</code> go. Line breaks and comments stay as written. <code>--check</code> only lists the files that are not formatted, and fails if there are any.</td></tr>
@@ -35,6 +36,20 @@
   <tr><td><code>sprk run file.spk [-O<i>level</i>]</code></td><td>Compiles and plays the program in the built-in emulator.</td></tr>
   <tr><td><code>sprk run game.gb</code></td><td>Plays any DMG ROM that uses no memory bank controller, MBC1, MBC3 (without the clock), or MBC5.</td></tr>
 </table>
+
+<p><code>build</code>, <code>pack</code>, and <code>run</code> take <code>--mbc=none|mbc1|mbc3|mbc5</code> to choose the memory bank controller. The same source and <code>sprk</code> always build the same ROM.</p>
+
+<h2>Cartridges</h2>
+<p>A ROM that fits in 32 KiB with no cartridge RAM has no controller. Otherwise the smallest cartridge that holds it gets MBC1 (up to 512 KiB of ROM and 32 KiB of RAM), or MBC5 past that (up to 8 MiB); MBC3 (without the clock) only when asked for. <code>sram</code> globals give the cartridge 8 KiB of battery-backed RAM; globals placed in cartridge RAM give it RAM, kept on while the program runs. <code>sprk run</code> keeps a battery's RAM in <code>file.sav</code> beside the program.</p>
+<p>A manifest, <code>sprocket.toml</code> beside the root file, describes the cartridge for every command that builds:</p>
+<pre><code>main = "game.spk"   # the root file, for `sprk pack dir`
+title = "My Game"   # the header title: at most 15 characters (else the file's name)
+mbc = "mbc5"        # the controller; else the smallest that fits
+battery = true      # battery-backed RAM even without sram globals
+japan = false       # the destination code
+version = 1         # the mask ROM version
+opt = "-O2"         # the level sprk pack builds at
+label = "art.png"   # the picture on the label</code></pre>
 
 <h2>Optimization levels</h2>
 <ul>
