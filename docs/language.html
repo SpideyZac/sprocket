@@ -250,6 +250,7 @@ void main() { load_level(); move_objects(); show_menu(); frames = clamp8(frames)
   <li>Attributes go before a function or global, in any order, after <code>public</code>.</li>
   <li><code>fast_ram</code> places a global in high RAM, where reading and writing it is faster and smaller. It works at every optimization level. High RAM has 99 bytes for variables; <code>const</code> and <code>at</code> globals cannot be <code>fast_ram</code>, and <code>oam_dma</code> cannot copy from one.</li>
   <li><code>inline</code> and <code>noinline</code> make the optimizer always or never copy a function into its callers. <code>hot</code> and <code>cold</code> say a function runs often or rarely, and <code>optimize(speed)</code> or <code>optimize(size)</code> overrides the optimization goal for one function. These guide <code>-O2</code>, <code>-Os</code>, <code>-Oz</code>, and <code>-Ocycles</code>; lower levels ignore them.</li>
+  <li><code>cycles(n)</code> and <code>bytes(n)</code> are budgets: the most machine cycles a call of the function (or, for an interrupt handler, the whole interrupt) may take, and the most bytes of ROM its code may take. They hold at every level; the compiler checks them against the code it produced (see <a href="tools.html#budgets">Budgets</a>). Elsewhere, <code>cycles</code> and <code>bytes</code> are ordinary names.</li>
 </ul>
 
 <h2>Modules</h2>

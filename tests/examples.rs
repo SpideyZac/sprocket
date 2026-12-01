@@ -141,7 +141,13 @@ fn site_programs_compile() {
                     opt,
                     ..Options::default()
                 };
-                codegen::compile(&module, &options).unwrap_or_else(|e| panic!("{src}\n{e}"));
+                let rom =
+                    codegen::compile(&module, &options).unwrap_or_else(|e| panic!("{src}\n{e}"));
+                let over: Vec<_> = sprk::budget::check(&module, &files, &rom)
+                    .into_iter()
+                    .map(|(_, d)| d.message)
+                    .collect();
+                assert!(over.is_empty(), "{src}\n{opt:?}: {over:#?}");
             }
             count += 1;
         }

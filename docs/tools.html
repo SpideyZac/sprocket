@@ -24,8 +24,13 @@
 <table>
   <tr><th>Command</th><th>What it does</th></tr>
   <tr><td><code>sprk check file.spk</code></td><td>Type-checks a program and its imports, with no code generation.</td></tr>
-  <tr><td><code>sprk build file.spk [-o out.gb] [-O<i>level</i>] [--report]</code></td><td>Compiles to a 32 KiB ROM, by default next to the source as <code>file.gb</code>. <code>--report</code> prints what the optimizer did and, where it held back, why.</td></tr>
-  <tr><td><code>sprk size file.spk [-O<i>level</i>]</code></td><td>Shows where the ROM and RAM go: totals, then each module, function, and global.</td></tr>
+  <tr><td><code>sprk build file.spk [-o out.gb] [-O<i>level</i>] [--report]</code></td><td>Compiles to a 32 KiB ROM, by default next to the source as <code>file.gb</code>, with a symbol file (<code>file.sym</code>) beside it that BGB, SameBoy, mGBA, and Emulicious read. <code>--report</code> prints what the optimizer did and, where it held back, why.</td></tr>
+  <tr><td><code>sprk size file.spk [-O<i>level</i>]</code></td><td>Shows where the ROM and RAM go: totals, then each module, function, and global, then each function's budgets.</td></tr>
+  <tr><td><code>sprk disasm file.spk [-O<i>level</i>]</code></td><td>Prints the compiled code as assembly, each run of instructions under the source line it comes from.</td></tr>
+  <tr><td><code>sprk fmt [--check] file.spk | dir ...</code></td><td>Formats source files in place: spacing, indentation, blank lines, and where braces and <code>else</code> go. Line breaks and comments stay as written. <code>--check</code> only lists the files that are not formatted, and fails if there are any.</td></tr>
+  <tr><td><code>sprk profile file.spk [-O<i>level</i>] [--frames N]</code></td><td>Plays the program and then reports where its cycles went (see <a href="#profiling">Profiling</a>). With <code>--frames N</code> it runs N frames with no window.</td></tr>
+  <tr><td><code>sprk debug file.spk [-O<i>level</i>] [--headless]</code></td><td>Debugs the program at a prompt, with the game in a window (see <a href="#debugging">Debugging</a>).</td></tr>
+  <tr><td><code>sprk lsp</code>, <code>sprk dap</code></td><td>The language server and the debug adapter, for editors (see <a href="#editors">Editors</a>).</td></tr>
   <tr><td><code>sprk bench [dir] [--check | --save]</code></td><td>Runs the benchmark programs in <code>bench/</code> at every level in the built-in emulator and shows ROM, RAM, and cycles against <code>bench/baseline.json</code>. <code>--check</code> fails if any grew; <code>--save</code> records the new numbers.</td></tr>
   <tr><td><code>sprk run file.spk [-O<i>level</i>]</code></td><td>Compiles and plays the program in the built-in emulator.</td></tr>
   <tr><td><code>sprk run game.gb</code></td><td>Plays any DMG ROM that uses no memory bank controller, MBC1, or MBC5.</td></tr>
@@ -52,9 +57,11 @@
   <tr><td>Z</td><td>B</td></tr>
   <tr><td>Enter</td><td>Start</td></tr>
   <tr><td>Backspace or right Shift</td><td>Select</td></tr>
+  <tr><td>Tab</td><td>Open or close the inspector</td></tr>
   <tr><td>Esc</td><td>Quit</td></tr>
 </table>
 <p>Battery-backed cartridge RAM is loaded from and saved to a <code>.sav</code> file next to the program.</p>
+<p>The inspector is a second window that follows the machine frame by frame, in <code>run</code>, <code>profile</code>, and <code>debug</code>. Keys 1 to 5 in it pick a view: the 384 tiles in VRAM (raw colors), background map <code>9800</code>, background map <code>9C00</code> (each through <code>BGP</code>, with the screen's view outlined in red on the map the background uses), the 40 sprites in OAM with their positions, tiles, and flags, and the CPU's and hardware's registers with each palette's shades.</p>
 <h3>Accuracy</h3>
 <p>The emulator models the SM83 CPU cycle by cycle (every memory access lands on the cycle the hardware makes it), the timer with its divider quirks, interrupts including the <code>halt</code> bug, the picture processor's modes, <code>STAT</code> interrupts and blocked VRAM and OAM access, OAM DMA, the joypad, the serial port, and the sound unit with its DMG quirks. It passes:</p>
 <ul>
@@ -62,6 +69,50 @@
   <li>Blargg's <code>dmg_sound</code> (all 12 tests)</li>
   <li><code>dmg-acid2</code>, pixel for pixel</li>
 </ul>
+
+<h2 id="budgets">Budgets</h2>
+<p>A function can carry budgets: <code>cycles(n)</code>, the most machine cycles (four clock ticks each) one call may take, and <code>bytes(n)</code>, the most ROM its code may take. For an interrupt handler, <code>cycles(n)</code> covers the whole interrupt: the dispatch, saving and restoring registers, and the handler. Vertical blanking lasts 1,140 machine cycles.</p>
+<pre><code class="program">import "std/gb.spk";
+
+u8 frames;
+
+// The vblank handler must fit in vertical blanking, and stay small.
+cycles(1140) bytes(64)
+interrupt(vblank) void tick() {
+    frames++;
+}
+
+void main() {
+    IE = { .vblank = true };
+    enable_interrupts();
+    while (frames &lt; 60) {
+        halt();
+    }
+}</code></pre>
+<p>Budgets are checked against the compiled code, at the level it is built at, by <code>build</code>, <code>run</code>, <code>size</code>, <code>disasm</code>, <code>profile</code>, <code>debug</code>, and the editor:</p>
+<ul>
+  <li>Code bigger than <code>bytes(n)</code> is an error, and so is code whose fastest path from entry to return is slower than <code>cycles(n)</code>.</li>
+  <li>Code whose slowest path may be slower than <code>cycles(n)</code> gets a warning, and so does code with no telling how slow it can be: a loop with no bound the compiler can see, or a <code>halt</code>, which waits as long as the next interrupt takes. A loop has a bound when a counter steps by a constant each time round and is compared with something the loop leaves alone, as in <code>for (u8 i = 0; i &lt; n; i++)</code>; array bounds checks count too.</li>
+</ul>
+<p>Whole programs can have limits as well: <code>--max-rom=N</code>, <code>--max-ram=N</code> (work RAM: globals, frames, and the stack), and <code>--max-hram=N</code>, in bytes, fail the build when it uses more.</p>
+
+<h2 id="profiling">Profiling</h2>
+<p><code>sprk profile</code> plays the program in the window, showing in its title how busy the CPU was each second, and when the window closes prints where the machine cycles went: how busy each frame was (on average and at worst, out of 17,556), the cycles of each function and runtime routine, each interrupt handler's runs (average and longest, from dispatch to <code>reti</code>), and the hottest source lines. Cycles spent halted, waiting for an interrupt, count apart.</p>
+
+<h2 id="debugging">Debugging</h2>
+<p><code>sprk debug</code> builds the program, opens the game's window, and stops before it starts, taking commands on the terminal. <code>--headless</code> leaves out the window, so commands can come from a script; there each command runs to its end, or pauses after a minute of game time.</p>
+<table>
+  <tr><th>Command</th><th>What it does</th></tr>
+  <tr><td><code>break file.spk:12</code>, <code>break 12</code>, <code>break name</code></td><td>Stops at a line (or the next line with code), or where a function starts. <code>delete n</code> removes one, <code>delete</code> all; <code>breakpoints</code> lists them.</td></tr>
+  <tr><td><code>continue</code>, <code>step</code>, <code>next</code>, <code>finish</code></td><td>Runs on; runs to the next statement, into calls or over them; runs until the current function returns. <code>pause</code> stops a running program.</td></tr>
+  <tr><td><code>print expr</code>, <code>display expr</code></td><td>Shows a value; <code>display</code> shows it again at every stop. Expressions are names, fields (<code>.</code> reaches through pointers), indexes, <code>.len</code>, <code>*p</code>, and integer arithmetic.</td></tr>
+  <tr><td><code>backtrace</code>, <code>frame n</code>, <code>locals</code>, <code>registers</code>, <code>where</code></td><td>The call stack, picking a frame to look in, its variables, the CPU's and hardware's registers, and where the program is.</td></tr>
+</table>
+<p>The debugger stops on its own when an array index is out of bounds, showing the statement. Optimized code keeps lines, functions, and globals, but its locals live in CPU registers and shared memory, so variables show only at <code>-O0</code>.</p>
+
+<h2 id="editors">Editors</h2>
+<p><code>sprk lsp</code> is a language server: errors and budget warnings as you type, go to definition, find references, rename, completion (fields after a dot as well), hovers with types and, for functions, their bytes and cycles, hovers on a line with what it compiles to, inlay hints with parameter names and function costs, and formatting. <code>sprk dap</code> is a debug adapter with breakpoints, stepping, the call stack, variables, and watches, with the game in a window. Any editor that speaks the Language Server Protocol and the Debug Adapter Protocol can run them.</p>
+<p>For VS Code, the extension in <code>editors/vscode</code> sets both up: run <code>npm ci</code> in that folder, then use <b>Developer: Install Extension from Location</b> on it. Its settings are <code>sprocket.path</code> (the <code>sprk</code> command) and <code>sprocket.optimization</code> (the level costs and budgets in the editor assume). A launch configuration of type <code>sprk</code> takes <code>program</code>, <code>optimization</code>, <code>stopOnEntry</code>, and <code>noWindow</code>.</p>
 
 <h2>Hardware tips</h2>
 <ul>
