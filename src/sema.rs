@@ -1053,9 +1053,7 @@ impl<'a> Checker<'a> {
             exprs: std::mem::take(&mut self.exprs),
             index: {
                 let mut index = std::mem::take(&mut self.index);
-                index
-                    .refs
-                    .sort_by(|a, b| (a.0, a.1.start, a.1.end).cmp(&(b.0, b.1.start, b.1.end)));
+                index.refs.sort_by_key(|r| (r.0, r.1.start, r.1.end, r.2));
                 index.refs.dedup();
                 index
             },
