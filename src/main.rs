@@ -1,4 +1,5 @@
 mod audio;
+mod dap;
 mod repl;
 mod window;
 
@@ -17,6 +18,7 @@ const USAGE: &str = "usage: sprk check <file.spk>
        sprk disasm <file.spk> [-O<level>]
        sprk profile <file.spk> [-O<level>] [--frames <n>]
        sprk debug <file.spk> [-O<level>] [--headless]
+       sprk dap  (the debugger for editors, over the Debug Adapter Protocol)
        sprk bench [dir] [--check | --save]
        sprk fmt [--check] <file.spk | dir>...
 levels: -O0 (default), -O1, -O2, -Os, -Oz, -Ocycles
@@ -37,6 +39,10 @@ fn main() -> ExitCode {
         [cmd, path, rest @ ..] if cmd == "debug" => debug(path, rest),
         [cmd, rest @ ..] if cmd == "bench" => bench(rest),
         [cmd, rest @ ..] if cmd == "fmt" => fmt(rest),
+        [cmd] if cmd == "dap" => {
+            dap::serve();
+            ExitCode::SUCCESS
+        }
         _ => usage(),
     }
 }
