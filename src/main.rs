@@ -14,6 +14,7 @@ use sprk::load::SourceFile;
 
 const USAGE: &str = "usage: sprk check <file.spk>
        sprk build <file.spk> [-o <out.gb>] [-O<level>] [--report] [--test-dump]
+       sprk pack <file.spk | dir> [-o <out.gb>] [-O<level>] [--verify] [--label <out.svg>]
        sprk run <file.spk | file.gb> [-O<level>]
        sprk size <file.spk> [-O<level>]
        sprk disasm <file.spk> [-O<level>]
@@ -23,8 +24,10 @@ const USAGE: &str = "usage: sprk check <file.spk>
        sprk lsp  (the language server for editors)
        sprk bench [dir] [--check | --save]
        sprk fmt [--check] <file.spk | dir>...
-levels: -O0 (default), -O1, -O2, -Os, -Oz, -Ocycles
-limits (build, run, size, disasm): --max-rom=N, --max-ram=N, --max-hram=N bytes";
+levels: -O0 (default), -O1, -O2, -Os, -Oz, -Ocycles; pack builds at -O2 unless told
+limits (build, pack, run, size, disasm): --max-rom=N, --max-ram=N, --max-hram=N bytes
+controller (build, pack, run): --mbc=none|mbc1|mbc3|mbc5, else the smallest that fits
+a sprocket.toml beside the root file describes the cartridge; see the documentation";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -34,6 +37,7 @@ fn main() -> ExitCode {
             None => ExitCode::FAILURE,
         },
         [cmd, path, rest @ ..] if cmd == "build" => build(path, rest),
+        [cmd, path, rest @ ..] if cmd == "pack" => pack(path, rest),
         [cmd, path, rest @ ..] if cmd == "run" => run(path, rest),
         [cmd, path, rest @ ..] if cmd == "size" => size(path, rest),
         [cmd, path, rest @ ..] if cmd == "disasm" => disasm(path, rest),
@@ -97,9 +101,18 @@ struct Built {
 }
 
 fn compile(path: &str, opts: &Options, limits: &Limits) -> Option<Built> {
+    let root = Path::new(path);
+    let mut opts = opts.clone();
+    match sprk::manifest::beside(root, |p| std::fs::read(p)) {
+        Ok(m) => m.apply(root, &mut opts),
+        Err(msg) => {
+            eprintln!("error: {msg}");
+            return None;
+        }
+    }
     let (files, program) = check(path)?;
     let module = sprk::build::build(&files, &program);
-    let rom = match sprk::codegen::compile(&module, opts) {
+    let rom = match sprk::codegen::compile(&module, &opts) {
         Ok(rom) => rom,
         Err(msg) => {
             eprintln!("error: {msg}");
@@ -127,10 +140,14 @@ fn compile(path: &str, opts: &Options, limits: &Limits) -> Option<Built> {
     })
 }
 
-/// Reads an optimization level or a `--max-*` limit.
+/// Reads an optimization level, a `--max-*` limit, or `--mbc=`.
 fn opt_flag(arg: &str, opts: &mut Options, limits: &mut Limits) -> bool {
     if let Some(ok) = limits.flag(arg) {
         return ok;
+    }
+    if let Some(name) = arg.strip_prefix("--mbc=") {
+        opts.mbc = sprk::cartridge::Mbc::from_name(name);
+        return opts.mbc.is_some();
     }
     match OptLevel::from_flag(arg) {
         Some(level) => opts.opt = level,
@@ -178,6 +195,137 @@ fn build(path: &str, rest: &[String]) -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// Builds a ROM to put on a cartridge, at the manifest's level (or `-O2`), and describes it:
+/// the cartridge, the use of each bank, and the info card. `--verify` reads the file back and
+/// checks it; `--label` draws a label for the cartridge. `path` is the root file, or a directory
+/// whose manifest names it.
+fn pack(path: &str, rest: &[String]) -> ExitCode {
+    let dir = Path::new(path);
+    let manifest = if dir.is_dir() {
+        sprk::manifest::beside(&dir.join("x.spk"), |p| std::fs::read(p))
+    } else {
+        sprk::manifest::beside(dir, |p| std::fs::read(p))
+    };
+    let manifest = match manifest {
+        Ok(m) => m,
+        Err(msg) => {
+            eprintln!("error: {msg}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let root = if dir.is_dir() {
+        match &manifest.main {
+            Some(main) => dir.join(main),
+            None => {
+                eprintln!(
+                    "error: {} names no `main` file",
+                    dir.join(sprk::manifest::FILE).display()
+                );
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        dir.to_path_buf()
+    };
+    let mut out = root.with_extension("gb");
+    let mut opts = Options {
+        opt: manifest.opt.unwrap_or(OptLevel::O2),
+        ..Options::default()
+    };
+    let mut limits = Limits::default();
+    let mut verify = false;
+    let mut label = None;
+    let mut i = 0;
+    while i < rest.len() {
+        match rest[i].as_str() {
+            "-o" if i + 1 < rest.len() => {
+                out = PathBuf::from(&rest[i + 1]);
+                i += 1;
+            }
+            "--label" if i + 1 < rest.len() => {
+                label = Some(PathBuf::from(&rest[i + 1]));
+                i += 1;
+            }
+            "--verify" => verify = true,
+            arg if opt_flag(arg, &mut opts, &mut limits) => {}
+            _ => return usage(),
+        }
+        i += 1;
+    }
+    let root_str = root.to_string_lossy().into_owned();
+    let Some(Built { rom, .. }) = compile(&root_str, &opts, &limits) else {
+        return ExitCode::FAILURE;
+    };
+    let written = std::fs::write(&out, &rom.bytes)
+        .and_then(|()| std::fs::write(out.with_extension("sym"), symbols(&rom.debug)));
+    if let Err(err) = written {
+        eprintln!("error: cannot write {}: {err}", out.display());
+        return ExitCode::FAILURE;
+    }
+    let info = match sprk::cartridge::verify(&rom.bytes) {
+        Ok(info) => info,
+        Err(errors) => {
+            for e in errors {
+                eprintln!("error: {e}");
+            }
+            return ExitCode::FAILURE;
+        }
+    };
+    println!("{}: {}", out.display(), sprk::pack::describe(&info));
+    for w in sprk::pack::warnings(&rom) {
+        eprintln!("warning: {w}");
+    }
+    print!("{}", sprk::pack::card(&rom, &info));
+    if verify {
+        let trap = rom
+            .debug
+            .symbols
+            .iter()
+            .find(|s| s.1 == "trap")
+            .map(|s| s.0);
+        let check = std::fs::read(&out)
+            .map_err(|e| vec![format!("cannot read {}: {e}", out.display())])
+            .and_then(|bytes| sprk::pack::verify(&bytes, trap));
+        match check {
+            Ok(_) => println!("verified: the header, both checksums, and a run in the emulator"),
+            Err(errors) => {
+                for e in errors {
+                    eprintln!("error: {e}");
+                }
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+    if let Some(path) = label {
+        let art = match &manifest.label {
+            Some(file) => {
+                let at = root.parent().unwrap_or(Path::new("")).join(file);
+                match std::fs::read(&at) {
+                    Ok(bytes) => Some(bytes),
+                    Err(err) => {
+                        eprintln!("error: cannot read {}: {err}", at.display());
+                        return ExitCode::FAILURE;
+                    }
+                }
+            }
+            None => None,
+        };
+        let svg = match sprk::pack::label(&info, sprk::pack::hash(&rom.bytes), art.as_deref()) {
+            Ok(svg) => svg,
+            Err(err) => {
+                eprintln!("error: the label picture: {err}");
+                return ExitCode::FAILURE;
+            }
+        };
+        if let Err(err) = std::fs::write(&path, svg) {
+            eprintln!("error: cannot write {}: {err}", path.display());
+            return ExitCode::FAILURE;
+        }
+        println!("label: {}", path.display());
+    }
+    ExitCode::SUCCESS
 }
 
 /// Prints where a program's ROM and RAM go.

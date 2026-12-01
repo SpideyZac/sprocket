@@ -228,10 +228,12 @@ fn launch(
         return Err(format!("the program has errors:\n{text}"));
     };
     let module = sprk::build::build(&files, &program_info);
-    let opts = Options {
+    let mut opts = Options {
         opt,
         ..Options::default()
     };
+    let root = Path::new(program);
+    sprk::manifest::beside(root, |p| std::fs::read(p))?.apply(root, &mut opts);
     let rom = sprk::codegen::compile(&module, &opts)?;
     for (file, d) in sprk::budget::check(&module, &files, &rom) {
         let f = &files[file];

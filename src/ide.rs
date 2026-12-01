@@ -64,10 +64,10 @@ impl Analysis {
     /// it can.
     pub fn new(
         root: &Path,
-        read: impl FnMut(&Path) -> std::io::Result<Vec<u8>>,
+        mut read: impl FnMut(&Path) -> std::io::Result<Vec<u8>>,
         opt: OptLevel,
     ) -> std::io::Result<Analysis> {
-        let (files, mut diags) = crate::load::load(root, read)?;
+        let (files, mut diags) = crate::load::load(root, &mut read)?;
         let lines = files.iter().map(|f| Lines::new(&f.src)).collect();
         let mut a = Analysis {
             files,
@@ -86,11 +86,14 @@ impl Analysis {
         let has_main = program.fns.iter().any(|f| f.name == "main" && f.file == 0);
         if diags.iter().all(|(_, d)| d.warning) && has_main {
             let module = crate::build::build(&a.files, &program);
-            let opts = Options {
+            let mut opts = Options {
                 opt,
                 ..Options::default()
             };
-            match codegen::compile(&module, &opts) {
+            let compiled = crate::manifest::beside(root, &mut read)
+                .map(|m| m.apply(root, &mut opts))
+                .and_then(|()| codegen::compile(&module, &opts));
+            match compiled {
                 Ok(rom) => {
                     diags.extend(crate::budget::check(&module, &a.files, &rom));
                     a.rom = Some(rom);

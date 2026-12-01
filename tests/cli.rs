@@ -53,6 +53,84 @@ fn build_reports_and_size_prints() {
 }
 
 #[test]
+fn pack_builds_verifies_and_labels() {
+    let path = program("pack");
+    let dir = path.parent().unwrap();
+    std::fs::write(
+        dir.join("sprocket.toml"),
+        "main = \"game.spk\"\ntitle = \"Bump Bump\"\nbattery = true\nversion = 4\n",
+    )
+    .unwrap();
+    let dir_arg = dir.to_str().unwrap();
+    let label = dir.join("label.svg");
+    let (ok, out, err) = sprk(&[
+        "pack",
+        dir_arg,
+        "--verify",
+        "--label",
+        label.to_str().unwrap(),
+    ]);
+    assert!(ok, "{err}");
+    assert!(
+        out.contains("MBC1+RAM+BATTERY, 32 KiB ROM (2 banks), 8 KiB RAM"),
+        "{out}"
+    );
+    assert!(out.contains("Title      BUMP BUMP\n"), "{out}");
+    assert!(out.contains("Version    4\n"), "{out}");
+    assert!(out.contains("verified: "), "{out}");
+    let rom = std::fs::read(path.with_extension("gb")).unwrap();
+    assert_eq!(&rom[0x134..0x13D], b"BUMP BUMP");
+    assert!(
+        std::fs::read_to_string(&label)
+            .unwrap()
+            .contains(">BUMP BUMP</text>")
+    );
+    // The same source builds the same ROM, in another process too.
+    let again = dir.join("again.gb");
+    let (ok, _, err) = sprk(&[
+        "pack",
+        path.to_str().unwrap(),
+        "-o",
+        again.to_str().unwrap(),
+    ]);
+    assert!(ok, "{err}");
+    assert_eq!(std::fs::read(&again).unwrap(), rom, "reproducible");
+    // `build` reads the manifest too; `--mbc` picks the controller.
+    let built = dir.join("built.gb");
+    let src = path.to_str().unwrap();
+    let (ok, _, err) = sprk(&[
+        "build",
+        src,
+        "-O2",
+        "--mbc=mbc5",
+        "-o",
+        built.to_str().unwrap(),
+    ]);
+    assert!(ok, "{err}");
+    let built = std::fs::read(&built).unwrap();
+    assert_eq!(
+        (built[0x147], &built[0x134..0x13D]),
+        (0x1B, &b"BUMP BUMP"[..])
+    );
+    let (ok, _, err) = sprk(&["build", src, "--mbc=mbc2"]);
+    assert!(
+        !ok && err.contains("controller (build, pack, run)"),
+        "{err}"
+    );
+    std::fs::write(dir.join("sprocket.toml"), "title = 5\n").unwrap();
+    let (ok, _, err) = sprk(&["pack", dir_arg]);
+    assert!(!ok);
+    assert!(
+        err.contains("sprocket.toml:1: `title` takes a string"),
+        "{err}"
+    );
+    std::fs::write(dir.join("sprocket.toml"), "title = \"X\"\n").unwrap();
+    let (ok, _, err) = sprk(&["pack", dir_arg]);
+    assert!(!ok && err.contains("names no `main` file"), "{err}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
 fn fmt_rewrites_and_checks() {
     let dir = std::env::temp_dir().join(format!("sprk-fmt-{}", std::process::id()));
     std::fs::create_dir_all(dir.join("sub")).unwrap();
