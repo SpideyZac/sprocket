@@ -4,14 +4,12 @@
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use minifb::{Key, Scale, ScaleMode, Window, WindowOptions};
+use minifb::{Key, KeyRepeat, Scale, ScaleMode, Window, WindowOptions};
 use sprk::emu::{CLOCK_HZ, FRAME_CYCLES, Gameboy, HEIGHT, WIDTH, button};
+use sprk::inspect::{self, View};
 
-/// Shades 0 (lightest) to 3 as RGB.
-const PALETTE: [u32; 4] = [0xE0F8D0, 0x88C070, 0x346856, 0x081820];
-
-pub const CONTROLS: &str =
-    "controls: arrows = d-pad, X = A, Z = B, Enter = start, Backspace = select, Esc = quit";
+pub const CONTROLS: &str = "controls: arrows = d-pad, X = A, Z = B, Enter = start, \
+    Backspace = select, Tab = inspector (1-5 pick a view), Esc = quit";
 
 const KEYS: [(Key, u8); 9] = [
     (Key::Right, button::RIGHT),
@@ -90,6 +88,7 @@ pub fn run(
     let mut pixels = vec![0u32; WIDTH * HEIGHT];
     let mut next = Instant::now();
     let mut second = Instant::now();
+    let mut inspector: Option<Inspector> = None;
     while window.is_open() && !window.is_key_down(Key::Escape) && !hooks.done() {
         let pressed = KEYS
             .iter()
@@ -109,11 +108,24 @@ pub fn run(
             gb.bus.apu.set_sample_rate(rate);
         }
         for (p, &s) in pixels.iter_mut().zip(gb.screen()) {
-            *p = PALETTE[usize::from(s)];
+            *p = inspect::PALETTE[usize::from(s)];
         }
         window
             .update_with_buffer(&pixels, WIDTH, HEIGHT)
             .map_err(|e| format!("cannot draw: {e}"))?;
+        if window.is_key_pressed(Key::Tab, KeyRepeat::No) {
+            inspector = match inspector {
+                Some(_) => None,
+                None => Some(Inspector::open()?),
+            };
+        }
+        if let Some(ins) = &mut inspector {
+            if ins.window.is_open() {
+                ins.update(gb)?;
+            } else {
+                inspector = None;
+            }
+        }
         next += frame;
         let now = Instant::now();
         if next > now {
@@ -128,4 +140,47 @@ pub fn run(
             .map_err(|e| format!("cannot write {}: {e}", save.display()))?;
     }
     Ok(())
+}
+
+/// The second window: one inspector view at a time.
+struct Inspector {
+    window: Window,
+    view: View,
+}
+
+impl Inspector {
+    fn open() -> Result<Inspector, String> {
+        let mut window = Window::new(
+            "sprk inspector",
+            inspect::SIZE,
+            inspect::SIZE,
+            WindowOptions {
+                resize: true,
+                scale: Scale::X2,
+                scale_mode: ScaleMode::AspectRatioStretch,
+                ..WindowOptions::default()
+            },
+        )
+        .map_err(|e| format!("cannot open the inspector: {e}"))?;
+        window.set_title(&format!("sprk inspector: {}", View::Tiles.name()));
+        Ok(Inspector {
+            window,
+            view: View::Tiles,
+        })
+    }
+
+    fn update(&mut self, gb: &Gameboy) -> Result<(), String> {
+        const NUMBERS: [Key; 5] = [Key::Key1, Key::Key2, Key::Key3, Key::Key4, Key::Key5];
+        for (key, view) in NUMBERS.iter().zip(View::ALL) {
+            if self.window.is_key_pressed(*key, KeyRepeat::No) && self.view != view {
+                self.view = view;
+                self.window
+                    .set_title(&format!("sprk inspector: {}", view.name()));
+            }
+        }
+        let img = inspect::render(gb, self.view);
+        self.window
+            .update_with_buffer(&img.pixels, inspect::SIZE, inspect::SIZE)
+            .map_err(|e| format!("cannot draw the inspector: {e}"))
+    }
 }

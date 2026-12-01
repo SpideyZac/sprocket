@@ -11,6 +11,7 @@ pub mod emu;
 pub mod escape;
 pub mod fmt;
 pub mod inline;
+pub mod inspect;
 pub mod interp;
 pub mod ir;
 pub mod json;
