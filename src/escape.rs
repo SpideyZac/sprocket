@@ -107,10 +107,12 @@ struct Walk<'a, 'd> {
 }
 
 impl Walk<'_, '_> {
-    fn info(&self, e: &Expr) -> &ExprInfo {
-        self.program.exprs[self.file][e.id.0 as usize]
-            .as_ref()
-            .expect("sema checked every evaluated expression")
+    /// What sema found for `e`. Sema evaluates every expression of a program that parsed; in
+    /// one that did not, what it skipped is left alone here.
+    fn info(&self, e: &Expr) -> Option<&ExprInfo> {
+        self.program.exprs[self.file]
+            .get(e.id.0 as usize)
+            .and_then(Option::as_ref)
     }
 
     fn report(&mut self, msg: &str, help: &str, e: &Expr) {
@@ -141,7 +143,10 @@ impl Walk<'_, '_> {
                 op: None,
                 value,
             } => {
-                if !has_ptr(self.program, &self.info(target).ty) {
+                if !self
+                    .info(target)
+                    .is_some_and(|i| has_ptr(self.program, &i.ty))
+                {
                     return;
                 }
                 let level = self.level(value);
@@ -220,33 +225,38 @@ impl Walk<'_, '_> {
     }
 
     fn raise(&mut self, local: usize, level: Level) {
-        let l = &mut self.levels[local];
-        *l = (*l).max(level);
+        if let Some(l) = self.levels.get_mut(local) {
+            *l = (*l).max(level);
+        }
     }
 
     fn target(&self, e: &Expr) -> Target {
         match &e.kind {
-            ExprKind::Name(_) => match self.info(e).res {
+            ExprKind::Name(_) => match self.info(e).and_then(|i| i.res) {
                 Some(Res::Local(i)) => Target::Local(i),
                 _ => Target::Global,
             },
-            ExprKind::Field(base, _) | ExprKind::Index(base, _) => match self.info(base).ty {
-                Ty::Ptr(..) | Ty::Slice(..) => Target::Pointer,
-                _ => self.target(base),
-            },
+            ExprKind::Field(base, _) | ExprKind::Index(base, _) => {
+                match self.info(base).map(|i| &i.ty) {
+                    Some(Ty::Ptr(..) | Ty::Slice(..)) | None => Target::Pointer,
+                    Some(_) => self.target(base),
+                }
+            }
             _ => Target::Pointer,
         }
     }
 
     /// How long the memory any pointer in `e`'s value points to is guaranteed to live.
     fn level(&self, e: &Expr) -> Level {
-        let info = self.info(e);
+        let Some(info) = self.info(e) else {
+            return Level::Global;
+        };
         if info.value.is_some() || !has_ptr(self.program, &info.ty) {
             return Level::Global;
         }
         match &e.kind {
             ExprKind::Name(_) => match info.res {
-                Some(Res::Local(i)) => self.levels[i],
+                Some(Res::Local(i)) => self.levels.get(i).copied().unwrap_or(Level::Global),
                 _ => Level::Global,
             },
             ExprKind::Unary(UnaryOp::AddrOf, x) => self.addr_level(x),
@@ -264,7 +274,9 @@ impl Walk<'_, '_> {
 
     /// The level of an argument: an array passed as a slice is passed by its address.
     fn arg_level(&self, a: &Expr) -> Level {
-        let info = self.info(a);
+        let Some(info) = self.info(a) else {
+            return Level::Global;
+        };
         match (&info.ty, &info.converted) {
             // Constant data lives in ROM for good.
             (Ty::Array(..), Some(Ty::Slice(..))) if info.value.is_some() => Level::Global,
@@ -276,14 +288,17 @@ impl Walk<'_, '_> {
     /// The level of `&e`.
     fn addr_level(&self, e: &Expr) -> Level {
         match &e.kind {
-            ExprKind::Name(_) => match self.info(e).res {
+            ExprKind::Name(_) => match self.info(e).and_then(|i| i.res) {
                 Some(Res::Local(_)) => Level::Local,
                 _ => Level::Global,
             },
-            ExprKind::Field(base, _) | ExprKind::Index(base, _) => match self.info(base).ty {
-                Ty::Ptr(..) | Ty::Slice(..) => self.level(base),
-                _ => self.addr_level(base),
-            },
+            ExprKind::Field(base, _) | ExprKind::Index(base, _) => {
+                match self.info(base).map(|i| &i.ty) {
+                    Some(Ty::Ptr(..) | Ty::Slice(..)) => self.level(base),
+                    Some(_) => self.addr_level(base),
+                    None => Level::Global,
+                }
+            }
             ExprKind::Unary(UnaryOp::Deref, p) => self.level(p),
             _ => Level::Local,
         }
@@ -294,6 +309,24 @@ impl Walk<'_, '_> {
 mod tests {
     use crate::load::load_mem;
     use crate::sema::check;
+
+    /// Sema and this pass take what the parser recovered from broken source without panicking.
+    #[test]
+    fn broken_source_is_survived() {
+        for src in [
+            "u16 main( {
+    u8 a = (u8)1;
+    u8* p = &a;
+    return a;
+}",
+            "u8 g; u8* p = &g; void f(u8* q { p = q; } void main() { u8 x; f(&x); }",
+            "struct S { u8* p; } S s; void main() { u8 x = 1; s.p = &x) ; }",
+        ] {
+            let (files, diags) = load_mem(&[("main.spk", src)]);
+            assert!(!diags.is_empty(), "{src}");
+            let _ = check(&files);
+        }
+    }
 
     fn errors(src: &str) -> Vec<String> {
         let (files, diags) = load_mem(&[("main.spk", src)]);
