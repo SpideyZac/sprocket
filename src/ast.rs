@@ -41,6 +41,9 @@ pub enum AttrKind {
     /// `optimize(name)`; the name is checked by sema.
     Optimize(Ident),
     FastRam,
+    Sram,
+    /// `bank(n)`: the ROM bank for a function or constant. `None` when `n` is not a plain number.
+    Bank(Option<u64>),
     /// `cycles(n)` or `bytes(n)`: the most a function may take. `None` when the limit is not a
     /// plain number.
     Budget(BudgetKind, Option<u64>),
@@ -56,6 +59,8 @@ impl AttrKind {
             AttrKind::Cold => "cold",
             AttrKind::Optimize(_) => "optimize",
             AttrKind::FastRam => "fast_ram",
+            AttrKind::Sram => "sram",
+            AttrKind::Bank(_) => "bank",
             AttrKind::Budget(BudgetKind::Cycles, _) => "cycles",
             AttrKind::Budget(BudgetKind::Bytes, _) => "bytes",
         }

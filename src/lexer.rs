@@ -47,6 +47,7 @@ pub enum TokenKind {
     KwCold,
     KwOptimize,
     KwFastRam,
+    KwSram,
 
     LParen,
     RParen,
@@ -381,7 +382,7 @@ impl Lexer<'_> {
 }
 
 /// Every keyword and its token. `union` and `asm` are reserved for later.
-pub const KEYWORDS: [(&str, TokenKind); 33] = [
+pub const KEYWORDS: [(&str, TokenKind); 34] = [
     ("import", TokenKind::KwImport),
     ("public", TokenKind::KwPublic),
     ("const", TokenKind::KwConst),
@@ -415,6 +416,7 @@ pub const KEYWORDS: [(&str, TokenKind); 33] = [
     ("cold", TokenKind::KwCold),
     ("optimize", TokenKind::KwOptimize),
     ("fast_ram", TokenKind::KwFastRam),
+    ("sram", TokenKind::KwSram),
 ];
 
 fn keyword(text: &str) -> Option<TokenKind> {

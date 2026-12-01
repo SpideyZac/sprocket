@@ -107,6 +107,10 @@ pub struct GlobalInfo {
     pub dma_source: bool,
     /// `fast_ram`: it must live in high RAM.
     pub fast: bool,
+    /// `sram`: battery-backed save data.
+    pub sram: bool,
+    /// The ROM bank from `bank(n)`.
+    pub bank: Option<u16>,
 }
 
 #[derive(Debug)]
@@ -122,6 +126,8 @@ pub struct FnInfo {
     pub hints: FnHints,
     /// Its `cycles` and `bytes` budgets.
     pub budget: Budget,
+    /// The ROM bank from `bank(n)`.
+    pub bank: Option<u16>,
 }
 
 #[derive(Debug, Clone)]
@@ -163,6 +169,8 @@ pub enum Builtin {
     DisableInterrupts,
     /// `oam_dma(&shadow)`: copies 160 bytes from a global to OAM with the DMA unit.
     OamDma,
+    /// Writes the `sram` globals to battery-backed cartridge RAM.
+    Save,
 }
 
 impl Builtin {
@@ -172,6 +180,7 @@ impl Builtin {
             "enable_interrupts" => Builtin::EnableInterrupts,
             "disable_interrupts" => Builtin::DisableInterrupts,
             "oam_dma" => Builtin::OamDma,
+            "save" => Builtin::Save,
             _ => return None,
         })
     }
@@ -182,6 +191,7 @@ impl Builtin {
             Builtin::EnableInterrupts => "enable_interrupts",
             Builtin::DisableInterrupts => "disable_interrupts",
             Builtin::OamDma => "oam_dma",
+            Builtin::Save => "save",
         }
     }
 }
@@ -265,6 +275,9 @@ impl Ty {
 }
 
 /// Address ranges `at` can place globals in. WRAM and HRAM are left to the compiler.
+/// The highest ROM bank a cartridge can have.
+const MAX_BANK: u16 = crate::codegen::MAX_BANK;
+
 const HW_REGIONS: [(i64, i64, &str); 5] = [
     (0x8000, 0x9FFF, "VRAM"),
     (0xA000, 0xBFFF, "cartridge RAM"),
@@ -526,6 +539,11 @@ struct Checker<'a> {
     fn_budgets: Vec<Budget>,
     /// Per global: where it says `fast_ram`, if it does.
     fast_globals: Vec<Option<Span>>,
+    /// Per global: where it says `sram`, if it does.
+    sram_globals: Vec<Option<Span>>,
+    /// Per function and per global: the ROM bank from `bank(n)`.
+    fn_banks: Vec<Option<u16>>,
+    global_banks: Vec<Option<u16>>,
     /// Converted assets by file and call position, so each converts once.
     assets: HashMap<(usize, usize), Val>,
     diags: Vec<FileDiagnostic>,
@@ -570,6 +588,9 @@ impl<'a> Checker<'a> {
             fn_hints: Vec::new(),
             fn_budgets: Vec::new(),
             fast_globals: Vec::new(),
+            sram_globals: Vec::new(),
+            fn_banks: Vec::new(),
+            global_banks: Vec::new(),
             assets: HashMap::new(),
             diags: Vec::new(),
             index: Index::default(),
@@ -683,11 +704,43 @@ impl<'a> Checker<'a> {
         }
     }
 
+    /// Checks that the `sram` globals can be saved: every bit pattern must be a value (a save
+    /// is only as sound as its checksum), and together they must fit in a save.
+    fn check_sram(&mut self) {
+        let mut used = 0u32;
+        for id in 0..self.globals.len() {
+            let Some(span) = self.sram_globals[id].clone() else {
+                continue;
+            };
+            let ty = self.global(id).ty;
+            if ty != Ty::Error && !self.any_bits_valid(&ty, &mut Vec::new()) {
+                let msg = format!("`{}` cannot be `sram`", self.show(&ty));
+                let help = "a save is read back after the power was off, so only integer and \
+                            fixed-point data (and arrays, structs, and `bits` of them) can be saved";
+                let at = self.global_decls[id].ty.span.clone();
+                self.in_file_of(Def::Global(id), |cx| cx.error_help(msg, at, help));
+            }
+            used += self.size_of(&ty, &mut Vec::new());
+            if used > u32::from(crate::codegen::SAVE_MAX) {
+                self.in_file_of(Def::Global(id), |cx| {
+                    let msg = format!(
+                        "the `sram` globals need {used} bytes, but a save holds {}",
+                        crate::codegen::SAVE_MAX
+                    );
+                    cx.error(msg, span);
+                });
+                return;
+            }
+        }
+    }
+
     /// Checks an item's optimization attributes and records what they say.
     fn attrs(&mut self, item: &Item) {
         let mut hints = FnHints::default();
         let mut budget = Budget::default();
         let mut fast = None;
+        let mut sram = None;
+        let mut bank = None;
         let mut seen: Vec<&'static str> = Vec::new();
         for attr in &item.attrs {
             let word = attr.kind.keyword();
@@ -725,6 +778,47 @@ impl<'a> Checker<'a> {
                 (AttrKind::FastRam, _) => {
                     self.error("only global variables can be `fast_ram`", span);
                 }
+                (AttrKind::Sram, ItemKind::Global(g)) => {
+                    if g.is_const {
+                        self.error(
+                            "a `const` global lives in ROM, so it cannot be `sram`",
+                            span,
+                        );
+                    } else if g.at.is_some() {
+                        self.error("a global placed with `at` cannot also be `sram`", span);
+                    } else if seen.contains(&"fast_ram") {
+                        self.error("`sram` conflicts with `fast_ram`", span);
+                    } else {
+                        sram = Some(span);
+                    }
+                }
+                (AttrKind::Sram, _) => self.error("only global variables can be `sram`", span),
+                (AttrKind::Bank(n), kind) => {
+                    let Some(n) = n
+                        .and_then(|n| u16::try_from(n).ok())
+                        .filter(|&n| n <= MAX_BANK)
+                    else {
+                        self.error_help(
+                            format!("`bank` needs a number from 0 to {MAX_BANK}"),
+                            span,
+                            "write, say, `bank(2)`",
+                        );
+                        continue;
+                    };
+                    match kind {
+                        ItemKind::Fn(f) if f.interrupt.is_some() && n != 0 => self.error_help(
+                            "an interrupt handler lives in bank 0",
+                            span,
+                            "the interrupt can come while any bank is mapped",
+                        ),
+                        ItemKind::Fn(_) => bank = Some(n),
+                        ItemKind::Global(g) if g.is_const => bank = Some(n),
+                        _ => self.error(
+                            "only functions and `const` globals can be placed in a bank",
+                            span,
+                        ),
+                    }
+                }
                 (_, ItemKind::Fn(f)) => match &attr.kind {
                     AttrKind::Inline if f.interrupt.is_some() => self.error(
                         "an interrupt handler is never called, so it cannot be `inline`",
@@ -759,7 +853,9 @@ impl<'a> Checker<'a> {
                             BudgetKind::Bytes => budget.bytes = Some((n, span)),
                         }
                     }
-                    AttrKind::FastRam => unreachable!("handled above"),
+                    AttrKind::FastRam | AttrKind::Sram | AttrKind::Bank(_) => {
+                        unreachable!("handled above")
+                    }
                 },
                 _ => self.error(format!("only functions can be `{word}`"), span),
             }
@@ -768,8 +864,13 @@ impl<'a> Checker<'a> {
             ItemKind::Fn(_) => {
                 self.fn_hints.push(hints);
                 self.fn_budgets.push(budget);
+                self.fn_banks.push(bank);
             }
-            ItemKind::Global(_) => self.fast_globals.push(fast),
+            ItemKind::Global(_) => {
+                self.fast_globals.push(fast);
+                self.sram_globals.push(sram);
+                self.global_banks.push(bank);
+            }
             _ => {}
         }
     }
@@ -835,6 +936,7 @@ impl<'a> Checker<'a> {
             self.check_fn(i);
         }
         self.check_fast_ram();
+        self.check_sram();
         let mut state = vec![0; self.fns.len()];
         for i in 0..self.fns.len() {
             self.find_recursion(i, &mut state, &mut Vec::new());
@@ -925,8 +1027,12 @@ impl<'a> Checker<'a> {
                         continue;
                     }
                     let msg = format!("`{}` cannot run in interrupt handler `{handler}`", b.name());
-                    let help = "interrupts are off while a handler runs, and turn back on when \
-                                it returns";
+                    let help = if b == Builtin::Save {
+                        "saving takes thousands of cycles; set a flag in the handler and save \
+                         outside it"
+                    } else {
+                        "interrupts are off while a handler runs, and turn back on when it returns"
+                    };
                     self.in_file_of(Def::Fn(f), |cx| cx.error_help(msg, span, help));
                 }
             }
@@ -1029,6 +1135,8 @@ impl<'a> Checker<'a> {
                     addr: g.addr,
                     dma_source: self.dma_sources.contains(&id),
                     fast: self.fast_globals[id].is_some(),
+                    sram: self.sram_globals[id].is_some(),
+                    bank: self.global_banks[id],
                 }
             })
             .collect();
@@ -1044,6 +1152,7 @@ impl<'a> Checker<'a> {
                     interrupt: self.handles[id],
                     hints: self.fn_hints[id],
                     budget: self.fn_budgets[id].clone(),
+                    bank: self.fn_banks[id],
                 }
             })
             .collect();
@@ -2937,7 +3046,14 @@ impl<'a> Checker<'a> {
     fn builtin_call(&mut self, b: Builtin, args: &[Expr], span: Span) -> Val {
         if b == Builtin::OamDma {
             self.oam_dma_source(args, &span);
-        } else if !args.is_empty() {
+        } else if b == Builtin::Save && self.sram_globals.iter().all(Option::is_none) {
+            self.error_help(
+                "`save` writes the `sram` globals, but there are none",
+                span.clone(),
+                "mark the globals to keep with `sram`, as in `sram u16 best;`",
+            );
+        }
+        if b != Builtin::OamDma && !args.is_empty() {
             let msg = format!("`{}` takes no arguments", b.name());
             self.error(msg, span.clone());
             for arg in args {
@@ -2981,6 +3097,13 @@ impl<'a> Checker<'a> {
         if self.fast_globals[global].is_some() {
             let msg = format!("`{name}` is `fast_ram`; `oam_dma` copies from work RAM");
             self.error(msg, arg.span.clone());
+            return;
+        }
+        if self.sram_globals[global].is_some() {
+            let msg = format!("`{name}` is `sram`, so `oam_dma` cannot copy from it");
+            let help = "the `sram` globals sit together, and an `oam_dma` source needs an \
+                        address that is a multiple of 256";
+            self.error_help(msg, arg.span.clone(), help);
             return;
         }
         let size = self.size_of(&g.ty, &mut Vec::new());
@@ -4371,6 +4494,82 @@ void main() {
              interrupt(timer) void f() { on(); } interrupt(stat) void g() { on(); } void main() {}",
         );
         assert_eq!(errs.len(), 1, "{errs:?}");
+    }
+
+    #[test]
+    fn saves_and_banks_are_checked() {
+        ok(
+            "sram u16 best = 3; sram u8 a[4]; bits B: u8 { bool x; u8 y: 7; } sram B b;
+            bank(2) const u8 T[2] = {1, 2}; bank(0) u8 f() { return T[1]; }
+            void main() { best = f(); save(); }",
+        );
+        fails("sram bool won; void main() {}", "`bool` cannot be `sram`");
+        fails(
+            "enum E { A, B } sram E e; void main() {}",
+            "`E` cannot be `sram`",
+        );
+        fails(
+            "sram u8* p = &x; u8 x; void main() {}",
+            "`u8*` cannot be `sram`",
+        );
+        fails(
+            "sram const u8 x = 1; void main() {}",
+            "a `const` global lives in ROM, so it cannot be `sram`",
+        );
+        fails(
+            "sram u8 x at(0xA000); void main() {}",
+            "a global placed with `at` cannot also be `sram`",
+        );
+        fails(
+            "fast_ram sram u8 x; void main() {}",
+            "`sram` conflicts with `fast_ram`",
+        );
+        fails("sram void main() {}", "only global variables can be `sram`");
+        fails(
+            "sram u8 x[4000]; sram u8 y[100]; void main() {}",
+            "the `sram` globals need 4100 bytes, but a save holds 4088",
+        );
+        fails(
+            "void main() { save(); }",
+            "`save` writes the `sram` globals, but there are none",
+        );
+        fails(
+            "sram u8 x; void main() { save(1); }",
+            "`save` takes no arguments",
+        );
+        fails(
+            "sram u8 x; interrupt(vblank) void v() { save(); } void main() {}",
+            "`save` cannot run in interrupt handler `v`",
+        );
+        fails(
+            "sram u8 s[256]; void main() { oam_dma(&s); }",
+            "`s` is `sram`, so `oam_dma` cannot copy from it",
+        );
+        fails(
+            "bank(512) void f() {} void main() {}",
+            "`bank` needs a number from 0 to 511",
+        );
+        fails(
+            "bank(N) void f() {} const u8 N = 1; void main() {}",
+            "`bank` needs a number from 0 to 511",
+        );
+        fails(
+            "bank(1) u8 x; void main() {}",
+            "only functions and `const` globals can be placed in a bank",
+        );
+        fails(
+            "bank(1) struct S { u8 a; } void main() {}",
+            "only functions and `const` globals can be placed in a bank",
+        );
+        fails(
+            "bank(1) interrupt(vblank) void v() {} void main() {}",
+            "an interrupt handler lives in bank 0",
+        );
+        fails(
+            "bank(1) bank(2) void f() {} void main() {}",
+            "`bank` is repeated",
+        );
+        ok("bank(0) interrupt(vblank) void v() {} void main() {}");
     }
 
     #[test]

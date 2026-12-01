@@ -57,6 +57,8 @@ pub enum Error {
     OutOfFuel,
     /// Globals and frames do not fit in work RAM.
     OutOfMemory,
+    /// The layout given puts two globals in the same bytes.
+    Overlap,
 }
 
 /// Where ROM data and RAM data start, and where each ends.
@@ -84,6 +86,8 @@ pub struct Interp<'m, I: Io> {
     /// The interrupt master enable.
     ime: bool,
     handlers: HashMap<Interrupt, FnId>,
+    /// The `sram` globals' bytes, in order, as the last `save` wrote them.
+    pub saved: Option<Vec<u8>>,
 }
 
 impl<'m, I: Io> Interp<'m, I> {
@@ -124,6 +128,21 @@ impl<'m, I: Io> Interp<'m, I> {
         }
         if let Some(layout) = layout {
             globals = layout.to_vec();
+            let mut taken: Vec<(u16, u16)> = module
+                .globals
+                .iter()
+                .zip(&globals)
+                // Address 0 is for read-only data the program left out.
+                .filter(|(g, at)| g.addr.is_none() && g.size > 0 && **at != 0)
+                .map(|(g, &at)| (at, g.size))
+                .collect();
+            taken.sort();
+            if taken
+                .windows(2)
+                .any(|w| u32::from(w[0].0) + u32::from(w[0].1) > u32::from(w[1].0))
+            {
+                return Err(Error::Overlap);
+            }
             ram = module
                 .globals
                 .iter()
@@ -176,7 +195,29 @@ impl<'m, I: Io> Interp<'m, I> {
                 .enumerate()
                 .filter_map(|(i, f)| Some((f.interrupt?, FnId(i))))
                 .collect(),
+            saved: None,
         })
+    }
+
+    /// The `sram` globals' bytes, in order.
+    pub fn sram(&self) -> Vec<u8> {
+        let module = self.module;
+        (0..module.globals.len())
+            .filter(|&g| module.globals[g].sram)
+            .flat_map(|g| self.global(GlobalId(g)).to_vec())
+            .collect()
+    }
+
+    /// Starts the `sram` globals from a save, as a program does when it finds one.
+    pub fn load_save(&mut self, bytes: &[u8]) {
+        let mut at = 0;
+        for g in 0..self.module.globals.len() {
+            if self.module.globals[g].sram {
+                let size = usize::from(self.module.globals[g].size);
+                self.put_bytes(self.globals[g], &bytes[at..at + size]);
+                at += size;
+            }
+        }
     }
 
     /// Calls a function with scalar arguments and returns its scalar result, if any.
@@ -367,6 +408,7 @@ impl<'m, I: Io> Interp<'m, I> {
                         }
                     }
                     Inst::SetIme(on) => self.ime = *on,
+                    Inst::Save => self.saved = Some(self.sram()),
                     Inst::OamDma(g) => {
                         let from = self.globals[g.0];
                         for i in 0..160 {

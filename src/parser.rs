@@ -94,6 +94,7 @@ fn is_item_start(kind: T) -> bool {
             | T::KwCold
             | T::KwOptimize
             | T::KwFastRam
+            | T::KwSram
     )
 }
 
@@ -260,7 +261,9 @@ impl Parser<'_> {
                     self.expect(T::RParen, "`)`");
                     self.finish();
                 }
-                Some(T::KwInline | T::KwNoinline | T::KwHot | T::KwCold | T::KwFastRam) => {
+                Some(
+                    T::KwInline | T::KwNoinline | T::KwHot | T::KwCold | T::KwFastRam | T::KwSram,
+                ) => {
                     self.start(N::Attr);
                     self.bump();
                     self.finish();
@@ -273,10 +276,10 @@ impl Parser<'_> {
                     self.expect(T::RParen, "`)`");
                     self.finish();
                 }
-                // `cycles` and `bytes` are names elsewhere; before `(` at the start of an item they
-                // can only be budgets.
+                // `cycles`, `bytes`, and `bank` are names elsewhere; before `(` at the start of an
+                // item they can only be attributes.
                 Some(T::Ident)
-                    if matches!(self.text(0), "cycles" | "bytes")
+                    if matches!(self.text(0), "cycles" | "bytes" | "bank")
                         && self.nth(1) == Some(T::LParen) =>
                 {
                     self.start(N::Attr);

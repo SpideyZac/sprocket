@@ -126,17 +126,18 @@ impl Cx<'_> {
                     T::KwCold => AttrKind::Cold,
                     T::KwOptimize => AttrKind::Optimize(self.ident(a)),
                     T::KwFastRam => AttrKind::FastRam,
+                    T::KwSram => AttrKind::Sram,
                     T::Ident => {
-                        let kind = match self.text(a.tokens().next()?) {
-                            "cycles" => BudgetKind::Cycles,
-                            _ => BudgetKind::Bytes,
-                        };
-                        let limit = a
+                        let n = a
                             .nodes()
                             .find(|n| n.kind == N::Literal)
                             .and_then(|l| l.token(T::Int))
                             .and_then(|t| parse_int(self.text(t)));
-                        AttrKind::Budget(kind, limit)
+                        match self.text(a.tokens().next()?) {
+                            "cycles" => AttrKind::Budget(BudgetKind::Cycles, n),
+                            "bytes" => AttrKind::Budget(BudgetKind::Bytes, n),
+                            _ => AttrKind::Bank(n),
+                        }
                     }
                     _ => return None,
                 };
@@ -718,7 +719,8 @@ mod tests {
             "public inline hot u8 f() { return 1; }
              optimize(size) noinline cold void g() {}
              fast_ram u8 x;
-             interrupt(vblank) optimize ( speed ) void h() {}",
+             interrupt(vblank) optimize ( speed ) void h() {}
+             sram bank(3) u8 y;",
         );
         let attrs: Vec<Vec<String>> = module
             .items
@@ -728,6 +730,7 @@ mod tests {
                     .iter()
                     .map(|a| match &a.kind {
                         AttrKind::Optimize(goal) => format!("optimize({})", goal.name),
+                        AttrKind::Bank(n) => format!("bank({n:?})"),
                         k => k.keyword().to_string(),
                     })
                     .collect()
@@ -740,6 +743,7 @@ mod tests {
                 vec!["optimize(size)", "noinline", "cold"],
                 vec!["fast_ram"],
                 vec!["optimize(speed)"],
+                vec!["sram", "bank(Some(3))"],
             ]
         );
         assert!(module.items[0].public);

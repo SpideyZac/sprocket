@@ -157,6 +157,11 @@ const IME_SHADOW: u8 = 0x9B;
 /// High RAM from here up to `IE` is free for variables.
 const HRAM_VARS: u8 = 0x9C;
 pub const HRAM_FREE: u16 = 0xFF - HRAM_VARS as u16;
+/// The highest ROM bank: MBC5 has 512.
+pub const MAX_BANK: u16 = 511;
+/// Bytes of `sram` globals a save holds: each of its two copies takes half of 8 KiB of cartridge
+/// RAM, less a header.
+pub const SAVE_MAX: u16 = 0x1000 - crate::save::HEADER;
 /// `ldh [$46], a; ld a, 40; .wait: dec a; jr nz, .wait; ret`: 160 machine cycles.
 const DMA_CODE: [u8; 8] = [0xE0, 0x46, 0x3E, 0x28, 0x3D, 0x20, 0xFD, 0xC9];
 /// Where the CPU jumps for each interrupt, in the order of [`ir::Interrupt::ALL`].
@@ -222,6 +227,18 @@ struct Runtime {
     sar32: Label,
     trap: Label,
     exit: Label,
+    save_load: Label,
+    save_write: Label,
+}
+
+/// Where the `sram` globals and the save routines' state live.
+#[derive(Clone, Copy)]
+struct SavePlan {
+    layout: crate::save::Layout,
+    /// The `sram` globals, together in work RAM.
+    block: u16,
+    /// Two bytes: the copy to write next (0 or 1) and the sequence number to give it.
+    state: u16,
 }
 
 #[derive(Default)]
@@ -257,6 +274,9 @@ struct Gen<'m> {
     in_handler: Vec<bool>,
     /// The program uses `oam_dma`, so the DMA routine and the interrupt shadow exist.
     uses_dma: bool,
+    save: Option<SavePlan>,
+    /// The program has globals in cartridge RAM, so cartridge RAM stays on.
+    cart_ram_at: bool,
     /// Subroutines `-Oz` made of repeated code.
     outlined: Vec<Label>,
     /// Headers of loops with known bounds, and the bounds.
@@ -291,7 +311,7 @@ fn invert(c: Cond) -> Cond {
 /// Whether the code for `inst` may change `B` to `E`; see [`regalloc`].
 fn clobbers(inst: &Inst) -> bool {
     match inst {
-        Inst::Call { .. } | Inst::MemCopy { .. } | Inst::MemSet { .. } => true,
+        Inst::Call { .. } | Inst::MemCopy { .. } | Inst::MemSet { .. } | Inst::Save => true,
         Inst::Binary { op, b, .. } => match op {
             BinOp::Add | BinOp::Sub | BinOp::And | BinOp::Or | BinOp::Xor => false,
             BinOp::Shl | BinOp::ShrU | BinOp::ShrS => !matches!(b, Operand::Imm(_)),
@@ -499,7 +519,11 @@ fn plan_hram(
     }
     let mut picks: Vec<(u64, u32, Pick)> = Vec::new();
     for (g, global) in m.globals.iter().enumerate() {
-        let plain = global.addr.is_none() && !global.readonly && !global.fast && !global.dma_source;
+        let plain = global.addr.is_none()
+            && !global.readonly
+            && !global.fast
+            && !global.dma_source
+            && !global.sram;
         if plain && gweight[g] > 0 {
             picks.push((gweight[g], u32::from(global.size), Pick::Global(g)));
         }
@@ -598,6 +622,8 @@ pub fn compile(m: &ir::Module, opts: &Options) -> Result<Rom, String> {
         sar32: label(),
         trap: label(),
         exit: label(),
+        save_load: label(),
+        save_write: label(),
     };
     let fn_labels: Vec<Label> = m.fns.iter().map(|_| label()).collect();
     let mut global_at: Vec<Word> = m
@@ -650,27 +676,64 @@ pub fn compile(m: &ir::Module, opts: &Options) -> Result<Rom, String> {
             fns: vec![false; m.fns.len()],
         }
     };
-    // Work RAM globals, in address order. DMA sources come first, each at a multiple of 256.
+    // Work RAM globals, in address order. DMA sources come first, each at a multiple of 256, then
+    // the `sram` globals together and the save state, then the rest.
     let mut ram = u32::from(WRAM);
     let mut image = Vec::new();
-    for aligned in [true, false] {
+    let layout = crate::save::Layout::of(m);
+    let mut save = None;
+    for pass in 0..3 {
+        if pass == 2
+            && let Some(layout) = layout
+        {
+            let block = ram as u16 - layout.len;
+            save = Some(SavePlan {
+                layout,
+                block,
+                state: ram as u16,
+            });
+            image.push((None, ram, 2));
+            ram += 2;
+        }
         for (i, g) in m.globals.iter().enumerate() {
-            if g.addr.is_none()
-                && !g.readonly
-                && !g.fast
-                && !plan.globals[i]
-                && g.dma_source == aligned
-            {
-                if aligned {
+            let wanted = match pass {
+                0 => g.dma_source,
+                1 => g.sram,
+                _ => !g.dma_source && !g.sram,
+            };
+            if g.addr.is_none() && !g.readonly && !g.fast && !plan.globals[i] && wanted {
+                if pass == 0 {
                     ram = ram.next_multiple_of(256);
                 }
-                image.push((GlobalId(i), ram));
+                image.push((Some(GlobalId(i)), ram, g.size));
                 global_at[i] = Word::Abs(ram as u16);
                 ram += u32::from(g.size);
             }
         }
     }
     let globals_end = ram;
+    let cart_ram_at = m.globals.iter().any(|g| {
+        g.addr
+            .is_some_and(|a| (0xA000..0xC000).contains(&a) && g.size > 0)
+    });
+    if let Some(s) = save {
+        let copies = crate::save::COPIES.map(|c| c..c + crate::save::HEADER + s.layout.len);
+        for g in m.globals.iter() {
+            if let Some(a) = g.addr.filter(|a| (0xA000..0xC000).contains(a))
+                && copies.iter().any(|c| a < c.end && a + g.size > c.start)
+            {
+                return Err(format!(
+                    "`{}` at {a:#06X} overlaps the save in cartridge RAM, at {:#06X}-{:#06X} and \
+                     {:#06X}-{:#06X}",
+                    g.name,
+                    copies[0].start,
+                    copies[0].end - 1,
+                    copies[1].start,
+                    copies[1].end - 1
+                ));
+            }
+        }
+    }
     let hram_start = 0xFF00 | u32::from(HRAM_VARS);
     let mut hram = hram_start;
     let mut hram_image = Vec::new();
@@ -678,7 +741,7 @@ pub fn compile(m: &ir::Module, opts: &Options) -> Result<Rom, String> {
     for chosen in [true, false] {
         for (i, g) in m.globals.iter().enumerate() {
             if (chosen && g.fast) || (!chosen && plan.globals[i]) {
-                hram_image.push((GlobalId(i), hram));
+                hram_image.push((Some(GlobalId(i)), hram, g.size));
                 global_at[i] = Word::Abs(hram as u16);
                 hram += u32::from(g.size);
             }
@@ -805,6 +868,8 @@ pub fn compile(m: &ir::Module, opts: &Options) -> Result<Rom, String> {
         saves_scratch: false,
         in_handler,
         uses_dma,
+        save,
+        cart_ram_at,
         outlined: Vec::new(),
         loop_heads: Vec::new(),
     };
@@ -849,13 +914,18 @@ pub fn compile(m: &ir::Module, opts: &Options) -> Result<Rom, String> {
     for ((label, start, _), placed) in images.iter().zip([image, hram_image]) {
         g.items.push(Item::Label(*label));
         let mut at = u32::from(*start);
-        for (id, addr) in placed {
+        for (id, addr, size) in placed {
             if addr > at {
                 g.items.push(Item::Bytes(vec![0; (addr - at) as usize]));
             }
-            let global = &m.globals[id.0];
-            g.data(global.init.as_ref().expect("RAM globals start initialized"));
-            at = addr + u32::from(global.size);
+            match id {
+                Some(id) => {
+                    let global = &m.globals[id.0];
+                    g.data(global.init.as_ref().expect("RAM globals start initialized"));
+                }
+                None => g.items.push(Item::Bytes(vec![0; usize::from(size)])),
+            }
+            at = addr + u32::from(size);
         }
     }
     let save_end = if g.saves_scratch {
@@ -890,6 +960,10 @@ pub fn compile(m: &ir::Module, opts: &Options) -> Result<Rom, String> {
         (rt.exit, "exit"),
     ] {
         names.insert(l.0, n.into());
+    }
+    if g.save.is_some() {
+        names.insert(rt.save_load.0, "save_load".into());
+        names.insert(rt.save_write.0, "save_write".into());
     }
     for (i, l) in g.outlined.iter().enumerate() {
         names.insert(l.0, format!("shared_{i}"));
@@ -1185,10 +1259,17 @@ impl Gen<'_> {
         rom[0x100..0x104].copy_from_slice(&[0x00, 0xC3, start[0], start[1]]);
         rom[0x104..0x134].copy_from_slice(&LOGO);
         rom[0x134..0x13C].copy_from_slice(b"SPROCKET");
-        // MBC1 with 32 KiB of battery RAM for the tests; otherwise a plain 32 KiB ROM.
+        // MBC1 with 32 KiB of battery RAM for the tests, with 8 KiB for a save or cartridge RAM
+        // globals; otherwise a plain 32 KiB ROM.
         if opts.test_dump {
             rom[0x147] = 0x03;
             rom[0x149] = 0x03;
+        } else if self.save.is_some() {
+            rom[0x147] = 0x03;
+            rom[0x149] = 0x02;
+        } else if self.cart_ram_at {
+            rom[0x147] = 0x02;
+            rom[0x149] = 0x02;
         }
         rom[0x14A] = 0x01;
         let mut check = 0u8;
@@ -1245,6 +1326,12 @@ impl Gen<'_> {
                     Op::Call(None, Word::Label(self.rt.memcpy, 0)),
                 ]);
             }
+        }
+        if self.cart_ram_at {
+            self.ops([Op::LdI(R8::A, 0x0A), Op::StAAbs(Word::Abs(0x0000))]);
+        }
+        if self.save.is_some() {
+            self.op(Op::Call(None, Word::Label(self.rt.save_load, 0)));
         }
         let dma_code = self.label();
         if self.uses_dma {
@@ -1309,7 +1396,7 @@ impl Gen<'_> {
             Op::LdI(R8::A, 0x01),
             Op::StAAbs(Word::Abs(0x6000)),
         ]);
-        bank(self, 2);
+        bank(self, 3);
         copy(self, 0xFF00, 0xA000, 0x100);
         for i in 0..3 {
             self.ops([
@@ -1334,13 +1421,13 @@ impl Gen<'_> {
         ]);
         self.at(off);
         copy(self, 0xFE00, 0xA200, 0xA0);
-        bank(self, 0);
-        copy(self, 0xC000, 0xA000, 0x2000);
         bank(self, 1);
+        copy(self, 0xC000, 0xA000, 0x2000);
+        bank(self, 2);
         copy(self, 0x8000, 0xA000, 0x2000);
         bank(self, 3);
         for (i, b) in DUMP_MARKER.iter().enumerate() {
-            self.ops([Op::LdI(R8::A, *b), Op::StAAbs(Word::Abs(0xA000 + i as u16))]);
+            self.ops([Op::LdI(R8::A, *b), Op::StAAbs(Word::Abs(0xA300 + i as u16))]);
         }
     }
 
@@ -1675,6 +1762,195 @@ impl Gen<'_> {
         ]);
         self.negate(REM);
         self.at(r_pos);
+        self.op(Op::Ret(None));
+        if let Some(save) = self.save {
+            self.save_routines(save);
+        }
+    }
+
+    /// The routines that read the save at startup and write it for `save`; see [`crate::save`].
+    /// Cartridge RAM is on only while they run, unless the program has globals there.
+    fn save_routines(&mut self, s: SavePlan) {
+        use crate::save::{COPIES, HEADER, MAGIC};
+        let jp = |cc, l: Label| Op::Jp(cc, Word::Label(l, 0));
+        let [hash_lo, hash_hi] = s.layout.hash.to_le_bytes();
+        let len = s.layout.len;
+        let ram_on = [Op::LdI(R8::A, 0x0A), Op::StAAbs(Word::Abs(0x0000))];
+        let ram_off = [Op::Arith(Alu::Xor, R8::A), Op::StAAbs(Word::Abs(0x0000))];
+
+        // sum: D and E = the two checksum sums of BC (at least 1) bytes from HL.
+        let sum = self.label();
+        self.at(sum);
+        self.op(Op::Ld16(R16::De, Word::Abs(0)));
+        let l = self.label();
+        self.at(l);
+        self.ops([
+            Op::LdA(Ind::HlInc),
+            Op::Arith(Alu::Add, R8::D),
+            Op::Ld(R8::D, R8::A),
+            Op::Arith(Alu::Add, R8::E),
+            Op::Ld(R8::E, R8::A),
+            Op::Dec16(R16::Bc),
+            Op::Ld(R8::A, R8::B),
+            Op::Arith(Alu::Or, R8::C),
+            jp(Some(Cond::Nz), l),
+            Op::Ret(None),
+        ]);
+
+        // check: whether the copy at HL is valid (Z), and its sequence number in A.
+        let check = self.label();
+        self.at(check);
+        self.ops([
+            Op::Push(Stk::Hl),
+            Op::Ld16(R16::De, Word::Abs(4)),
+            Op::AddHl(R16::De),
+            Op::Ld16(R16::Bc, Word::Abs(len + HEADER - 4)),
+            Op::Call(None, Word::Label(sum, 0)),
+            Op::Pop(Stk::Hl),
+        ]);
+        for expect in [
+            Op::ArithI(Alu::Cp, MAGIC[0]),
+            Op::ArithI(Alu::Cp, MAGIC[1]),
+            Op::Arith(Alu::Cp, R8::D),
+            Op::Arith(Alu::Cp, R8::E),
+            Op::ArithI(Alu::Cp, hash_lo),
+            Op::ArithI(Alu::Cp, hash_hi),
+        ] {
+            self.ops([Op::LdA(Ind::HlInc), expect, Op::Ret(Some(Cond::Nz))]);
+        }
+        self.ops([Op::LdA(Ind::HlInc), Op::Ret(None)]);
+
+        // load: takes the newer valid copy, and sets the state so the next save writes the
+        // other one with the next sequence number.
+        let use_a = self.label();
+        let use_b = self.label();
+        let take = self.label();
+        let none = self.label();
+        let b_bad = self.label();
+        self.at(self.rt.save_load);
+        if !self.cart_ram_at {
+            self.ops(ram_on);
+        }
+        self.ops([
+            Op::Ld16(R16::Hl, Word::Abs(COPIES[0])),
+            Op::Call(None, Word::Label(check, 0)),
+            Op::Push(Stk::Af),
+            Op::Ld16(R16::Hl, Word::Abs(COPIES[1])),
+            Op::Call(None, Word::Label(check, 0)),
+            jp(Some(Cond::Nz), b_bad),
+            Op::Ld(R8::B, R8::A),
+            Op::Pop(Stk::Af),
+            jp(Some(Cond::Nz), use_b),
+            // Both are valid: B is newer when its number is ahead by less than half the range.
+            Op::Ld(R8::C, R8::A),
+            Op::Ld(R8::A, R8::B),
+            Op::Arith(Alu::Sub, R8::C),
+            Op::Bit(7, R8::A),
+            jp(Some(Cond::Z), use_b),
+            Op::Ld(R8::A, R8::C),
+            jp(None, use_a),
+        ]);
+        self.at(b_bad);
+        self.ops([Op::Pop(Stk::Af), jp(Some(Cond::Nz), none)]);
+        // A is the one, with its number in A.
+        self.at(use_a);
+        self.ops([
+            Op::Ld(R8::B, R8::A),
+            Op::LdI(R8::C, 1),
+            Op::Ld16(R16::Hl, Word::Abs(COPIES[0] + HEADER)),
+            jp(None, take),
+        ]);
+        // B is the one, with its number in B.
+        self.at(use_b);
+        self.ops([
+            Op::LdI(R8::C, 0),
+            Op::Ld16(R16::Hl, Word::Abs(COPIES[1] + HEADER)),
+        ]);
+        self.at(take);
+        self.ops([
+            Op::Ld(R8::A, R8::C),
+            Op::StAAbs(Word::Abs(s.state)),
+            Op::Ld(R8::A, R8::B),
+            Op::Inc(R8::A),
+            Op::StAAbs(Word::Abs(s.state + 1)),
+        ]);
+        if len > 0 {
+            self.op(Op::Ld16(R16::De, Word::Abs(s.block)));
+            self.call_memcpy(len);
+        }
+        self.at(none);
+        if !self.cart_ram_at {
+            self.ops(ram_off);
+        }
+        self.op(Op::Ret(None));
+
+        // write: fills the copy the state names, its marker last, then moves the state on.
+        let base_b = self.label();
+        self.at(self.rt.save_write);
+        if !self.cart_ram_at {
+            self.ops(ram_on);
+        }
+        self.ops([
+            Op::LdAAbs(Word::Abs(s.state)),
+            Op::Ld16(R16::Hl, Word::Abs(COPIES[0])),
+            Op::Arith(Alu::Or, R8::A),
+            jp(Some(Cond::Z), base_b),
+            Op::Ld16(R16::Hl, Word::Abs(COPIES[1])),
+        ]);
+        self.at(base_b);
+        self.ops([
+            Op::Push(Stk::Hl),
+            Op::Arith(Alu::Xor, R8::A),
+            Op::StA(Ind::HlInc),
+            Op::StA(Ind::HlInc),
+            Op::Inc16(R16::Hl),
+            Op::Inc16(R16::Hl),
+            Op::LdI(R8::A, hash_lo),
+            Op::StA(Ind::HlInc),
+            Op::LdI(R8::A, hash_hi),
+            Op::StA(Ind::HlInc),
+            Op::LdAAbs(Word::Abs(s.state + 1)),
+            Op::StA(Ind::HlInc),
+            Op::Arith(Alu::Xor, R8::A),
+            Op::StA(Ind::HlInc),
+        ]);
+        if len > 0 {
+            self.ops([
+                Op::Ld(R8::D, R8::H),
+                Op::Ld(R8::E, R8::L),
+                Op::Ld16(R16::Hl, Word::Abs(s.block)),
+            ]);
+            self.call_memcpy(len);
+        }
+        self.ops([
+            Op::Pop(Stk::Hl),
+            Op::Push(Stk::Hl),
+            Op::Ld16(R16::De, Word::Abs(4)),
+            Op::AddHl(R16::De),
+            Op::Ld16(R16::Bc, Word::Abs(len + HEADER - 4)),
+            Op::Call(None, Word::Label(sum, 0)),
+            Op::Pop(Stk::Hl),
+            Op::Inc16(R16::Hl),
+            Op::Inc16(R16::Hl),
+            Op::Ld(R8::A, R8::D),
+            Op::StA(Ind::HlInc),
+            Op::Ld(R8::A, R8::E),
+            Op::StA(Ind::HlDec),
+            Op::Dec16(R16::Hl),
+            Op::LdI(R8::A, MAGIC[1]),
+            Op::StA(Ind::HlDec),
+            Op::LdI(R8::A, MAGIC[0]),
+            Op::StA(Ind::HlInc),
+            Op::Ld16(R16::Hl, Word::Abs(s.state)),
+            Op::LdA(Ind::HlInc),
+            Op::ArithI(Alu::Xor, 1),
+            Op::Dec16(R16::Hl),
+            Op::StA(Ind::HlInc),
+            Op::Inc(R8::HlInd),
+        ]);
+        if !self.cart_ram_at {
+            self.ops(ram_off);
+        }
         self.op(Op::Ret(None));
     }
 
@@ -2129,6 +2405,7 @@ impl Gen<'_> {
             // With interrupts off and one already requested, the CPU runs the byte after `halt`
             // twice; a `nop` there makes that harmless.
             Inst::Halt => self.ops([Op::Halt, Op::Nop]),
+            Inst::Save => self.op(Op::Call(None, Word::Label(self.rt.save_write, 0))),
             Inst::SetIme(on) => {
                 if self.uses_dma {
                     self.ops([Op::LdI(R8::A, u8::from(*on)), Op::SthA(IME_SHADOW)]);
@@ -2625,8 +2902,11 @@ impl Usage {
 /// Written last by the test exit, so a reader knows the dump is complete.
 pub const DUMP_MARKER: [u8; 4] = *b"SPRK";
 
-/// The machine state a test ROM saves to battery RAM when it exits.
+/// The machine state a test ROM saves to battery RAM when it exits, in banks 1 to 3, after the
+/// program's own save in bank 0.
 pub struct Dump {
+    /// Cartridge RAM bank 0, which holds the program's save.
+    pub save: Vec<u8>,
     pub wram: Vec<u8>,
     pub vram: Vec<u8>,
     /// `0xFF00..=0xFFFF`: IO registers, high RAM, and IE, read before the LCD is turned off.
@@ -2642,26 +2922,27 @@ impl Dump {
     /// Reads a battery RAM image, if the dump in it is complete.
     pub fn parse(sav: &[u8]) -> Option<Dump> {
         let bank = |n: usize| sav.get(n * 0x2000..(n + 1) * 0x2000);
-        let marker = bank(3)?;
-        if marker[..4] != DUMP_MARKER {
+        let b3 = bank(3)?;
+        if b3[0x300..0x304] != DUMP_MARKER {
             return None;
         }
-        let b2 = bank(2)?;
         Some(Dump {
-            wram: bank(0)?.to_vec(),
-            vram: bank(1)?.to_vec(),
-            high: b2[..0x100].to_vec(),
-            oam: b2[0x200..0x2A0].to_vec(),
-            result: u16::from_le_bytes([b2[0x100], b2[0x101]]),
-            trapped: b2[0x102] == 1,
+            save: bank(0)?.to_vec(),
+            wram: bank(1)?.to_vec(),
+            vram: bank(2)?.to_vec(),
+            high: b3[..0x100].to_vec(),
+            oam: b3[0x200..0x2A0].to_vec(),
+            result: u16::from_le_bytes([b3[0x100], b3[0x101]]),
+            trapped: b3[0x102] == 1,
         })
     }
 
-    /// The byte at a WRAM, VRAM, OAM, or high address.
+    /// The byte at a WRAM, VRAM, cartridge RAM (bank 0), OAM, or high address.
     pub fn byte(&self, addr: u16) -> u8 {
         let a = usize::from(addr);
         match addr {
             0x8000..=0x9FFF => self.vram[a - 0x8000],
+            0xA000..=0xBFFF => self.save[a - 0xA000],
             0xC000..=0xDFFF => self.wram[a - 0xC000],
             0xFE00..=0xFE9F => self.oam[a - 0xFE00],
             0xFF00..=0xFFFF => self.high[a - 0xFF00],
@@ -2831,6 +3112,12 @@ mod tests {
             )
             .starts_with("the program needs 40")
         );
+        assert_eq!(
+            error("sram u8 s[10]; u8 r[4] at(0xA010); void main() { r[0] = 1; save(); }"),
+            "`r` at 0xA010 overlaps the save in cartridge RAM, at 0xA000-0xA011 and \
+             0xB000-0xB011"
+        );
+        assert!(compile_src("sram u8 s[10]; u8 r[4] at(0xA012); void main() { save(); }").is_ok());
     }
 
     /// rgbfix rewrites the logo and both checksums; a valid header comes back unchanged.

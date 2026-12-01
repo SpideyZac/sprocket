@@ -42,6 +42,8 @@ pub fn build(files: &[SourceFile], program: &Program) -> Module {
             readonly: g.is_const,
             dma_source: g.dma_source,
             fast: g.fast,
+            sram: g.sram,
+            bank: g.bank,
             file: g.file,
         });
     }
@@ -143,6 +145,8 @@ impl Builder<'_> {
             readonly: true,
             dma_source: false,
             fast: false,
+            sram: false,
+            bank: None,
             file,
         });
         self.rom.insert(data, g);
@@ -298,6 +302,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
             interrupt: info.interrupt,
             hints: info.hints,
             budget: info.budget.clone(),
+            bank: info.bank,
             file: self.file,
             vars: self.vars,
         }
@@ -629,6 +634,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                         Builtin::Halt => Inst::Halt,
                         Builtin::EnableInterrupts => Inst::SetIme(true),
                         Builtin::DisableInterrupts => Inst::SetIme(false),
+                        Builtin::Save => Inst::Save,
                         Builtin::OamDma => {
                             let Some(Const::Addr { global, .. }) = self.info(&args[0]).value else {
                                 unreachable!("sema checked the source")

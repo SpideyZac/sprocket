@@ -22,7 +22,7 @@
     },
     {
       "name": "keyword.other.sprocket",
-      "match": "\\b(import|public|const|struct|enum|union|bits|at|io|readonly|writeonly|interrupt|inline|noinline|hot|cold|optimize|fast_ram|asm)\\b"
+      "match": "\\b(import|public|const|struct|enum|union|bits|at|io|readonly|writeonly|interrupt|inline|noinline|hot|cold|optimize|fast_ram|sram|asm)\\b"
     },
     {
       "name": "constant.language.sprocket",

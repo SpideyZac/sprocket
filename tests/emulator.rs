@@ -80,8 +80,8 @@ fn stop(child: &mut std::process::Child) {
     let _ = child.wait();
 }
 
-/// Runs a test ROM until it saves its dump.
-fn emulate(rom: &[u8]) -> Dump {
+/// Runs a test ROM until it saves its dump, starting with `sav` in cartridge RAM if given.
+fn emulate(rom: &[u8], sav: Option<&[u8]>) -> Dump {
     static RUN: AtomicU32 = AtomicU32::new(0);
     let dir = std::env::temp_dir().join(format!(
         "sprk-emu-{}-{}",
@@ -91,6 +91,9 @@ fn emulate(rom: &[u8]) -> Dump {
     std::fs::create_dir_all(&dir).unwrap();
     let rom_path = dir.join("test.gb");
     std::fs::write(&rom_path, rom).unwrap();
+    if let Some(sav) = sav {
+        std::fs::write(dir.join("test.sav"), sav).unwrap();
+    }
     let mut child = mgba("test.gb")
         .current_dir(&dir)
         .stdin(Stdio::null())
@@ -177,7 +180,7 @@ fn sound_mask(addr: u16) -> u8 {
 /// driven by the hardware, such as `STAT`'s mode bits.
 fn readback_mask(addr: u16) -> u8 {
     match addr {
-        0x8000..=0x9FFF | 0xFE00..=0xFE9F => 0xFF,
+        0x8000..=0xBFFF | 0xFE00..=0xFE9F => 0xFF,
         0xFF40 | 0xFF42 | 0xFF43 | 0xFF45 | 0xFF47..=0xFF4B | 0xFFFF => 0xFF,
         0xFF41 => 0x78,
         // The hardware requests interrupts on its own schedule.
@@ -191,9 +194,13 @@ fn readback_mask(addr: u16) -> u8 {
     }
 }
 
-/// Runs a test ROM in the built-in emulator until it saves its dump.
-fn emulate_builtin(rom: &[u8]) -> Dump {
+/// Runs a test ROM in the built-in emulator until it saves its dump, starting with `sav` in
+/// cartridge RAM if given.
+fn emulate_builtin(rom: &[u8], sav: Option<&[u8]>) -> Dump {
     let mut gb = Gameboy::new(rom.to_vec()).expect("a valid ROM");
+    if let Some(sav) = sav {
+        gb.bus.cart.load_ram(sav).expect("the save fits");
+    }
     let limit = 120 * CLOCK_HZ;
     loop {
         gb.run_cycles(CLOCK_HZ / 60);
@@ -215,9 +222,20 @@ enum Emulator {
 
 type Run = ((OptLevel, Emulator), codegen::Rom, Dump);
 
+/// How a test runs its ROMs.
+#[derive(Debug, Clone, Default)]
+struct Setup {
+    /// Cartridge RAM to start with, as a battery would have kept it.
+    sav: Option<Vec<u8>>,
+}
+
 /// Compiles at each optimization level and runs the ROM in the built-in emulator, and at `-O0`
 /// and `-O2` in mGBA too.
 fn run_everywhere(module: &Module) -> Vec<Run> {
+    run_everywhere_with(module, &Setup::default())
+}
+
+fn run_everywhere_with(module: &Module, setup: &Setup) -> Vec<Run> {
     std::thread::scope(|s| {
         let jobs: Vec<_> = OptLevel::ALL
             .into_iter()
@@ -238,9 +256,10 @@ fn run_everywhere(module: &Module) -> Vec<Run> {
                         },
                     )
                     .expect("compiles");
+                    let sav = setup.sav.as_deref();
                     let dump = match emu {
-                        Emulator::Mgba => emulate(&rom.bytes),
-                        Emulator::Builtin => emulate_builtin(&rom.bytes),
+                        Emulator::Mgba => emulate(&rom.bytes, sav),
+                        Emulator::Builtin => emulate_builtin(&rom.bytes, sav),
                     };
                     ((opt, emu), rom, dump)
                 })
@@ -259,13 +278,29 @@ fn check(src: &str) -> Dump {
 }
 
 fn check_module(module: &Module) -> Dump {
+    check_module_with(module, &Setup::default())
+}
+
+fn check_module_with(module: &Module, setup: &Setup) -> Dump {
     let main = module.fn_named("main").unwrap();
-    let runs = run_everywhere(module);
+    let runs = run_everywhere_with(module, setup);
+    let layout = sprk::save::Layout::of(module);
+    let loaded = layout.zip(setup.sav.as_ref()).and_then(|(l, s)| l.read(s));
     for (opt, rom, dump) in &runs {
         // The interpreter places globals where the ROM did, so stored addresses match.
         let mut interp =
             Interp::with_layout(module, Hw::default(), &rom.globals).expect("fits in memory");
+        if let Some(data) = &loaded {
+            interp.load_save(data);
+        }
         let result = interp.call(main, &[]);
+        if let Some(layout) = layout {
+            assert_eq!(
+                layout.read(&dump.save),
+                interp.saved.clone().or(loaded.clone()),
+                "{opt:?}: the save"
+            );
+        }
         match result {
             Ok(v) => {
                 assert!(
@@ -305,6 +340,70 @@ fn check_module(module: &Module) -> Dump {
         }
     }
     runs.into_iter().last().expect("four runs").2
+}
+
+#[test]
+fn saves_survive_power_off() {
+    let module = compile(
+        "sram u16 best = 7;
+         sram u8 names[3] = {1, 2, 3};
+         struct S { i8 a; u16 b; }
+         sram S s;
+         u8 plain = 4;
+         u16 main() {
+             u16 before = best;
+             best = best + 5;
+             names[1] = names[1] + 9;
+             s.b = s.b + 300;
+             save();
+             best = best + 1;
+             s.a = s.a - 1;
+             save();
+             best = 1000;
+             return before;
+         }",
+    );
+    let first = check_module(&module);
+    assert_eq!(first.result, 7, "no save yet: the initial values");
+    let mut sav = first.save.clone();
+    sav.resize(0x8000, 0);
+    let second = check_module_with(&module, &Setup { sav: Some(sav) });
+    assert_eq!(second.result, 13, "the second save's value");
+    let mut sav = second.save.clone();
+    sav.resize(0x8000, 0);
+    // A copy with a broken byte is passed over for the other one.
+    let newer = if sav[0x1006].wrapping_sub(sav[6]) as i8 > 0 {
+        0x1000
+    } else {
+        0
+    };
+    sav[newer + 9] ^= 0x40;
+    let third = check_module_with(&module, &Setup { sav: Some(sav) });
+    assert_eq!(
+        third.result, 18,
+        "the older copy, from the first save of the run before"
+    );
+    // Another layout's save is not read.
+    let other = compile(
+        "sram u16 best = 7; sram u8 names[4];
+         u16 main() { return best; }",
+    );
+    let mut sav = second.save;
+    sav.resize(0x8000, 0);
+    assert_eq!(
+        check_module_with(&other, &Setup { sav: Some(sav) }).result,
+        7
+    );
+}
+
+#[test]
+fn cartridge_ram_globals_work() {
+    let dump = check(
+        "u8 ram[16] at(0xA010);
+         u16 main() { ram[3] = 42; ram[4] = ram[3] + 1; return ram[4]; }",
+    );
+    assert_eq!(dump.result, 43);
+    assert_eq!(dump.save[0x14], 43);
 }
 
 #[test]

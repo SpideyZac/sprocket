@@ -30,6 +30,7 @@ pub mod png;
 pub mod profile;
 pub mod range;
 pub mod regalloc;
+pub mod save;
 pub mod sema;
 pub mod sm83;
 pub mod song;

@@ -46,11 +46,12 @@ pub struct Completion {
 }
 
 const TYPES: [&str; 7] = ["u8", "i8", "u16", "i16", "bool", "fix8_8", "fix9_7"];
-const BUILTINS: [&str; 9] = [
+const BUILTINS: [&str; 10] = [
     "halt",
     "enable_interrupts",
     "disable_interrupts",
     "oam_dma",
+    "save",
     "tiles",
     "tileset",
     "tilemap",

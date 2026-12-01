@@ -221,6 +221,8 @@ pub enum Inst {
     SetIme(bool),
     /// Copies 160 bytes from the start of a global to OAM.
     OamDma(GlobalId),
+    /// Writes the `sram` globals to the save in cartridge RAM.
+    Save,
     /// A statement starts here, at this place in the source. Only for debug information: it does
     /// nothing, and passes look through it.
     Pos(SrcPos),
@@ -305,6 +307,8 @@ pub struct Function {
     pub file: usize,
     /// Its `cycles` and `bytes` budgets, checked against the compiled code.
     pub budget: crate::ast::Budget,
+    /// The ROM bank `bank(n)` asks for.
+    pub bank: Option<u16>,
     /// Where its source variables live, for the debugger. Only kept unoptimized: the optimizer
     /// clears it.
     pub vars: Vec<Var>,
@@ -386,7 +390,7 @@ impl Renumber<'_> {
                     None => {}
                 }
             }
-            Inst::Halt | Inst::SetIme(_) | Inst::OamDma(_) | Inst::Pos(_) => {}
+            Inst::Halt | Inst::SetIme(_) | Inst::OamDma(_) | Inst::Save | Inst::Pos(_) => {}
         }
     }
 
@@ -461,7 +465,7 @@ impl Inst {
                 addr(src, &mut out);
             }
             Inst::MemSet { dst, .. } => addr(dst, &mut out),
-            Inst::Halt | Inst::SetIme(_) | Inst::OamDma(_) | Inst::Pos(_) => {}
+            Inst::Halt | Inst::SetIme(_) | Inst::OamDma(_) | Inst::Save | Inst::Pos(_) => {}
             Inst::Call { args, dst, .. } => {
                 for arg in args {
                     match arg {
@@ -499,6 +503,7 @@ impl Inst {
             | Inst::Halt
             | Inst::SetIme(_)
             | Inst::OamDma(_)
+            | Inst::Save
             | Inst::Pos(_) => Vec::new(),
         }
     }
@@ -538,7 +543,8 @@ impl Inst {
             | Inst::Call { .. }
             | Inst::Halt
             | Inst::SetIme(_)
-            | Inst::OamDma(_) => true,
+            | Inst::OamDma(_)
+            | Inst::Save => true,
             _ => false,
         }
     }
@@ -717,6 +723,10 @@ pub struct Global {
     pub dma_source: bool,
     /// `fast_ram`: it lives in high RAM.
     pub fast: bool,
+    /// `sram`: it lives in work RAM, starts from the save if there is one, and `save` writes it.
+    pub sram: bool,
+    /// The ROM bank `bank(n)` asks for, for read-only data.
+    pub bank: Option<u16>,
     /// The source file it comes from.
     pub file: usize,
 }
@@ -1006,6 +1016,8 @@ impl Verifier<'_> {
             }
             Inst::MemSet { dst, .. } => self.addr(dst),
             Inst::Halt | Inst::SetIme(_) => Ok(()),
+            Inst::Save if self.m.globals.iter().any(|g| g.sram) => Ok(()),
+            Inst::Save => Err("save without `sram` globals".into()),
             Inst::OamDma(g) => match self.m.globals.get(g.0) {
                 Some(global) if global.dma_source => Ok(()),
                 _ => Err(format!("oam_dma from g{}, which is not a DMA source", g.0)),
@@ -1163,6 +1175,7 @@ impl fmt::Display for Inst {
                 write!(f, ")")
             }
             Inst::Halt => write!(f, "halt"),
+            Inst::Save => write!(f, "save"),
             Inst::SetIme(on) => write!(f, "{}", if *on { "ei" } else { "di" }),
             Inst::OamDma(g) => write!(f, "oam_dma g{}", g.0),
             Inst::Pos(p) => write!(f, "pos {}:{}", p.file, p.at),

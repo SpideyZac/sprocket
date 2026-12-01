@@ -127,6 +127,7 @@ pub fn inst(f: &Function, inst: &Inst) -> Cost {
         Inst::Halt => cost(2, 2),
         Inst::SetIme(_) => cost(1, 1),
         Inst::OamDma(_) => cost(12, 175),
+        Inst::Save => cost(3, 6),
         Inst::Pos(_) => cost(0, 0),
     }
 }
