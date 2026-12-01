@@ -33,7 +33,7 @@
   <tr><td><code>sprk lsp</code>, <code>sprk dap</code></td><td>The language server and the debug adapter, for editors (see <a href="#editors">Editors</a>).</td></tr>
   <tr><td><code>sprk bench [dir] [--check | --save]</code></td><td>Runs the benchmark programs in <code>bench/</code> at every level in the built-in emulator and shows ROM, RAM, and cycles against <code>bench/baseline.json</code>. <code>--check</code> fails if any grew; <code>--save</code> records the new numbers.</td></tr>
   <tr><td><code>sprk run file.spk [-O<i>level</i>]</code></td><td>Compiles and plays the program in the built-in emulator.</td></tr>
-  <tr><td><code>sprk run game.gb</code></td><td>Plays any DMG ROM that uses no memory bank controller, MBC1, or MBC5.</td></tr>
+  <tr><td><code>sprk run game.gb</code></td><td>Plays any DMG ROM that uses no memory bank controller, MBC1, MBC3 (without the clock), or MBC5.</td></tr>
 </table>
 
 <h2>Optimization levels</h2>
