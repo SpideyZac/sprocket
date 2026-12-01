@@ -442,13 +442,15 @@ void main() {
 }
 ";
 
-    fn debugger(opt: OptLevel) -> Debugger {
+    /// With `spread`, each function is in a bank of its own and calls go through trampolines.
+    fn debugger(opt: OptLevel, spread: bool) -> Debugger {
         let (files, _) = load::load_mem(&[("main.spk", SRC)]);
         let (program, diags) = sema::check(&files);
         assert!(diags.is_empty(), "{diags:?}");
         let module = build::build(&files, &program);
         let opts = Options {
             opt,
+            spread,
             ..Options::default()
         };
         let rom = codegen::compile(&module, &opts).unwrap();
@@ -462,7 +464,13 @@ void main() {
 
     #[test]
     fn breakpoints_stack_and_variables() {
-        let mut d = debugger(OptLevel::O0);
+        for spread in [false, true] {
+            breakpoints_stack_and_variables_in(spread);
+        }
+    }
+
+    fn breakpoints_stack_and_variables_in(spread: bool) {
+        let mut d = debugger(OptLevel::O0, spread);
         let b = d.break_line(0, 3).unwrap().clone();
         assert_eq!(b.line, 3);
         d.cont();
@@ -491,7 +499,13 @@ void main() {
 
     #[test]
     fn stepping_into_over_and_out() {
-        let mut d = debugger(OptLevel::O0);
+        for spread in [false, true] {
+            stepping_into_over_and_out_in(spread);
+        }
+    }
+
+    fn stepping_into_over_and_out_in(spread: bool) {
+        let mut d = debugger(OptLevel::O0, spread);
         d.break_fn("twice").unwrap();
         d.cont();
         assert!(matches!(d.finish(1_000_000), Stop::Breakpoint(_)));
@@ -518,7 +532,7 @@ void main() {
 
     #[test]
     fn traps_and_optimized_code() {
-        let mut d = debugger(OptLevel::O2);
+        let mut d = debugger(OptLevel::O2, true);
         d.break_line(0, 13).unwrap();
         d.cont();
         assert!(matches!(d.finish(1_000_000), Stop::Breakpoint(_)));
@@ -527,7 +541,7 @@ void main() {
         assert_eq!(d.show(&d.eval("g", None).unwrap()), "6");
         d.cont();
         assert_eq!(d.finish(1_000_000), Stop::Trapped);
-        let mut d = debugger(OptLevel::O0);
+        let mut d = debugger(OptLevel::O0, false);
         d.cont();
         assert_eq!(d.finish(1_000_000), Stop::Trapped);
         assert_eq!(d.location(), "main.spk:14 in main");

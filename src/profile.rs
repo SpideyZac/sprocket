@@ -250,9 +250,14 @@ void main() {
         let (program, diags) = sema::check(&files);
         assert!(diags.is_empty(), "{diags:?}");
         let module = build::build(&files, &program);
-        for opt in [OptLevel::O0, OptLevel::O2] {
+        for (opt, spread) in [
+            (OptLevel::O0, false),
+            (OptLevel::O2, false),
+            (OptLevel::O0, true),
+        ] {
             let opts = Options {
                 opt,
+                spread,
                 ..Options::default()
             };
             let rom = codegen::compile(&module, &opts).unwrap();

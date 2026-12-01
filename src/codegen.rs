@@ -3265,9 +3265,23 @@ impl Usage {
         let mut out = String::new();
         let _ = writeln!(
             out,
-            "ROM       {:>5} of {ROM_END} bytes: {CODE_START} header, {} startup, {} runtime, {code} code, {} shared, {data} data",
-            self.rom, self.startup, self.runtime, self.shared
+            "ROM       {:>5} of {} bytes: {CODE_START} header, {} startup, {} runtime, {code} code, {} shared, {data} data",
+            self.rom, self.rom_size, self.startup, self.runtime, self.shared
         );
+        if !self.banks.is_empty() {
+            let banks: Vec<String> = self
+                .banks
+                .iter()
+                .enumerate()
+                .map(|(b, used)| format!("{b}: {used}"))
+                .collect();
+            let _ = writeln!(
+                out,
+                "Banks     {} of 16384 bytes each ({} in trampolines)",
+                banks.join(", "),
+                self.trampolines
+            );
+        }
         let ram = self.ram_globals + self.ram_frames + self.stack;
         let _ = writeln!(
             out,
@@ -3304,10 +3318,15 @@ impl Usage {
         }
         let mut fns: Vec<usize> = (0..m.fns.len()).filter(|&f| self.code[f] > 0).collect();
         fns.sort_by_key(|&f| (std::cmp::Reverse(self.code[f]), f));
+        let banked = !self.fn_banks.is_empty();
         let _ = writeln!(
             out,
-            "\n{:<24} {:<20} {:>6} {:>6}",
-            "Function", "Module", "Code", "Frame"
+            "\n{:<24} {:<20} {:>6} {:>6}{}",
+            "Function",
+            "Module",
+            "Code",
+            "Frame",
+            if banked { "   Bank" } else { "" }
         );
         for f in fns {
             let (w, h) = self.frames[f];
@@ -3316,9 +3335,13 @@ impl Usage {
             } else {
                 w.to_string()
             };
+            let bank = match banked {
+                true => format!(" {:>6}", self.fn_banks[f]),
+                false => String::new(),
+            };
             let _ = writeln!(
                 out,
-                "{:<24} {:<20} {:>6} {frame:>6}",
+                "{:<24} {:<20} {:>6} {frame:>6}{bank}",
                 m.fns[f].name, files[m.fns[f].file], self.code[f]
             );
         }

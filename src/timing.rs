@@ -890,6 +890,15 @@ mod tests {
     }
 
     fn compile(src: &str, opt: crate::codegen::OptLevel) -> crate::codegen::Rom {
+        compile_banked(src, opt, false)
+    }
+
+    /// With `spread`, each function in a bank of its own.
+    fn compile_banked(
+        src: &str,
+        opt: crate::codegen::OptLevel,
+        spread: bool,
+    ) -> crate::codegen::Rom {
         let (files, diags) = crate::load::load_mem(&[("main.spk", src)]);
         assert!(diags.is_empty(), "{diags:?}");
         let (program, diags) = crate::sema::check(&files);
@@ -897,6 +906,7 @@ mod tests {
         let module = crate::build::build(&files, &program);
         let opts = crate::codegen::Options {
             opt,
+            spread,
             ..Default::default()
         };
         crate::codegen::compile(&module, &opts).unwrap()
@@ -925,9 +935,13 @@ mod tests {
     }
 
     fn check(src: &str, name: &str) -> Vec<(Cost, Vec<u32>)> {
+        check_banked(src, name, false)
+    }
+
+    fn check_banked(src: &str, name: &str, spread: bool) -> Vec<(Cost, Vec<u32>)> {
         let mut out = Vec::new();
         for opt in crate::codegen::OptLevel::ALL {
-            let rom = compile(src, opt);
+            let rom = compile_banked(src, opt, spread);
             let Some(&(at, _)) = rom.debug.symbols.iter().find(|s| s.1 == name) else {
                 continue;
             };
@@ -1028,6 +1042,35 @@ mod tests {
         let inner = t.function(tick).unwrap();
         let outer = t.handler(tick).unwrap();
         assert!(outer.min.unwrap() > inner.min.unwrap() + DISPATCH);
+    }
+
+    /// Calls through trampolines, to functions in other banks and to bank 0 with a bank mapped
+    /// for their data, cost what the emulator says.
+    #[test]
+    fn calls_between_banks_stay_within_bounds() {
+        let src = "const u8 T[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+            u8 g;
+            noinline u8 add(u8 a, u8 b) { return a + b; }
+            noinline u8 sum(const u8 s[]) {
+                u8 t = 0;
+                for (u8 i = 0; i < 8; i++) { t = add(t, s[i]); }
+                return t;
+            }
+            noinline void f(u8 x) { g = sum(T) + add(x, 1); }
+            void main() { f(1); f(2); }";
+        for (cost, seen) in check_banked(src, "f", true) {
+            assert!(matches!(cost.max, Max::Cycles(_)), "{cost:?}");
+            assert_eq!(seen.len(), 2);
+        }
+        // Straight code through a trampoline is exact.
+        let src = "u8 g;
+            noinline u8 add(u8 a, u8 b) { return a + b; }
+            noinline void h() { g = add(1, 2); }
+            void main() { h(); }";
+        for (cost, seen) in check_banked(src, "h", true) {
+            assert_eq!(cost.min, Some(seen[0]));
+            assert_eq!(cost.max, Max::Cycles(seen[0]));
+        }
     }
 
     #[test]

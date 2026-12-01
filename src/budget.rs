@@ -190,6 +190,11 @@ mod tests {
     use crate::{build, load, sema};
 
     fn diags(src: &str, opt: OptLevel) -> Vec<String> {
+        diags_banked(src, opt, false)
+    }
+
+    /// With `spread`, each function in a bank of its own.
+    fn diags_banked(src: &str, opt: OptLevel, spread: bool) -> Vec<String> {
         let (files, diags) = load::load_mem(&[("main.spk", src)]);
         assert!(diags.is_empty(), "{diags:?}");
         let (program, diags) = sema::check(&files);
@@ -197,6 +202,7 @@ mod tests {
         let module = build::build(&files, &program);
         let opts = Options {
             opt,
+            spread,
             ..Options::default()
         };
         let rom = codegen::compile(&module, &opts).unwrap();
@@ -211,8 +217,13 @@ mod tests {
         let base = "u8 g; u8 t[64];
             BUDGET noinline void f(u8 n) { for (u8 i = 0; i < 64; i++) { t[i] = n; } }
             void main() { f(3); }";
-        for opt in [OptLevel::O0, OptLevel::O1, OptLevel::Os] {
-            let with = |b: &str| diags(&base.replace("BUDGET", b), opt);
+        for (opt, spread) in [
+            (OptLevel::O0, false),
+            (OptLevel::O1, false),
+            (OptLevel::Os, false),
+            (OptLevel::O1, true),
+        ] {
+            let with = |b: &str| diags_banked(&base.replace("BUDGET", b), opt, spread);
             assert_eq!(
                 with("cycles(100000) bytes(1000)"),
                 Vec::<String>::new(),
