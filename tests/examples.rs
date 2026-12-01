@@ -412,5 +412,14 @@ fn catch() {
             frames(gb, 76);
         }
         assert_ne!(map(gb, 7, 0), b'0', "{opt:?}: caught a star");
+        // The first game shows no best score; the next shows this one's, from the save.
+        assert_eq!(map(gb, 16, 0), b'0', "{opt:?}");
+        let score: Vec<u8> = (7..10).map(|x| map(gb, x, 0)).collect();
+        let ram = gb.bus.cart.ram().to_vec();
+        let mut next = Gameboy::new(rom("catch.spk", opt)).unwrap();
+        next.bus.cart.load_ram(&ram).unwrap();
+        frames(&mut next, 400);
+        let best: Vec<u8> = (16..19).map(|x| next.bus.peek(0x9800 + x)).collect();
+        assert_eq!(best, score, "{opt:?}: the best score came back");
     });
 }

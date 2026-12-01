@@ -1,3 +1,4 @@
 /target
 /tools
 /editors/vscode/node_modules
+*.sav

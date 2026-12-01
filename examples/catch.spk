@@ -1,6 +1,7 @@
 // Catch the falling stars: left and right walk, and each star caught scores. Art, map,
 // animation, and music come from asset files in `catch/`; a vblank handler shows the sprites,
-// redraws the score, and plays the music.
+// redraws the score, and plays the music. The best score is saved on the cartridge and shown
+// from the next game on.
 
 import "std/gb.spk";
 import "std/sprite.spk";
@@ -28,6 +29,7 @@ Star stars[3];
 u8 frames;
 u8 score;
 u8 shown_score = 255;
+sram u8 best;
 
 interrupt(vblank) void on_vblank() {
     sprites_flush();
@@ -37,6 +39,20 @@ interrupt(vblank) void on_vblank() {
     }
     frames++;
     music_tick(MUSIC);
+}
+
+// `print_u16` runs in the handler, and a function cannot run both there and outside it.
+void show_best() {
+    u8 x = 16;
+    if (best >= 100) {
+        MAP[0][x] = 48 + best / 100;
+        x++;
+    }
+    if (best >= 10) {
+        MAP[0][x] = 48 + best / 10 % 10;
+        x++;
+    }
+    MAP[0][x] = 48 + best % 10;
 }
 
 void drop(u8 i) {
@@ -58,6 +74,8 @@ void main() {
     }
     font_load(32, Shade.Black);
     print(1, 0, "SCORE");
+    print(11, 0, "BEST");
+    show_best();
     sprites_hide_all();
     BGP = { .c0 = Shade.White, .c1 = Shade.Light, .c2 = Shade.Dark, .c3 = Shade.Black };
     OBP0 = { .c0 = Shade.White, .c1 = Shade.Light, .c2 = Shade.Dark, .c3 = Shade.Black };
@@ -109,6 +127,10 @@ void main() {
             Rect s = {stars[i].x, stars[i].y, 8, 8};
             if (overlaps(&me, &s)) {
                 score++;
+                if (score > best) {
+                    best = score;
+                    save();
+                }
                 drop(i);
             } else if (stars[i].y > 136) {
                 drop(i);

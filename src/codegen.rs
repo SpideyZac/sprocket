@@ -339,6 +339,8 @@ struct Gen<'m> {
     banked: bool,
     wide: bool,
     bank_call: Option<Label>,
+    /// Where the other routines start: the save routines and the trampoline routine.
+    routines: Vec<Label>,
     /// The labels of the RAM images, and of the trampolines with the functions they reach and
     /// the banks they map.
     images: [Label; 2],
@@ -993,6 +995,7 @@ fn compile_with(m: &ir::Module, opts: &Options, keep_data_calls: bool) -> Result
             banked,
             wide,
             bank_call: None,
+            routines: Vec::new(),
             images: [image_label, hram_label],
             stubs: Vec::new(),
             site: (0, 0),
@@ -1787,6 +1790,7 @@ impl Gen<'_> {
         let l = self.label();
         let go = self.label();
         self.bank_call = Some(l);
+        self.routines.extend([l, go]);
         self.at(l);
         self.ops([Op::Ld(R8::B, R8::A), Op::LdhA(BANK_NOW), Op::Push(Stk::Af)]);
         if self.wide {
@@ -1956,6 +1960,7 @@ impl Gen<'_> {
         .iter()
         .chain(&self.fn_labels)
         .chain(&self.outlined)
+        .chain(&self.routines)
         .map(|l| l.0)
         .collect();
         let mut regions: HashMap<u32, Region> = HashMap::new();
@@ -2225,6 +2230,9 @@ impl Gen<'_> {
 
         // sum: D and E = the two checksum sums of BC (at least 1) bytes from HL.
         let sum = self.label();
+        let check = self.label();
+        self.routines
+            .extend([sum, check, self.rt.save_load, self.rt.save_write]);
         self.at(sum);
         self.op(Op::Ld16(R16::De, Word::Abs(0)));
         let l = self.label();
@@ -2243,7 +2251,6 @@ impl Gen<'_> {
         ]);
 
         // check: whether the copy at HL is valid (Z), and its sequence number in A.
-        let check = self.label();
         self.at(check);
         self.ops([
             Op::Push(Stk::Hl),
@@ -3625,6 +3632,14 @@ mod tests {
              0xB000-0xB011"
         );
         assert!(compile_src("sram u8 s[10]; u8 r[4] at(0xA012); void main() { save(); }").is_ok());
+        // The save routines follow the runtime routines a handler may call.
+        assert!(
+            compile_src(
+                "sram u8 s; i8 g; interrupt(vblank) void v() { g = g / 3 + (g >> s); }
+                 void main() { s = (u8)g; save(); }"
+            )
+            .is_ok()
+        );
     }
 
     /// rgbfix rewrites the logo and both checksums; a valid header comes back unchanged.
