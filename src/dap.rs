@@ -16,7 +16,7 @@ use sprk::profile::FRAME;
 use crate::window;
 
 /// Reads one message: `Content-Length` headers, a blank line, then JSON.
-fn read_message(r: &mut impl BufRead) -> Option<Json> {
+pub fn read_message(r: &mut impl BufRead) -> Option<Json> {
     let mut len = None;
     loop {
         let mut line = String::new();

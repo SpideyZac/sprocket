@@ -135,6 +135,11 @@ impl Analysis {
         Ok(a)
     }
 
+    /// Whether the files parsed, so sema could check them.
+    pub fn parsed(&self) -> bool {
+        self.program.is_some()
+    }
+
     pub fn file_named(&self, path: &Path) -> Option<usize> {
         let want = std::fs::canonicalize(path).ok();
         self.files.iter().position(|f| {
@@ -428,6 +433,8 @@ impl Analysis {
         if src[..start].ends_with('.') {
             return self.members(file, src, start - 1);
         }
+        // Scopes come from the analyzed text, which may be older than `src`.
+        let at = self.old_offset(file, src, at);
         let mut out = Vec::new();
         let add = |out: &mut Vec<Completion>, label: &str, kind: Kind, detail: String| {
             if !out.iter().any(|c: &Completion| c.label == label) {
@@ -501,6 +508,29 @@ impl Analysis {
         out
     }
 
+    /// Where `at` in `src`, a newer text of `file`, was in the analyzed text: past the edit, it
+    /// shifts with it; inside it, it is where the edit starts.
+    fn old_offset(&self, file: usize, src: &str, at: usize) -> usize {
+        let old = &self.files[file].src;
+        let (a, b) = (old.as_bytes(), src.as_bytes());
+        let prefix = a.iter().zip(b).take_while(|(x, y)| x == y).count();
+        let room = a.len().min(b.len()) - prefix;
+        let suffix = a
+            .iter()
+            .rev()
+            .zip(b.iter().rev())
+            .take(room)
+            .take_while(|(x, y)| x == y)
+            .count();
+        if at <= prefix {
+            at
+        } else if at >= b.len() - suffix {
+            at + a.len() - b.len()
+        } else {
+            prefix
+        }
+    }
+
     /// Whether the item `sym` names is `public`.
     fn public(&self, sym: Sym) -> bool {
         let Some((file, span)) = self.program().and_then(|p| p.index.defs.get(&sym)) else {
@@ -543,7 +573,7 @@ impl Analysis {
         let Link::Name(name) = first else {
             return Vec::new();
         };
-        let mut ty = match self.lookup(file, name, dot) {
+        let mut ty = match self.lookup(file, name, self.old_offset(file, src, dot)) {
             Some(t) => t,
             None => {
                 // An enum's name: its variants.

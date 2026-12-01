@@ -1,5 +1,6 @@
 mod audio;
 mod dap;
+mod lsp;
 mod repl;
 mod window;
 
@@ -19,6 +20,7 @@ const USAGE: &str = "usage: sprk check <file.spk>
        sprk profile <file.spk> [-O<level>] [--frames <n>]
        sprk debug <file.spk> [-O<level>] [--headless]
        sprk dap  (the debugger for editors, over the Debug Adapter Protocol)
+       sprk lsp  (the language server for editors)
        sprk bench [dir] [--check | --save]
        sprk fmt [--check] <file.spk | dir>...
 levels: -O0 (default), -O1, -O2, -Os, -Oz, -Ocycles
@@ -43,6 +45,10 @@ fn main() -> ExitCode {
             dap::serve();
             ExitCode::SUCCESS
         }
+        [cmd] if cmd == "lsp" => match lsp::serve() {
+            true => ExitCode::SUCCESS,
+            false => ExitCode::FAILURE,
+        },
         _ => usage(),
     }
 }
