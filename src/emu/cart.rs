@@ -99,6 +99,11 @@ impl Cart {
         Ok(())
     }
 
+    /// The byte at `offset` in the ROM file, wrapped to its size.
+    pub fn rom_byte(&self, offset: usize) -> u8 {
+        self.rom[offset & (self.rom.len() - 1)]
+    }
+
     fn rom_at(&self, bank: usize, addr: u16) -> u8 {
         let i = bank * 0x4000 + usize::from(addr & 0x3FFF);
         self.rom[i & (self.rom.len() - 1)]

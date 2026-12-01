@@ -1,8 +1,10 @@
 pub mod asset;
 pub mod ast;
+pub mod bank;
 pub mod bench;
 pub mod budget;
 pub mod build;
+pub mod cartridge;
 pub mod codegen;
 pub mod cost;
 pub mod debug;
@@ -18,6 +20,7 @@ pub mod interp;
 pub mod ir;
 pub mod json;
 pub mod lexer;
+pub mod link;
 pub mod load;
 pub mod loops;
 pub mod lower;

@@ -226,6 +226,7 @@ fn run_all(module: &sprk::ir::Module) {
                 test_dump,
                 opt,
                 listing: test_dump,
+                ..Default::default()
             };
             let _ = sprk::codegen::compile(module, &options);
         }

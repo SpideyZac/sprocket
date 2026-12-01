@@ -559,7 +559,7 @@ impl Session {
                 self.d
                     .vars(&frame)
                     .iter()
-                    .map(|v| (v.name.clone(), Value::At(v.ty.clone(), v.addr)))
+                    .map(|v| (v.name.clone(), Value::At(v.ty.clone(), u32::from(v.addr))))
                     .collect()
             }
             Some(Handle::Globals) => self

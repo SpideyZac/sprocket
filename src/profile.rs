@@ -1,10 +1,10 @@
 //! The cycle profiler: runs a program in the emulator and counts where its machine cycles go,
 //! by instruction, then by function and source line, frame by frame, and per interrupt.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write;
 
-use crate::codegen::Code;
+use crate::codegen::{Code, Far};
 use crate::debug::Info;
 use crate::emu::{FRAME_CYCLES, Gameboy};
 use crate::timing::{Flow, decode};
@@ -28,10 +28,11 @@ struct Active {
     start: u64,
 }
 
+#[derive(Default)]
 pub struct Profile {
     /// Machine cycles spent on the instruction at each address, interrupt dispatch counted with
     /// the handler's entry.
-    pub cycles: Vec<u64>,
+    pub cycles: BTreeMap<Far, u64>,
     /// Machine cycles the CPU spent halted or stopped.
     pub idle: u64,
     /// Busy machine cycles of each finished frame.
@@ -42,23 +43,11 @@ pub struct Profile {
     active: Option<Active>,
 }
 
-impl Default for Profile {
-    fn default() -> Self {
-        Profile {
-            cycles: vec![0; 0x10000],
-            idle: 0,
-            frames: Vec::new(),
-            busy: 0,
-            handlers: HashMap::new(),
-            active: None,
-        }
-    }
-}
-
 impl Profile {
     /// Runs one instruction (or dispatch, or idle cycle), counting its cycles.
     pub fn step(&mut self, gb: &mut Gameboy, info: &Info) {
         let pc = gb.cpu.pc;
+        let at = gb.far(pc);
         let waiting = gb.cpu.halted || gb.cpu.stopped;
         let before = gb.bus.cycles;
         let opcode = gb.bus.peek(pc);
@@ -76,9 +65,9 @@ impl Profile {
             && gb.cpu.sp != 0
             && u16::from_le_bytes([gb.bus.peek(gb.cpu.sp), gb.bus.peek(gb.cpu.sp + 1)]) == pc;
         if dispatched {
-            self.cycles[usize::from(now)] += spent;
+            *self.cycles.entry(Far::from(now)).or_default() += spent;
             let entry = match decode(now, |a| gb.bus.peek(a)).flow {
-                Flow::Jump { target, .. } => Some(target),
+                Flow::Jump { target, .. } => Some(Far::from(target)),
                 _ => None,
             };
             if let Some(Code::Entry(f)) = entry.and_then(|e| info.map.code_at(e)).map(|c| c.1) {
@@ -90,7 +79,7 @@ impl Profile {
             }
             return;
         }
-        self.cycles[usize::from(pc)] += spent;
+        *self.cycles.entry(at).or_default() += spent;
         if opcode == 0xD9
             && let Some(a) = &self.active
             && gb.cpu.sp == a.sp.wrapping_add(2)
@@ -123,7 +112,7 @@ impl Profile {
     /// Where the cycles went: frames, functions, handlers, and the hottest lines.
     pub fn report(&self, info: &Info) -> String {
         let mut out = String::new();
-        let busy: u64 = self.cycles.iter().sum();
+        let busy: u64 = self.cycles.values().sum();
         let pct = |n: u64| {
             if busy == 0 {
                 0.0
@@ -148,13 +137,12 @@ impl Profile {
             );
         }
         let _ = writeln!(out, "halted {} cycles, busy {busy}", self.idle);
-        let mut by_code: HashMap<String, (u64, Option<std::ops::Range<u16>>)> = HashMap::new();
+        let mut by_code: HashMap<String, (u64, Option<std::ops::Range<Far>>)> = HashMap::new();
         let mut by_line: HashMap<(usize, u32), u64> = HashMap::new();
-        for (pc, &n) in self.cycles.iter().enumerate() {
+        for (&pc, &n) in &self.cycles {
             if n == 0 {
                 continue;
             }
-            let pc = pc as u16;
             let (name, at) = match info.map.code_at(pc) {
                 Some((r, Code::Function(f))) => (info.fns[f].name.clone(), Some(r)),
                 Some((_, Code::Entry(f))) => (format!("{} (entry)", info.fns[f].name), None),
@@ -166,6 +154,7 @@ impl Profile {
                     (format!("{name} (runtime)"), None)
                 }
                 Some((_, Code::Shared)) => ("shared code".into(), None),
+                Some((_, Code::Trampoline(_))) => ("calls between banks".into(), None),
                 Some((_, Code::Startup)) => ("startup".into(), None),
                 None if (0x40..0x68).contains(&pc) => ("interrupt dispatch".into(), None),
                 None if (0x100..0x150).contains(&pc) => ("startup".into(), None),

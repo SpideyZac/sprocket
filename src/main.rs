@@ -375,8 +375,8 @@ fn spk_files(path: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
 /// A symbol file in the format BGB, SameBoy, mGBA, and Emulicious read.
 fn symbols(debug: &sprk::codegen::DebugMap) -> String {
     let mut out = String::from("; sprk symbols\n");
-    for (addr, name) in &debug.symbols {
-        out.push_str(&format!("00:{addr:04X} {name}\n"));
+    for (at, name) in &debug.symbols {
+        out.push_str(&format!("{:02X}:{:04X} {name}\n", at >> 16, *at as u16));
     }
     out
 }
@@ -420,7 +420,8 @@ fn disasm(path: &str, rest: &[String]) -> ExitCode {
             }
             Listing::Code { addr, bytes, text } => {
                 let hex: Vec<String> = bytes.iter().map(|b| format!("{b:02X}")).collect();
-                println!("    {addr:04X}  {:<9} {text}", hex.join(" "));
+                let addr = sprk::codegen::show_far(addr);
+                println!("    {addr:>8}  {:<9} {text}", hex.join(" "));
             }
         }
     }

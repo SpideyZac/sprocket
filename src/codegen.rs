@@ -8,6 +8,7 @@
 
 use std::collections::HashMap;
 
+use crate::cartridge::{Cart, Header, Mbc};
 use crate::ir::{
     self, Addr, Arg, Base, BinOp, CmpOp, Conv, Dest, FnId, GlobalId, Inst, Operand, Param, Ret,
     RetVal, SrcPos, Term, UnOp, VReg, Width,
@@ -15,6 +16,7 @@ use crate::ir::{
 use crate::opt::Report;
 use crate::regalloc::{self, Home};
 use crate::sm83::{self, Alu, Cond, Ind, Label, Op, R8, R16, Rot, Stk, Word};
+use crate::{bank, link};
 
 pub use crate::opt::OptLevel;
 
@@ -26,12 +28,24 @@ pub struct Options {
     pub opt: OptLevel,
     /// Keep an assembly listing of the ROM in [`Rom::listing`].
     pub listing: bool,
+    /// The memory bank controller to use, instead of the smallest that fits.
+    pub mbc: Option<Mbc>,
+    /// Give the cartridge battery-backed RAM even without `sram` globals, for globals placed in
+    /// cartridge RAM.
+    pub battery: bool,
+    pub header: Header,
+    /// For tests: bank the ROM with each function in a bank of its own, the banks at different
+    /// addresses where they fit, so no two bytes of the ROM share an address.
+    pub spread: bool,
 }
 
 pub struct Rom {
     pub bytes: Vec<u8>,
-    /// Where each IR global lives.
+    /// Where each IR global lives, and its ROM bank: 0 for bank 0, RAM, and hardware; 1 for the
+    /// upper half of a ROM without banking.
     pub globals: Vec<u16>,
+    pub global_banks: Vec<u16>,
+    pub cart: Cart,
     /// What the optimizer did.
     pub report: Report,
     pub usage: Usage,
@@ -47,7 +61,7 @@ pub enum Listing {
     /// The next instructions are this statement's.
     Pos(SrcPos),
     Code {
-        addr: u16,
+        addr: Far,
         bytes: Vec<u8>,
         text: String,
     },
@@ -57,24 +71,24 @@ pub enum Listing {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DebugMap {
     /// Where each statement's code starts, in address order. Positions can share an address.
-    pub lines: Vec<(u16, SrcPos)>,
+    pub lines: Vec<(Far, SrcPos)>,
     /// The code, in address order: each function's and the rest.
-    pub code: Vec<(std::ops::Range<u16>, Code)>,
+    pub code: Vec<(std::ops::Range<Far>, Code)>,
     /// Per IR function: each register's address. Only at `-O0`: optimized code keeps registers
     /// in CPU registers and shares memory between them.
     pub vregs: Option<Vec<Vec<u16>>>,
     /// Per IR function: each slot's address.
     pub slots: Vec<Vec<u16>>,
     /// Named addresses: functions, runtime routines, and globals, in address order.
-    pub symbols: Vec<(u16, String)>,
+    pub symbols: Vec<(Far, String)>,
     /// Loop headers with the least and most times their back edges can be taken per entry, in
     /// address order.
-    pub loops: Vec<(u16, u32, u32)>,
+    pub loops: Vec<(Far, u32, u32)>,
 }
 
 impl DebugMap {
     /// The code `pc` is in, and where that code is.
-    pub fn code_at(&self, pc: u16) -> Option<(std::ops::Range<u16>, Code)> {
+    pub fn code_at(&self, pc: Far) -> Option<(std::ops::Range<Far>, Code)> {
         let i = self.code.partition_point(|(r, _)| r.start <= pc);
         let (r, c) = self.code.get(i.checked_sub(1)?)?;
         r.contains(&pc).then(|| (r.clone(), *c))
@@ -82,7 +96,7 @@ impl DebugMap {
 
     /// The statement `pc` is in: the last one starting at or before it in the same code, or the
     /// first in that code when `pc` is before them all (a function's entry).
-    pub fn pos_at(&self, pc: u16) -> Option<SrcPos> {
+    pub fn pos_at(&self, pc: Far) -> Option<SrcPos> {
         let (range, _) = self.code_at(pc)?;
         let i = self.lines.partition_point(|(a, _)| *a <= pc);
         match i.checked_sub(1).map(|i| self.lines[i]) {
@@ -107,6 +121,8 @@ pub enum Code {
     Function(usize),
     /// Sequences `-Oz` shares between functions.
     Shared,
+    /// Where calls to this function from other banks go.
+    Trampoline(usize),
 }
 
 /// Where the ROM and RAM go.
@@ -114,6 +130,15 @@ pub enum Code {
 pub struct Usage {
     /// Bytes of ROM in use, from address 0: the header, code, and data.
     pub rom: u32,
+    /// Bytes of ROM the cartridge has.
+    pub rom_size: u32,
+    /// A banked ROM's bytes in use in each bank, bank 0 counted from address 0; empty for a
+    /// ROM without banking.
+    pub banks: Vec<u32>,
+    /// A banked ROM's bank for each function.
+    pub fn_banks: Vec<u16>,
+    /// Bytes of trampolines for calls between banks.
+    pub trampolines: u32,
     /// The startup code with the interrupt entries, the runtime routines, and the sequences
     /// `-Oz` shares between functions.
     pub startup: u32,
@@ -150,6 +175,9 @@ const SGN: u8 = 0x8D;
 const SCRATCH: u8 = ACC;
 const SCRATCH_LEN: u16 = (SGN + 2 - ACC) as u16;
 const EXIT: u8 = 0x90;
+/// The ROM bank mapped while the program runs, two bytes: the exit, which uses the same bytes,
+/// switches banks no more.
+const BANK_NOW: u8 = EXIT;
 /// High RAM for `oam_dma`: the routine that starts the copy and waits it out (the CPU can only
 /// reach high RAM meanwhile), then a copy of whether interrupts are on, kept outside handlers.
 const DMA_ROUTINE: u8 = 0x93;
@@ -167,20 +195,46 @@ const DMA_CODE: [u8; 8] = [0xE0, 0x46, 0x3E, 0x28, 0x3D, 0x20, 0xFD, 0xC9];
 /// Where the CPU jumps for each interrupt, in the order of [`ir::Interrupt::ALL`].
 const VECTORS: u16 = 0x40;
 
-type Linked = (
-    Vec<u8>,
-    HashMap<u32, u16>,
-    Vec<(u16, SrcPos)>,
-    Option<Vec<Listing>>,
-);
+/// A place in ROM as the CPU sees it with its bank mapped: `bank << 16 | addr`. Addresses below
+/// `0x4000` and outside ROM have bank 0; a ROM without banking has bank 1 at `0x4000`.
+pub type Far = u32;
 
-/// The DMG boot ROM checks these bytes at 0x104.
-const LOGO: [u8; 48] = [
-    0xCE, 0xED, 0x66, 0x66, 0xCC, 0x0D, 0x00, 0x0B, 0x03, 0x73, 0x00, 0x83, 0x00, 0x0C, 0x00, 0x0D,
-    0x00, 0x08, 0x11, 0x1F, 0x88, 0x89, 0x00, 0x0E, 0xDC, 0xCC, 0x6E, 0xE6, 0xDD, 0xDD, 0xD9, 0x99,
-    0xBB, 0xBB, 0x67, 0x63, 0x6E, 0x0E, 0xEC, 0xCC, 0xDD, 0xDC, 0x99, 0x9F, 0xBB, 0xB9, 0x33, 0x3E,
-];
+pub fn far(bank: u16, addr: u16) -> Far {
+    match addr {
+        0x4000..0x8000 => u32::from(bank.max(1)) << 16 | u32::from(addr),
+        _ => u32::from(addr),
+    }
+}
 
+/// An address for people: `$4123`, or `$03:4123` in a ROM bank past the first two.
+pub fn show_far(at: Far) -> String {
+    match at >> 16 {
+        0 | 1 => format!("${:04X}", at as u16),
+        bank => format!("${bank:02X}:{:04X}", at as u16),
+    }
+}
+
+/// Where a place in ROM is in the ROM file.
+pub fn rom_offset(at: Far) -> usize {
+    match at >> 16 {
+        0 => at as usize,
+        bank => bank as usize * 0x4000 + (at as usize & 0x3FFF),
+    }
+}
+
+/// What a run of items is, for placing it in a bank.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Piece {
+    /// The startup code and runtime routines, or the interrupt entries: bank 0.
+    Fixed,
+    Function(usize),
+    /// A read-only global's data.
+    Data(usize),
+    /// The initial bytes of work RAM (0) or high RAM (1).
+    Image(usize),
+}
+
+#[derive(Clone)]
 pub(crate) enum Item {
     Label(Label),
     Op(Op),
@@ -190,12 +244,19 @@ pub(crate) enum Item {
     Word(Word),
     /// Where a statement's code starts, for debug information. Takes no space.
     Loc(SrcPos),
+    /// The items up to the next piece are one piece. Takes no space.
+    Piece(Piece),
+    /// `ld r, n` with the low (or, when set, high) byte of the bank a label is in.
+    LdBank(R8, Label, bool),
+    /// The next `call` is this IR call, which may map a bank for its data. Takes no space.
+    Site(bank::Site),
 }
 
 impl Item {
-    fn size(&self, long: bool) -> usize {
+    pub(crate) fn size(&self, long: bool) -> usize {
         match self {
-            Item::Label(_) | Item::Loc(_) => 0,
+            Item::Label(_) | Item::Loc(_) | Item::Piece(_) | Item::Site(_) => 0,
+            Item::LdBank(..) => 2,
             Item::Op(op) => op.size(),
             Item::Jump(..) if long => 3,
             Item::Jump(..) => 2,
@@ -212,11 +273,7 @@ fn word_add(w: Word, by: u16) -> Word {
     }
 }
 
-/// The `jr` offset from an instruction at `at` to `target`, if it fits.
-fn jr_offset(at: usize, target: u16) -> Option<i8> {
-    i8::try_from(i64::from(target) - (at as i64 + 2)).ok()
-}
-
+#[derive(Clone, Copy)]
 struct Runtime {
     memcpy: Label,
     memset: Label,
@@ -277,6 +334,17 @@ struct Gen<'m> {
     save: Option<SavePlan>,
     /// The program has globals in cartridge RAM, so cartridge RAM stays on.
     cart_ram_at: bool,
+    /// The ROM is banked: calls between banks go through trampolines and `bank_call`, which
+    /// keeps the mapped bank in high RAM at `BANK_NOW`. `wide` banks need nine bits.
+    banked: bool,
+    wide: bool,
+    bank_call: Option<Label>,
+    /// The labels of the RAM images, and of the trampolines with the functions they reach and
+    /// the banks they map.
+    images: [Label; 2],
+    stubs: Vec<(usize, u16, Label)>,
+    /// The block and instruction of the current function being generated.
+    site: (usize, usize),
     /// Subroutines `-Oz` made of repeated code.
     outlined: Vec<Label>,
     /// Headers of loops with known bounds, and the bounds.
@@ -586,13 +654,52 @@ fn plan_hram(
 
 /// Compiles the program whose entry point is `main`.
 pub fn compile(m: &ir::Module, opts: &Options) -> Result<Rom, String> {
+    match compile_with(m, opts, false) {
+        // Inlining can leave one function reading data from more banks than it can see at
+        // once. Calls that hand functions addresses of read-only data then stay calls, which
+        // can each map their data's bank.
+        Err(Failed(_, true)) if opts.opt.full() => compile_with(m, opts, true).map_err(|e| e.0),
+        result => result.map_err(|e| e.0),
+    }
+}
+
+/// Why a compile failed, and whether it was in placing banks.
+struct Failed(String, bool);
+
+impl From<String> for Failed {
+    fn from(e: String) -> Failed {
+        Failed(e, false)
+    }
+}
+
+impl From<&str> for Failed {
+    fn from(e: &str) -> Failed {
+        Failed(e.into(), false)
+    }
+}
+
+/// Compiles, keeping calls that pass addresses of read-only data when `keep_data_calls` is
+/// set.
+fn compile_with(m: &ir::Module, opts: &Options, keep_data_calls: bool) -> Result<Rom, Failed> {
     let optimized;
     let mut report = Report::default();
     let m = match opts.opt {
         OptLevel::O0 => m,
         level => {
             let mut o = m.clone();
-            report = crate::opt::optimize(&mut o, level);
+            if keep_data_calls && let Some(main) = m.fn_named("main") {
+                let targets =
+                    bank::reads(m, main.0, &vec![0; m.fns.len()], &Default::default()).data_targets;
+                for f in targets {
+                    o.fns[f].hints.inline = ir::Inline::Never;
+                    report.note(
+                        &o.fns[f].name,
+                        "kept its calls, which pass read-only data from banks of their own",
+                    );
+                }
+            }
+            let notes = crate::opt::optimize(&mut o, level);
+            report.notes.extend(notes.notes);
             optimized = o;
             &optimized
         }
@@ -722,7 +829,7 @@ pub fn compile(m: &ir::Module, opts: &Options) -> Result<Rom, String> {
             if let Some(a) = g.addr.filter(|a| (0xA000..0xC000).contains(a))
                 && copies.iter().any(|c| a < c.end && a + g.size > c.start)
             {
-                return Err(format!(
+                return Err(Failed::from(format!(
                     "`{}` at {a:#06X} overlaps the save in cartridge RAM, at {:#06X}-{:#06X} and \
                      {:#06X}-{:#06X}",
                     g.name,
@@ -730,7 +837,7 @@ pub fn compile(m: &ir::Module, opts: &Options) -> Result<Rom, String> {
                     copies[0].end - 1,
                     copies[1].start,
                     copies[1].end - 1
-                ));
+                )));
             }
         }
     }
@@ -763,10 +870,10 @@ pub fn compile(m: &ir::Module, opts: &Options) -> Result<Rom, String> {
         .max()
         .unwrap_or(hram_frames);
     if hram_end > 0xFFFF {
-        return Err(format!(
+        return Err(Failed::from(format!(
             "the `fast_ram` globals need {} bytes of high RAM, but only {HRAM_FREE} are free",
             hram_end - hram_start
-        ));
+        )));
     }
     let mut homes = Vec::new();
     let mut slot_at = Vec::new();
@@ -852,151 +959,248 @@ pub fn compile(m: &ir::Module, opts: &Options) -> Result<Rom, String> {
         .iter()
         .flat_map(|f| f.blocks.iter().flat_map(|b| &b.insts))
         .any(|i| matches!(i, Inst::OamDma(_)));
-    let mut g = Gen {
-        m,
-        items: Vec::new(),
-        next_label,
-        fn_labels,
-        global_at,
-        homes,
-        slot_at,
-        ret_at,
-        rt,
-        cur: 0,
-        optimize: opts.opt != OptLevel::O0,
-        vectors: [None; 5],
-        saves_scratch: false,
-        in_handler,
-        uses_dma,
-        save,
-        cart_ram_at,
-        outlined: Vec::new(),
-        loop_heads: Vec::new(),
-    };
-    let image_label = g.label();
-    let hram_label = g.label();
+    let image_label = Label(next_label);
+    let hram_label = Label(next_label + 1);
+    let next_label = next_label + 2;
     let images = [
         (image_label, WRAM, globals_end - u32::from(WRAM)),
         (hram_label, hram_start as u16, hram_frames - hram_start),
     ];
-    g.startup(main, &images, opts);
-    g.runtime(opts);
-    for (f, &live) in live.iter().enumerate() {
-        if live {
-            g.function(f);
-        }
-    }
-    if g.optimize {
-        g.items = crate::peephole::run(std::mem::take(&mut g.items));
-    }
-    if opts.opt == OptLevel::Oz {
-        let first = live.iter().position(|&l| l).map(|f| g.fn_labels[f]);
-        let from = g
-            .items
-            .iter()
-            .position(|i| matches!(i, Item::Label(l) if Some(*l) == first))
-            .unwrap_or(g.items.len());
-        let (subroutines, labels) = crate::outline::run(&mut g.items, from, &mut g.next_label);
-        g.items.extend(subroutines);
-        g.outlined = labels;
-    }
-    // Return addresses on the stack: one per call from the startup code down the deepest call
-    // chain, plus one for a runtime routine (or a shared sequence) called at the bottom. A
-    // handler can add its own chain on top at any point.
+    let placed = [image, hram_image];
     let save_at = frames_end;
-    let handler_stack = g.handlers(save_at as u16);
-    for (i, global) in m.globals.iter().enumerate() {
-        if let (None, true, Word::Label(l, _)) = (global.addr, global.readonly, g.global_at[i]) {
-            g.items.push(Item::Label(l));
-            g.data(global.init.as_ref().expect("read-only globals have data"));
-        }
-    }
-    for ((label, start, _), placed) in images.iter().zip([image, hram_image]) {
-        g.items.push(Item::Label(*label));
-        let mut at = u32::from(*start);
-        for (id, addr, size) in placed {
-            if addr > at {
-                g.items.push(Item::Bytes(vec![0; (addr - at) as usize]));
+    let optimize = opts.opt != OptLevel::O0;
+    // Generates the program. Banked code maps the bank of the RAM images before copying them,
+    // and has the trampoline routine; `wide` banks need nine bits.
+    let emit = |banked: bool, wide: bool| {
+        let mut g = Gen {
+            m,
+            items: Vec::new(),
+            next_label,
+            fn_labels: fn_labels.clone(),
+            global_at: global_at.clone(),
+            homes: homes.clone(),
+            slot_at: slot_at.clone(),
+            ret_at: ret_at.clone(),
+            rt,
+            cur: 0,
+            optimize,
+            vectors: [None; 5],
+            saves_scratch: false,
+            in_handler: in_handler.clone(),
+            uses_dma,
+            save,
+            cart_ram_at,
+            banked,
+            wide,
+            bank_call: None,
+            images: [image_label, hram_label],
+            stubs: Vec::new(),
+            site: (0, 0),
+            outlined: Vec::new(),
+            loop_heads: Vec::new(),
+        };
+        g.items.push(Item::Piece(Piece::Fixed));
+        g.startup(main, &images, opts);
+        g.runtime(opts);
+        for (f, &live) in live.iter().enumerate() {
+            if live {
+                g.items.push(Item::Piece(Piece::Function(f)));
+                g.function(f);
             }
-            match id {
-                Some(id) => {
-                    let global = &m.globals[id.0];
-                    g.data(global.init.as_ref().expect("RAM globals start initialized"));
+        }
+        if g.optimize {
+            g.items = crate::peephole::run(std::mem::take(&mut g.items));
+        }
+        // Banked code shares sequences bank by bank, once the banks are known.
+        if !banked && opts.opt == OptLevel::Oz {
+            let first = live.iter().position(|&l| l).map(|f| g.fn_labels[f]);
+            let from = g
+                .items
+                .iter()
+                .position(|i| matches!(i, Item::Label(l) if Some(*l) == first))
+                .unwrap_or(g.items.len());
+            let (subroutines, labels) = crate::outline::run(&mut g.items, from, &mut g.next_label);
+            g.items.extend(subroutines);
+            g.outlined = labels;
+        }
+        // Return addresses on the stack: one per call from the startup code down the deepest
+        // call chain, plus one for a runtime routine (or a shared sequence) called at the
+        // bottom. A handler can add its own chain on top at any point.
+        g.items.push(Item::Piece(Piece::Fixed));
+        let handler_stack = g.handlers(save_at as u16);
+        for (i, global) in m.globals.iter().enumerate() {
+            if let (None, true, Word::Label(l, _)) = (global.addr, global.readonly, g.global_at[i])
+            {
+                g.items.push(Item::Piece(Piece::Data(i)));
+                g.items.push(Item::Label(l));
+                g.data(global.init.as_ref().expect("read-only globals have data"));
+            }
+        }
+        for (k, ((label, start, _), placed)) in images.iter().zip(&placed).enumerate() {
+            g.items.push(Item::Piece(Piece::Image(k)));
+            g.items.push(Item::Label(*label));
+            let mut at = u32::from(*start);
+            for &(id, addr, size) in placed {
+                if addr > at {
+                    g.items.push(Item::Bytes(vec![0; (addr - at) as usize]));
                 }
-                None => g.items.push(Item::Bytes(vec![0; usize::from(size)])),
+                match id {
+                    Some(id) => {
+                        let global = &m.globals[id.0];
+                        g.data(global.init.as_ref().expect("RAM globals start initialized"));
+                    }
+                    None => g.items.push(Item::Bytes(vec![0; usize::from(size)])),
+                }
+                at = addr + u32::from(size);
             }
-            at = addr + u32::from(size);
         }
-    }
-    let save_end = if g.saves_scratch {
-        save_at + u32::from(SCRATCH_LEN)
-    } else {
-        save_at
+        (g, handler_stack)
     };
-    let stack = 2 * (m.call_depth(main.0) + 1) + handler_stack;
-    let ram_needed = save_end - u32::from(WRAM) + stack;
-    if save_end + stack > WRAM_END {
-        return Err(format!(
-            "the program needs {ram_needed} bytes of RAM, but the Game Boy has {}",
-            WRAM_END - u32::from(WRAM)
-        ));
-    }
-    let mut names: HashMap<u32, String> = HashMap::new();
-    for (f, func) in m.fns.iter().enumerate() {
-        if live[f] {
-            names.insert(g.fn_labels[f].0, func.name.clone());
+    let ram_check = |g: &Gen, stack: u32| {
+        let save_end = if g.saves_scratch {
+            save_at + u32::from(SCRATCH_LEN)
+        } else {
+            save_at
+        };
+        let ram_needed = save_end - u32::from(WRAM) + stack;
+        if save_end + stack > WRAM_END {
+            return Err(format!(
+                "the program needs {ram_needed} bytes of RAM, but the Game Boy has {}",
+                WRAM_END - u32::from(WRAM)
+            ));
         }
-    }
-    let rt = &g.rt;
-    for (l, n) in [
-        (rt.memcpy, "memcpy"),
-        (rt.memset, "memset"),
-        (rt.mul32, "mul32"),
-        (rt.sdiv32, "sdiv32"),
-        (rt.shl32, "shl32"),
-        (rt.shr32, "shr32"),
-        (rt.sar32, "sar32"),
-        (rt.trap, "trap"),
-        (rt.exit, "exit"),
-    ] {
-        names.insert(l.0, n.into());
-    }
-    if g.save.is_some() {
-        names.insert(rt.save_load.0, "save_load".into());
-        names.insert(rt.save_write.0, "save_write".into());
-    }
-    for (i, l) in g.outlined.iter().enumerate() {
-        names.insert(l.0, format!("shared_{i}"));
-    }
-    for (l, int) in g.vectors.iter().zip(ir::Interrupt::ALL) {
-        if let Some(l) = l {
-            names.insert(l.0, format!("{}_entry", int.name()));
+        Ok(save_end)
+    };
+    let ram = if opts.test_dump {
+        0x8000
+    } else if save.is_some() || cart_ram_at || opts.battery {
+        0x2000
+    } else {
+        0
+    };
+    let battery = opts.test_dump || save.is_some() || opts.battery;
+    let asks_banks = m
+        .fns
+        .iter()
+        .zip(&live)
+        .any(|(f, &l)| l && f.bank.is_some_and(|b| b > 0))
+        || m.globals
+            .iter()
+            .zip(&global_at)
+            .any(|(g, w)| matches!(w, Word::Label(..)) && g.bank.is_some_and(|b| b > 0));
+    let (mut g, handler_stack) = emit(false, false);
+    let flat = if asks_banks || opts.spread {
+        None
+    } else {
+        let stack = 2 * (m.call_depth(main.0) + 1) + handler_stack;
+        let save_end = ram_check(&g, stack)?;
+        let names = g.names();
+        let section = link::Section {
+            bank: 0,
+            base: CODE_START as u16,
+            end: ROM_END as u16,
+            items: std::mem::take(&mut g.items),
+        };
+        link::link(&[section], 2, optimize, &names, opts.listing)
+            .ok()
+            .map(|l| {
+                let cart = Cart::choose(2, false, ram, battery, opts.mbc);
+                (l, names, cart, stack, save_end, None)
+            })
+    };
+    let (linked, names, cart, stack, save_end, banks) = match flat {
+        Some((l, names, cart, stack, save_end, banks)) => (l, names, cart?, stack, save_end, banks),
+        None => {
+            let mut wide = false;
+            loop {
+                let (gb, handler_stack) = emit(true, wide);
+                g = gb;
+                let banked = g
+                    .place(opts, handler_stack, ram, battery)
+                    .map_err(|e| Failed(e, true))?;
+                if banked.cart.banks > 256 && !wide {
+                    wide = true;
+                    continue;
+                }
+                let save_end = ram_check(&g, banked.stack)?;
+                let names = g.names();
+                let linked = link::link(
+                    &banked.sections,
+                    banked.cart.banks as usize,
+                    optimize,
+                    &names,
+                    opts.listing,
+                )?;
+                break (
+                    linked,
+                    names,
+                    banked.cart,
+                    banked.stack,
+                    save_end,
+                    Some(banked.placement),
+                );
+            }
         }
-    }
-    for (w, global) in g.global_at.iter().zip(&m.globals) {
-        if let Word::Label(l, _) = w {
-            names.insert(l.0, global.name.clone());
+    };
+    let link::Linked {
+        rom: mut bytes,
+        labels,
+        lines,
+        listing,
+        ends,
+    } = linked;
+    let addr_of = |l: Label| labels[&l.0].1;
+    let far_of = |l: Label| {
+        let (b, a) = labels[&l.0];
+        far(b, a)
+    };
+    for (i, v) in g.vectors.iter().enumerate() {
+        let mut jump = Vec::new();
+        match v {
+            Some(l) => Op::Jp(None, Word::Label(*l, 0)).encode(&addr_of, &mut jump),
+            None => Op::Reti.encode(&addr_of, &mut jump),
         }
+        let at = usize::from(VECTORS) + 8 * i;
+        bytes[at..at + jump.len()].copy_from_slice(&jump);
     }
-    names.insert(image_label.0, "ram_image".into());
-    names.insert(hram_label.0, "hram_image".into());
-    let (bytes, addrs, lines, listing) = g.link(opts, &names)?;
+    cart.write_header(&mut bytes, &opts.header);
+    let fn_banks = banks.as_ref().map(|p| p.fns.clone()).unwrap_or_default();
+    let in_rom: Vec<bool> = m
+        .globals
+        .iter()
+        .zip(&g.global_at)
+        .map(|(global, at)| match global.addr {
+            Some(_) => false,
+            // Left out read-only data has no label.
+            None if global.readonly => matches!(at, Word::Label(..)),
+            None => true,
+        })
+        .collect();
     let mut usage = Usage {
-        rom: u32::from(addrs[&hram_label.0]) + (hram_frames - hram_start),
+        rom: match &banks {
+            None => u32::from(ends[0]),
+            Some(_) => ends
+                .iter()
+                .enumerate()
+                .map(|(b, &e)| u32::from(e) - if b == 0 { 0 } else { 0x4000 })
+                .sum(),
+        },
+        rom_size: cart.banks * bank::BANK_SIZE,
+        banks: match &banks {
+            None => Vec::new(),
+            Some(_) => ends
+                .iter()
+                .enumerate()
+                .map(|(b, &e)| u32::from(e) - if b == 0 { 0 } else { 0x4000 })
+                .collect(),
+        },
+        fn_banks,
         code: vec![0; m.fns.len()],
         data: m
             .globals
             .iter()
-            .zip(&g.global_at)
-            .map(|(global, at)| {
-                let in_rom = match global.addr {
-                    Some(_) => false,
-                    // Left out read-only data has no label.
-                    None if global.readonly => matches!(at, Word::Label(..)),
-                    None => true,
-                };
-                if in_rom { u32::from(global.size) } else { 0 }
-            })
+            .zip(&in_rom)
+            .map(|(global, &in_rom)| if in_rom { u32::from(global.size) } else { 0 })
             .collect(),
         frames: (0..m.fns.len())
             .map(|f| {
@@ -1014,53 +1218,90 @@ pub fn compile(m: &ir::Module, opts: &Options) -> Result<Rom, String> {
         ..Usage::default()
     };
     // Code runs from the startup to the runtime routines, each function, the shared sequences
-    // of `-Oz`, and the interrupt entries.
-    let mut starts: Vec<(u16, Code)> = vec![
-        (CODE_START as u16, Code::Startup),
-        (addrs[&g.rt.memcpy.0], Code::Runtime),
+    // of `-Oz`, the trampolines, and the interrupt entries. Read-only data and then the RAM
+    // images follow the code in each bank.
+    let mut starts: Vec<(Far, Code)> = vec![
+        (CODE_START as Far, Code::Startup),
+        (far_of(g.rt.memcpy), Code::Runtime),
     ];
     starts.extend(
         (0..m.fns.len())
             .filter(|&f| live[f])
-            .map(|f| (addrs[&g.fn_labels[f].0], Code::Function(f))),
+            .map(|f| (far_of(g.fn_labels[f]), Code::Function(f))),
     );
-    starts.extend(g.outlined.iter().map(|l| (addrs[&l.0], Code::Shared)));
+    starts.extend(g.outlined.iter().map(|l| (far_of(*l), Code::Shared)));
+    if let Some(p) = &banks {
+        starts.extend(
+            p.stubs
+                .iter()
+                .map(|&(f, l)| (far_of(l), Code::Trampoline(f))),
+        );
+    }
     for (v, int) in g.vectors.iter().zip(ir::Interrupt::ALL) {
         if let Some(l) = v {
             let f = m.fns.iter().position(|f| f.interrupt == Some(int));
-            starts.push((addrs[&l.0], Code::Entry(f.expect("a vector has a handler"))));
+            starts.push((far_of(*l), Code::Entry(f.expect("a vector has a handler"))));
         }
     }
     starts.sort_by_key(|s| s.0);
-    // Read-only data and then the RAM images follow the code.
-    let code_end = g
+    let data_starts: Vec<Far> = g
         .global_at
         .iter()
         .filter_map(|w| match *w {
-            Word::Label(l, _) => Some(u32::from(addrs[&l.0])),
+            Word::Label(l, _) => Some(far_of(l)),
             Word::Abs(_) => None,
         })
-        .chain([u32::from(addrs[&image_label.0])])
-        .min()
-        .expect("the RAM image follows the code");
+        .chain([far_of(image_label), far_of(hram_label)])
+        .collect();
+    let bank_of = |a: Far| a >> 16;
+    let section_end = |a: Far| {
+        let b = bank_of(a) as usize;
+        let end = match &banks {
+            None => u32::from(ends[0]),
+            Some(_) => u32::from(ends[b]),
+        };
+        far(bank_of(a) as u16, end as u16).max(a)
+    };
     let mut code = Vec::new();
     for (i, &(at, part)) in starts.iter().enumerate() {
-        let end = starts.get(i + 1).map_or(code_end, |s| u32::from(s.0));
-        let len = end - u32::from(at);
+        let next = starts
+            .get(i + 1)
+            .map(|s| s.0)
+            .filter(|&n| bank_of(n) == bank_of(at));
+        let data = data_starts
+            .iter()
+            .copied()
+            .filter(|&d| d >= at && bank_of(d) == bank_of(at))
+            .min();
+        let end = [next, data, Some(section_end(at))]
+            .into_iter()
+            .flatten()
+            .min()
+            .expect("the section's end");
+        let len = end - at;
         match part {
             Code::Startup | Code::Entry(_) => usage.startup += len,
             Code::Runtime => usage.runtime += len,
             Code::Function(f) => usage.code[f] = len,
             Code::Shared => usage.shared += len,
+            Code::Trampoline(_) => usage.trampolines += len,
         }
-        code.push((at..end as u16, part));
+        code.push((at..end, part));
     }
     let globals = g
         .global_at
         .iter()
         .map(|w| match *w {
             Word::Abs(a) => a,
-            Word::Label(l, off) => addrs[&l.0].wrapping_add(off),
+            Word::Label(l, off) => addr_of(l).wrapping_add(off),
+        })
+        .collect();
+    let global_banks = g
+        .global_at
+        .iter()
+        .map(|w| match *w {
+            Word::Abs(_) => 0,
+            Word::Label(l, _) => (far_of(l) >> 16) as u16,
         })
         .collect();
     let vregs = (opts.opt == OptLevel::O0).then(|| {
@@ -1076,27 +1317,30 @@ pub fn compile(m: &ir::Module, opts: &Options) -> Result<Rom, String> {
             })
             .collect()
     });
-    let mut symbols: Vec<(u16, String)> = names
+    let mut symbols: Vec<(Far, String)> = names
         .iter()
-        .map(|(l, n)| (addrs[l], n.clone()))
-        .chain([(CODE_START as u16, "start".to_string())])
+        .filter(|(l, _)| labels.contains_key(l))
+        .map(|(&l, n)| (far_of(Label(l)), n.clone()))
+        .chain([(CODE_START as Far, "start".to_string())])
         .collect();
     for ((w, &at), global) in g.global_at.iter().zip(&globals).zip(&m.globals) {
         if matches!(w, Word::Abs(_)) && at != 0 {
-            symbols.push((at, global.name.clone()));
+            symbols.push((Far::from(at), global.name.clone()));
         }
     }
     symbols.sort();
-    let mut loops: Vec<(u16, u32, u32)> = g
+    let mut loops: Vec<(Far, u32, u32)> = g
         .loop_heads
         .iter()
-        .map(|(l, lo, hi)| (addrs[&l.0], *lo, *hi))
+        .map(|(l, lo, hi)| (far_of(*l), *lo, *hi))
         .collect();
     loops.sort();
     loops.dedup_by_key(|l| l.0);
     Ok(Rom {
         bytes,
         globals,
+        global_banks,
+        cart,
         report,
         usage,
         debug: DebugMap {
@@ -1109,6 +1353,297 @@ pub fn compile(m: &ir::Module, opts: &Options) -> Result<Rom, String> {
         },
         listing,
     })
+}
+
+/// A banked program laid out: its sections, its cartridge, and the stack it needs.
+struct Banked {
+    sections: Vec<link::Section>,
+    cart: Cart,
+    stack: u32,
+    placement: BankMap,
+}
+
+/// Where a banked program's functions and data went.
+struct BankMap {
+    fns: Vec<u16>,
+    /// Each trampoline: the function it reaches, and its label.
+    stubs: Vec<(usize, Label)>,
+}
+
+/// Splits items at their piece markers.
+fn pieces(items: Vec<Item>) -> Vec<(Piece, Vec<Item>)> {
+    let mut out: Vec<(Piece, Vec<Item>)> = Vec::new();
+    for item in items {
+        match item {
+            Item::Piece(p) => out.push((p, Vec::new())),
+            item => out
+                .last_mut()
+                .expect("items start with a piece")
+                .1
+                .push(item),
+        }
+    }
+    out
+}
+
+impl Gen<'_> {
+    /// Names for labels, for the listing and the symbols.
+    fn names(&self) -> HashMap<u32, String> {
+        let m = self.m;
+        let mut names: HashMap<u32, String> = HashMap::new();
+        for (f, func) in m.fns.iter().enumerate() {
+            names.insert(self.fn_labels[f].0, func.name.clone());
+        }
+        let rt = &self.rt;
+        for (l, n) in [
+            (rt.memcpy, "memcpy"),
+            (rt.memset, "memset"),
+            (rt.mul32, "mul32"),
+            (rt.sdiv32, "sdiv32"),
+            (rt.shl32, "shl32"),
+            (rt.shr32, "shr32"),
+            (rt.sar32, "sar32"),
+            (rt.trap, "trap"),
+            (rt.exit, "exit"),
+        ] {
+            names.insert(l.0, n.into());
+        }
+        if self.save.is_some() {
+            names.insert(rt.save_load.0, "save_load".into());
+            names.insert(rt.save_write.0, "save_write".into());
+        }
+        if let Some(l) = self.bank_call {
+            names.insert(l.0, "bank_call".into());
+        }
+        for (i, l) in self.outlined.iter().enumerate() {
+            names.insert(l.0, format!("shared_{i}"));
+        }
+        for (l, int) in self.vectors.iter().zip(ir::Interrupt::ALL) {
+            if let Some(l) = l {
+                names.insert(l.0, format!("{}_entry", int.name()));
+            }
+        }
+        for (w, global) in self.global_at.iter().zip(&m.globals) {
+            if let Word::Label(l, _) = w {
+                names.insert(l.0, global.name.clone());
+            }
+        }
+        names.insert(self.images[0].0, "ram_image".into());
+        names.insert(self.images[1].0, "hram_image".into());
+        for &(f, bank, l) in &self.stubs {
+            names.insert(l.0, format!("{}_bank{bank}", m.fns[f].name));
+        }
+        names
+    }
+}
+
+impl Gen<'_> {
+    /// Places a banked program's code and data in banks: trampolines for calls between banks,
+    /// `-Oz` sharing within each bank, and the sections to link.
+    fn place(
+        &mut self,
+        opts: &Options,
+        handler_stack: u32,
+        ram: u32,
+        battery: bool,
+    ) -> Result<Banked, String> {
+        let m = self.m;
+        if opts.mbc == Some(Mbc::None) {
+            return Err(
+                "the program does not fit in 32 KiB without banks, or asks for banks with \
+                 `bank(n)`, but a cartridge without a controller holds 32 KiB of ROM"
+                    .into(),
+            );
+        }
+        let main = m.fn_named("main").expect("checked above").0;
+        let pieces = pieces(std::mem::take(&mut self.items));
+        let mut code = vec![0; m.fns.len()];
+        let mut data = vec![0; m.globals.len()];
+        let mut floating = vec![0; 2];
+        let mut fixed = CODE_START as u32;
+        let mut live = vec![false; m.fns.len()];
+        for (piece, items) in &pieces {
+            let s = link::size(items.clone(), self.optimize);
+            match *piece {
+                Piece::Fixed => fixed += s,
+                Piece::Function(f) => {
+                    code[f] = s;
+                    live[f] = true;
+                }
+                Piece::Data(g) => data[g] = s,
+                Piece::Image(k) => floating[k] = s,
+            }
+        }
+        let p = bank::place(&bank::Request {
+            m,
+            live: &live,
+            main,
+            code: &code,
+            data: &data,
+            floating: &floating,
+            fixed,
+            stub: if self.wide { 10 } else { 8 },
+            spread: opts.spread,
+            max_banks: opts.mbc.map_or(Mbc::Mbc5.max_banks(), Mbc::max_banks),
+        })?;
+        let cart = Cart::choose(p.used.len() as u32, true, ram, battery, opts.mbc)?;
+        let bank_call = self
+            .bank_call
+            .expect("banked code has the trampoline routine");
+        let stubs: Vec<(usize, u16, Label)> =
+            p.stubs.iter().map(|&(f, b)| (f, b, self.label())).collect();
+        let stub_of: HashMap<(usize, u16), Label> =
+            stubs.iter().map(|&(f, b, l)| ((f, b), l)).collect();
+        let fn_of: HashMap<u32, usize> =
+            (0..m.fns.len()).map(|f| (self.fn_labels[f].0, f)).collect();
+        // Calls and jumps to a function in another bank go to its trampoline, and data calls
+        // that map a bank to the trampoline that maps it.
+        let retarget = |items: &mut Vec<Item>, bank: u16| {
+            let mut site = None;
+            for item in items.iter_mut() {
+                if let Item::Site(s) = item {
+                    site = p.sites.get(s).copied();
+                    continue;
+                }
+                if let Item::Op(Op::Call(_, Word::Label(l, _)) | Op::Jp(_, Word::Label(l, _)))
+                | Item::Jump(_, l) = item
+                    && let Some(&f) = fn_of.get(&l.0)
+                {
+                    let to = match site.take() {
+                        Some(k) if p.fns[f] == 0 => Some(k),
+                        _ if p.fns[f] != 0 && p.fns[f] != bank => Some(p.fns[f]),
+                        _ => None,
+                    };
+                    if let Some(k) = to {
+                        *l = stub_of[&(f, k)];
+                    }
+                }
+            }
+        };
+        let banks = p.used.len();
+        let mut code_items: Vec<Vec<Item>> = (0..banks).map(|_| Vec::new()).collect();
+        let mut data_items: Vec<Vec<Item>> = (0..banks).map(|_| Vec::new()).collect();
+        let mut entries = Vec::new();
+        let mut prefix = None;
+        for (piece, items) in pieces {
+            match piece {
+                // The startup code and the runtime routines, then the interrupt entries.
+                Piece::Fixed if prefix.is_none() => {
+                    code_items[0].extend(items);
+                    prefix = Some(code_items[0].len());
+                }
+                Piece::Fixed => entries.extend(items),
+                Piece::Function(f) => code_items[usize::from(p.fns[f])].extend(items),
+                Piece::Data(g) => data_items[usize::from(p.data[g])].extend(items),
+                Piece::Image(k) => data_items[usize::from(p.floating[k])].extend(items),
+            }
+        }
+        for (b, items) in code_items.iter_mut().enumerate() {
+            retarget(items, b as u16);
+        }
+        retarget(&mut entries, 0);
+        if opts.opt == OptLevel::Oz {
+            for (b, items) in code_items.iter_mut().enumerate() {
+                let from = if b == 0 { prefix.unwrap_or(0) } else { 0 };
+                let (subroutines, labels) = crate::outline::run(items, from, &mut self.next_label);
+                items.extend(subroutines);
+                self.outlined.extend(labels);
+            }
+        }
+        let mut stub_items = Vec::new();
+        for &(f, bank, l) in &stubs {
+            let [lo, hi] = bank.to_le_bytes();
+            stub_items.extend([
+                Item::Label(l),
+                Item::Op(Op::Ld16(R16::Hl, Word::Label(self.fn_labels[f], 0))),
+                Item::Op(Op::LdI(R8::A, lo)),
+            ]);
+            if self.wide {
+                stub_items.push(Item::Op(Op::LdI(R8::C, hi)));
+            }
+            stub_items.push(Item::Op(Op::Jp(None, Word::Label(bank_call, 0))));
+        }
+        stub_items.extend(entries);
+        let entries = stub_items;
+        // For tests, banks can start where the one before ended, so no two bytes of the ROM
+        // share an address.
+        let disjoint = opts.spread && p.used[1..].iter().sum::<u32>() <= bank::BANK_SIZE;
+        let mut next = 0x4000u32;
+        let mut sections = Vec::new();
+        let mut entries = Some(entries);
+        for (b, (mut items, data)) in code_items.into_iter().zip(data_items).enumerate() {
+            if b == 0 {
+                items.extend(entries.take().expect("bank 0 comes first"));
+            }
+            items.extend(data);
+            let base = match b {
+                0 => CODE_START as u16,
+                _ if disjoint => {
+                    let at = next;
+                    next += p.used[b];
+                    at as u16
+                }
+                _ => 0x4000,
+            };
+            sections.push(link::Section {
+                bank: b as u16,
+                base,
+                end: if b == 0 { 0x4000 } else { 0x8000 },
+                items,
+            });
+        }
+        // A call through a trampoline also pushes the caller's bank and calls the function.
+        let extra = if self.wide { 6 } else { 4 };
+        let mapping: std::collections::HashSet<(usize, usize)> = p
+            .sites
+            .keys()
+            .map(|&(f, b, i)| match &m.fns[f].blocks[b].insts[i] {
+                Inst::Call { func, .. } => (f, func.0),
+                _ => unreachable!("a site is a call"),
+            })
+            .collect();
+        let far = |f: usize, g: usize| {
+            (p.fns[g] != 0 && p.fns[g] != p.fns[f]) || mapping.contains(&(f, g))
+        };
+        let mut depth: Vec<Option<u32>> = vec![None; m.fns.len()];
+        let mut stack = vec![main];
+        while let Some(&f) = stack.last() {
+            let callees: Vec<usize> = m.fns[f]
+                .blocks
+                .iter()
+                .flat_map(|b| &b.insts)
+                .filter_map(|i| match i {
+                    Inst::Call { func, .. } => Some(func.0),
+                    _ => None,
+                })
+                .collect();
+            match callees.iter().find(|&&c| depth[c].is_none()) {
+                Some(&c) => stack.push(c),
+                None => {
+                    let d = callees
+                        .iter()
+                        .map(|&c| 2 + if far(f, c) { extra } else { 0 } + depth[c].expect("done"))
+                        .max()
+                        .unwrap_or(0);
+                    depth[f] = Some(d);
+                    stack.pop();
+                }
+            }
+        }
+        let enter = 2 + if p.fns[main] != 0 { extra } else { 0 };
+        let stack = enter + depth[main].expect("computed above") + 2 + handler_stack;
+        let starts = stubs.iter().map(|&(f, _, l)| (f, l)).collect();
+        self.stubs = stubs;
+        Ok(Banked {
+            sections,
+            cart,
+            stack,
+            placement: BankMap {
+                fns: p.fns,
+                stubs: starts,
+            },
+        })
+    }
 }
 
 impl Gen<'_> {
@@ -1155,176 +1690,30 @@ impl Gen<'_> {
         self.items.push(Item::Bytes(data.bytes[at..].to_vec()));
     }
 
-    /// Lays out the items from `CODE_START`, then builds the whole ROM.
-    /// Builds the ROM, and gives each label's address.
-    /// The ROM image, each label's address, each source position's, and the listing if asked.
-    fn link(&self, opts: &Options, names: &HashMap<u32, String>) -> Result<Linked, String> {
-        let (addrs, long) = self.layout();
-        let mut lines = Vec::new();
-        let mut listing = opts.listing.then(|| vec![Listing::Label("start".into())]);
-        let resolve = |l: Label| addrs[&l.0];
-        // An address operand as an address, followed by the name it has, if any.
-        let show = |op: Op| match op.word() {
-            Some(Word::Label(l, off)) => {
-                let text = op
-                    .with_word(Word::Abs(resolve(l).wrapping_add(off)))
-                    .to_string();
-                match (names.get(&l.0), off) {
-                    (Some(n), 0) => format!("{text} ; {n}"),
-                    (Some(n), off) => format!("{text} ; {n}+{off}"),
-                    (None, _) => text,
-                }
-            }
-            _ => op.to_string(),
-        };
-        let mut code = Vec::new();
-        for (item, &long) in self.items.iter().zip(&long) {
-            let start = code.len();
-            let at = (CODE_START + start) as u16;
-            let mut text = None;
-            match item {
-                Item::Label(l) => {
-                    if let (Some(out), Some(n)) = (&mut listing, names.get(&l.0)) {
-                        out.push(Listing::Label(n.clone()));
-                    }
-                }
-                Item::Loc(p) => {
-                    lines.push((at, *p));
-                    if let Some(out) = &mut listing {
-                        out.push(Listing::Pos(*p));
-                    }
-                }
-                Item::Op(op) => {
-                    op.encode(&resolve, &mut code);
-                    text = Some(show(*op));
-                }
-                Item::Jump(cc, l) => {
-                    let jump = Op::Jp(*cc, Word::Label(*l, 0));
-                    if long {
-                        jump.encode(&resolve, &mut code);
-                        text = Some(show(jump));
-                    } else {
-                        let off = jr_offset(usize::from(at), resolve(*l))
-                            .expect("layout checked the range");
-                        Op::Jr(*cc, off).encode(&resolve, &mut code);
-                        text = Some(show(jump).replacen("jp", "jr", 1));
-                    }
-                }
-                Item::Bytes(b) => code.extend(b),
-                Item::Word(w) => {
-                    let v = match *w {
-                        Word::Abs(a) => a,
-                        Word::Label(l, off) => resolve(l).wrapping_add(off),
-                    };
-                    code.extend(v.to_le_bytes());
-                }
-            }
-            let Some(out) = &mut listing else { continue };
-            if let Some(text) = text {
-                out.push(Listing::Code {
-                    addr: at,
-                    bytes: code[start..].to_vec(),
-                    text,
-                });
-            } else {
-                for (i, chunk) in code[start..].chunks(8).enumerate() {
-                    let bytes: Vec<String> = chunk.iter().map(|b| format!("${b:02X}")).collect();
-                    out.push(Listing::Code {
-                        addr: at + 8 * i as u16,
-                        bytes: chunk.to_vec(),
-                        text: format!("db {}", bytes.join(", ")),
-                    });
-                }
-            }
-        }
-        if CODE_START + code.len() > ROM_END {
-            return Err(format!(
-                "the program needs {} bytes of ROM, but only {} fit without bank switching",
-                CODE_START + code.len(),
-                ROM_END
-            ));
-        }
-        let mut rom = vec![0u8; ROM_END];
-        rom[CODE_START..CODE_START + code.len()].copy_from_slice(&code);
-        for (i, v) in self.vectors.iter().enumerate() {
-            let mut jump = Vec::new();
-            match v {
-                Some(l) => Op::Jp(None, Word::Label(*l, 0)).encode(&resolve, &mut jump),
-                None => Op::Reti.encode(&resolve, &mut jump),
-            }
-            let at = usize::from(VECTORS) + 8 * i;
-            rom[at..at + jump.len()].copy_from_slice(&jump);
-        }
-        let start = (CODE_START as u16).to_le_bytes();
-        rom[0x100..0x104].copy_from_slice(&[0x00, 0xC3, start[0], start[1]]);
-        rom[0x104..0x134].copy_from_slice(&LOGO);
-        rom[0x134..0x13C].copy_from_slice(b"SPROCKET");
-        // MBC1 with 32 KiB of battery RAM for the tests, with 8 KiB for a save or cartridge RAM
-        // globals; otherwise a plain 32 KiB ROM.
-        if opts.test_dump {
-            rom[0x147] = 0x03;
-            rom[0x149] = 0x03;
-        } else if self.save.is_some() {
-            rom[0x147] = 0x03;
-            rom[0x149] = 0x02;
-        } else if self.cart_ram_at {
-            rom[0x147] = 0x02;
-            rom[0x149] = 0x02;
-        }
-        rom[0x14A] = 0x01;
-        let mut check = 0u8;
-        for &b in &rom[0x134..0x14D] {
-            check = check.wrapping_sub(b).wrapping_sub(1);
-        }
-        rom[0x14D] = check;
-        let sum = rom.iter().fold(0u16, |s, &b| s.wrapping_add(u16::from(b)));
-        rom[0x14E..0x150].copy_from_slice(&sum.to_be_bytes());
-        Ok((rom, addrs, lines, listing))
-    }
-
-    /// Places the items: each label's address, and which jumps take the long form. When
-    /// optimizing, jumps start short and grow until every one reaches.
-    fn layout(&self) -> (HashMap<u32, u16>, Vec<bool>) {
-        let mut long = vec![!self.optimize; self.items.len()];
-        loop {
-            let mut addrs = HashMap::new();
-            let mut starts = Vec::with_capacity(self.items.len());
-            let mut at = CODE_START;
-            for (item, &long) in self.items.iter().zip(&long) {
-                starts.push(at);
-                if let Item::Label(l) = item {
-                    addrs.insert(l.0, at as u16);
-                }
-                at += item.size(long);
-            }
-            let mut grew = false;
-            for (i, item) in self.items.iter().enumerate() {
-                if let Item::Jump(_, l) = item
-                    && !long[i]
-                    && jr_offset(starts[i], addrs[&l.0]).is_none()
-                {
-                    long[i] = true;
-                    grew = true;
-                }
-            }
-            if !grew {
-                return (addrs, long);
-            }
-        }
-    }
-
     /// `images` are the initial bytes of RAM: where they are in ROM, where they go, and how many.
     fn startup(&mut self, main: FnId, images: &[(Label, u16, u32)], opts: &Options) {
         let stack_top = WRAM_END as u16;
         self.ops([Op::Di, Op::Ld16(R16::Sp, Word::Abs(stack_top))]);
         for &(image, to, len) in images {
             if len > 0 {
+                if self.banked {
+                    self.map_bank_of(image);
+                }
                 self.ops([
                     Op::Ld16(R16::Hl, Word::Label(image, 0)),
                     Op::Ld16(R16::De, Word::Abs(to)),
                     Op::Ld16(R16::Bc, Word::Abs(len as u16)),
                     Op::Call(None, Word::Label(self.rt.memcpy, 0)),
                 ]);
+            }
+        }
+        if self.banked {
+            // `main` starts with bank 1 mapped, unless it is in a bank of its own.
+            self.op(Op::LdI(R8::A, 1));
+            self.switch(false);
+            if self.wide {
+                self.op(Op::Arith(Alu::Xor, R8::A));
+                self.switch(true);
             }
         }
         if self.cart_ram_at {
@@ -1370,6 +1759,59 @@ impl Gen<'_> {
             self.at(dma_code);
             self.items.push(Item::Bytes(DMA_CODE.to_vec()));
         }
+    }
+
+    /// Maps the bank `A` holds (its high bit, when `high`), noting it in `BANK_NOW`.
+    fn switch(&mut self, high: bool) {
+        if high {
+            self.ops([Op::SthA(BANK_NOW + 1), Op::StAAbs(Word::Abs(0x3000))]);
+        } else {
+            self.ops([Op::SthA(BANK_NOW), Op::StAAbs(Word::Abs(0x2000))]);
+        }
+    }
+
+    /// Maps the bank label `l` is in.
+    fn map_bank_of(&mut self, l: Label) {
+        self.items.push(Item::LdBank(R8::A, l, false));
+        self.switch(false);
+        if self.wide {
+            self.items.push(Item::LdBank(R8::A, l, true));
+            self.switch(true);
+        }
+    }
+
+    /// The trampoline routine: a trampoline sets `HL` to a function and `A` (and `C`, when
+    /// wide) to its bank, and jumps here. It maps that bank, calls the function, and maps the
+    /// caller's bank back, keeping the result in `A` or `HL`.
+    fn bank_call(&mut self) {
+        let l = self.label();
+        let go = self.label();
+        self.bank_call = Some(l);
+        self.at(l);
+        self.ops([Op::Ld(R8::B, R8::A), Op::LdhA(BANK_NOW), Op::Push(Stk::Af)]);
+        if self.wide {
+            self.ops([
+                Op::LdhA(BANK_NOW + 1),
+                Op::Push(Stk::Af),
+                Op::Ld(R8::A, R8::C),
+            ]);
+            self.switch(true);
+        }
+        self.op(Op::Ld(R8::A, R8::B));
+        self.switch(false);
+        self.ops([
+            Op::Call(None, Word::Label(go, 0)),
+            Op::Ld(R8::B, R8::A),
+            Op::Pop(Stk::Af),
+        ]);
+        if self.wide {
+            self.switch(true);
+            self.op(Op::Pop(Stk::Af));
+        }
+        self.switch(false);
+        self.ops([Op::Ld(R8::A, R8::B), Op::Ret(None)]);
+        self.at(go);
+        self.op(Op::JpHl);
     }
 
     /// Saves the result (`HL`), the status (`B`), and memory to battery RAM, for [`Dump`].
@@ -1765,6 +2207,9 @@ impl Gen<'_> {
         self.op(Op::Ret(None));
         if let Some(save) = self.save {
             self.save_routines(save);
+        }
+        if self.banked {
+            self.bank_call();
         }
     }
 
@@ -2241,7 +2686,8 @@ impl Gen<'_> {
                 && !live_out[i].contains(*dst)
             {
                 let last = insts.len() - 1;
-                for inst in &insts[..last] {
+                for (k, inst) in insts[..last].iter().enumerate() {
+                    self.site = (i, k);
                     self.inst(inst);
                 }
                 flags = Some(match zero_test(func, &insts[..last], *op, *width, *a, *b) {
@@ -2250,7 +2696,8 @@ impl Gen<'_> {
                 });
                 insts = &[];
             }
-            for inst in insts {
+            for (k, inst) in insts.iter().enumerate() {
+                self.site = (i, k);
                 self.inst(inst);
             }
             let next = order.get(pos + 1).map(|&b| block_labels[b]);
@@ -2703,6 +3150,10 @@ impl Gen<'_> {
                 self.call_memcpy(len);
             }
         }
+        if self.banked {
+            self.items
+                .push(Item::Site((self.cur, self.site.0, self.site.1)));
+        }
         self.op(Op::Call(None, Word::Label(self.fn_labels[func.0], 0)));
         match dst {
             None => {}
@@ -3106,11 +3557,44 @@ mod tests {
                 .starts_with("the program needs 82")
         );
         assert!(compile_src("u8 big[8000]; void main() { u8 more[150] = {}; }").is_ok());
+        let big = "const u8 T[12000] = {}; const u8 U[12000] = {}; const u8 V[12000] = {};
+                   u8 t(u8 i) { return T[i]; } u8 u(u8 i) { return U[i]; }
+                   u8 v(u8 i) { return V[i]; } u8 main() { return t(1) + u(1) + v(1); }";
+        let rom = compile_src(big).unwrap();
+        assert_eq!(
+            (rom.cart.mbc, rom.bytes.len()),
+            (Mbc::Mbc1, 0x10000),
+            "past 32 KiB: banks"
+        );
+        assert_eq!(rom.usage.banks.len(), 4);
+        let (files, _) = load_mem(&[("main.spk", big)]);
+        let (program, _) = crate::sema::check(&files);
+        let module = crate::build::build(&files, &program);
+        let none = Options {
+            mbc: Some(Mbc::None),
+            ..Options::default()
+        };
+        assert_eq!(
+            compile(&module, &none).err().unwrap(),
+            "the program does not fit in 32 KiB without banks, or asks for banks with `bank(n)`, \
+             but a cartridge without a controller holds 32 KiB of ROM"
+        );
+        let mbc1 = Options {
+            mbc: Some(Mbc::Mbc1),
+            ..Options::default()
+        };
+        assert_eq!(compile(&module, &mbc1).unwrap().cart.mbc, Mbc::Mbc1);
+        assert_eq!(
+            error("const u8 T[33000] = {}; u8 main() { u8 i = 1; return T[i]; }"),
+            "`T` is 33000 bytes, more than a bank holds (16 KiB)"
+        );
+        // Code can only read data in bank 0 and its own bank.
         assert!(
             error(
-                "const u8 T[20000] = {}; const u8 U[20000] = {}; u8 main() { return T[1] + U[2]; }"
+                "const u8 T[12000] = {}; const u8 U[12000] = {}; const u8 V[12000] = {};
+                 u8 main() { u8 i = 1; return T[i] + U[i] + V[i]; }"
             )
-            .starts_with("the program needs 40")
+            .starts_with("bank 0 needs ")
         );
         assert_eq!(
             error("sram u8 s[10]; u8 r[4] at(0xA010); void main() { r[0] = 1; save(); }"),

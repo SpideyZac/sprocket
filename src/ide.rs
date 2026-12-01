@@ -6,7 +6,7 @@
 use std::path::Path;
 
 use crate::ast::{self, ExprKind, ItemKind};
-use crate::codegen::{self, OptLevel, Options, Rom};
+use crate::codegen::{self, OptLevel, Options, Rom, far, rom_offset};
 use crate::debug::Lines;
 use crate::diag::Diagnostic;
 use crate::ir::Module;
@@ -263,12 +263,19 @@ impl Analysis {
                 .unwrap_or(region.end)
                 .min(region.end);
             let mut at = a;
+            let bank = (at >> 16) as u16;
             while at < end {
-                let inst = decode(at, |x| rom.bytes[usize::from(x)]);
+                let byte = |x| {
+                    rom.bytes
+                        .get(rom_offset(far(bank, x)))
+                        .copied()
+                        .unwrap_or(0xFF)
+                };
+                let inst = decode(at as u16, byte);
                 bytes += u32::from(inst.len);
                 lo += inst.cycles.min(inst.taken);
                 hi += inst.cycles.max(inst.taken);
-                at += inst.len;
+                at += u32::from(inst.len);
             }
         }
         (bytes > 0).then_some((bytes, lo, hi))

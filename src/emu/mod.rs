@@ -92,6 +92,20 @@ impl Gameboy {
             || (at(0) == 0xC3 && u16::from_le_bytes([at(1), at(2)]) == pc);
         self.cpu.locked || (spin && !self.cpu.ime)
     }
+
+    /// Where `addr` is with the banks mapped now, as a [`crate::codegen::Far`] address.
+    pub fn far(&self, addr: u16) -> u32 {
+        crate::codegen::far(self.bus.cart.high_bank() as u16, addr)
+    }
+
+    /// The byte at a [`crate::codegen::Far`] address: a ROM bank's whether mapped or not, else
+    /// what the CPU reads there now. Reading changes nothing.
+    pub fn peek_far(&self, at: u32) -> u8 {
+        match at >> 16 {
+            0 => self.bus.peek(at as u16),
+            _ => self.bus.cart.rom_byte(crate::codegen::rom_offset(at)),
+        }
+    }
 }
 
 #[cfg(test)]

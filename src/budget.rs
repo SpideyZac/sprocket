@@ -15,7 +15,7 @@ use crate::timing::{Cost, Max, Timing, Why};
 pub fn check(m: &Module, files: &[SourceFile], rom: &Rom) -> Vec<(usize, Diagnostic)> {
     let mut out = Vec::new();
     let mut timing = Timing::new(rom);
-    let place = |a: u16| match rom.debug.pos_at(a) {
+    let place = |a: crate::codegen::Far| match rom.debug.pos_at(a) {
         Some(p) => {
             let file = &files[p.file as usize];
             let line = file.src[..p.at as usize].matches('\n').count() + 1;
@@ -33,7 +33,7 @@ pub fn check(m: &Module, files: &[SourceFile], rom: &Rom) -> Vec<(usize, Diagnos
             .find(|(_, c)| *c == Code::Function(f))
             .map(|(r, _)| r.clone());
         if let (Some((n, span)), Some(code)) = (&func.budget.bytes, &code) {
-            let size = u32::from(code.end - code.start);
+            let size = code.end - code.start;
             if size > *n {
                 let d = Diagnostic::error(
                     format!("`{name}` is {size} bytes, over its budget of {n}"),

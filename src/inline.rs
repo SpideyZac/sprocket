@@ -181,6 +181,15 @@ fn decide(
     if callee.interrupt.is_some() {
         return false;
     }
+    if let Some(b) = callee.bank
+        && callee.bank != caller.bank
+    {
+        report.note(
+            &caller.name,
+            format!("kept the call to `{name}`: `bank({b})` puts it in bank {b}"),
+        );
+        return false;
+    }
     match callee.hints.inline {
         Inline::Always => {
             report.note(&caller.name, format!("inlined `{name}`: it is `inline`"));

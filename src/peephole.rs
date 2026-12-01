@@ -217,6 +217,19 @@ pub(crate) fn run(items: Vec<Item>) -> Vec<Item> {
                 s = State::default();
             }
             Item::Loc(p) => out.push(Item::Loc(p)),
+            Item::Piece(p) => {
+                out.push(Item::Piece(p));
+                s = State::default();
+            }
+            Item::Site(site) => out.push(Item::Site(site)),
+            Item::LdBank(r, l, high) => {
+                out.push(Item::LdBank(r, l, high));
+                if r == R8::A {
+                    s.set_a(None);
+                } else {
+                    s.forget_reg(r);
+                }
+            }
         }
     }
     out

@@ -7,6 +7,7 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
+use sprk::cartridge::Mbc;
 use sprk::codegen::{self, Dump, OptLevel, Options};
 use sprk::emu::{CLOCK_HZ, Gameboy};
 use sprk::interp::{self, Interp, Io, Trace};
@@ -227,6 +228,8 @@ type Run = ((OptLevel, Emulator), codegen::Rom, Dump);
 struct Setup {
     /// Cartridge RAM to start with, as a battery would have kept it.
     sav: Option<Vec<u8>>,
+    /// Bank the ROM with each function in a bank of its own, on this controller.
+    spread: Option<Mbc>,
 }
 
 /// Compiles at each optimization level and runs the ROM in the built-in emulator, and at `-O0`
@@ -252,10 +255,16 @@ fn run_everywhere_with(module: &Module, setup: &Setup) -> Vec<Run> {
                         &Options {
                             test_dump: true,
                             opt,
-                            listing: false,
+                            spread: setup.spread.is_some(),
+                            mbc: setup.spread,
+                            ..Options::default()
                         },
                     )
                     .expect("compiles");
+                    if let Some(mbc) = setup.spread {
+                        assert_eq!(rom.cart.mbc, mbc);
+                        assert!(!rom.usage.banks.is_empty(), "the ROM is banked");
+                    }
                     let sav = setup.sav.as_deref();
                     let dump = match emu {
                         Emulator::Mgba => emulate(&rom.bytes, sav),
@@ -367,7 +376,13 @@ fn saves_survive_power_off() {
     assert_eq!(first.result, 7, "no save yet: the initial values");
     let mut sav = first.save.clone();
     sav.resize(0x8000, 0);
-    let second = check_module_with(&module, &Setup { sav: Some(sav) });
+    let second = check_module_with(
+        &module,
+        &Setup {
+            sav: Some(sav),
+            ..Setup::default()
+        },
+    );
     assert_eq!(second.result, 13, "the second save's value");
     let mut sav = second.save.clone();
     sav.resize(0x8000, 0);
@@ -378,7 +393,13 @@ fn saves_survive_power_off() {
         0
     };
     sav[newer + 9] ^= 0x40;
-    let third = check_module_with(&module, &Setup { sav: Some(sav) });
+    let third = check_module_with(
+        &module,
+        &Setup {
+            sav: Some(sav),
+            ..Setup::default()
+        },
+    );
     assert_eq!(
         third.result, 18,
         "the older copy, from the first save of the run before"
@@ -391,9 +412,121 @@ fn saves_survive_power_off() {
     let mut sav = second.save;
     sav.resize(0x8000, 0);
     assert_eq!(
-        check_module_with(&other, &Setup { sav: Some(sav) }).result,
+        check_module_with(
+            &other,
+            &Setup {
+                sav: Some(sav),
+                ..Setup::default()
+            }
+        )
+        .result,
         7
     );
+}
+
+/// Every kind of call and result crosses banks: bytes in `A`, words in `HL`, aggregates in
+/// memory, slices of data in the caller's bank, with an interrupt handler and a save.
+#[test]
+fn calls_between_banks() {
+    let src = "struct P { u8 x; u16 y; }
+        const u8 TABLE[5] = {10, 20, 30, 40, 50};
+        const P PS[2] = {{1, 1000}, {2, 2000}};
+        sram u16 saved = 5;
+        u8 g8; u16 g16; P gp;
+        u8 ticks;
+        u8 IE_REG at(0xFFFF);
+        u8 IF_REG at(0xFF0F);
+        u8 pick(const u8 s[], u8 i) { return s[i]; }
+        u16 wide(u16 a) { return a * 3; }
+        P make(u8 x) { P p = PS[x & 1]; p.x += x; return p; }
+        u8 sum(const u8 s[]) { u8 t = 0; for (u8 i = 0; i < s.len; i++) { t += pick(s, i); } return t; }
+        interrupt(vblank) void v() { ticks++; }
+        u16 main() {
+            IF_REG = 0;
+            IE_REG = 1;
+            enable_interrupts();
+            halt();
+            disable_interrupts();
+            g8 = sum(TABLE) + pick(TABLE, 2);
+            g16 = wide(1234);
+            gp = make(3);
+            saved += g16;
+            save();
+            return g16 + gp.y + (u16)g8 + (u16)ticks;
+        }";
+    let module = compile(src);
+    for mbc in [Mbc::Mbc1, Mbc::Mbc3, Mbc::Mbc5] {
+        let setup = Setup {
+            spread: Some(mbc),
+            ..Setup::default()
+        };
+        let dump = check_module_with(&module, &setup);
+        assert_eq!(dump.result, 3702 + 2000 + 180 + 1);
+    }
+}
+
+/// `bank(n)` puts functions and data where it says.
+#[test]
+fn banks_asked_for_are_used() {
+    let module = compile(
+        "bank(3) const u8 T[4] = {1, 2, 3, 4};
+         bank(3) u8 get(u8 i) { return T[i]; }
+         bank(2) u8 twice(u8 i) { return get(i) * 2; }
+         bank(0) u8 plain(u8 i) { return i + 1; }
+         u8 main() { return twice(2) + plain(1); }",
+    );
+    let dump = check_module(&module);
+    assert_eq!(dump.result, 8);
+    for (_, rom, _) in run_everywhere(&module) {
+        let f = |name: &str| module.fn_named(name).unwrap().0;
+        let t = module.global_named("T").unwrap().0;
+        assert_eq!(rom.global_banks[t], 3);
+        for (name, bank) in [("twice", 2), ("plain", 0)] {
+            let (r, _) = rom
+                .debug
+                .code
+                .iter()
+                .find(|(_, c)| *c == codegen::Code::Function(f(name)))
+                .unwrap();
+            assert_eq!(r.start >> 16, bank, "{name}");
+        }
+    }
+}
+
+/// A program bigger than 32 KiB: five tables in five banks, each summed by its own function
+/// through one helper in bank 0 that reads each with its caller's bank mapped.
+#[test]
+fn programs_past_32_kib_bank() {
+    let mut src = String::from(
+        "u16 total(const u8 s[]) {
+             u16 t = 0;
+             for (u16 i = 0; i < s.len; i++) { t += (u16)s[i]; }
+             return t;
+         }\n",
+    );
+    let mut expect = 0u16;
+    let mut calls = Vec::new();
+    for t in 0..5u32 {
+        let values: Vec<u8> = (0..9000u32)
+            .map(|i| ((i * 7 + t * 13) % 251) as u8)
+            .collect();
+        expect = values
+            .iter()
+            .fold(expect, |s, &v| s.wrapping_add(u16::from(v)));
+        let list: Vec<String> = values.iter().map(|v| v.to_string()).collect();
+        src.push_str(&format!(
+            "const u8 T{t}[9000] = {{{}}};\nu16 sum{t}() {{ return total(T{t}); }}\n",
+            list.join(", ")
+        ));
+        calls.push(format!("sum{t}()"));
+    }
+    src.push_str(&format!("u16 main() {{ return {}; }}\n", calls.join(" + ")));
+    let module = compile(&src);
+    for ((opt, emu), rom, dump) in run_everywhere(&module) {
+        assert!(rom.bytes.len() > 0x8000, "{opt:?}: banked");
+        assert!(!dump.trapped, "{opt:?} {emu:?}");
+        assert_eq!(dump.result, expect, "{opt:?} {emu:?}");
+    }
 }
 
 #[test]
@@ -1587,6 +1720,23 @@ fn random_programs_match_interpreter() {
     for seed in 1..=count {
         let src = Gen::program(seed);
         let result = std::panic::catch_unwind(|| check(&src));
+        assert!(result.is_ok(), "seed {seed}:\n{src}");
+    }
+}
+
+/// Random programs again with every function in a bank of its own, so every call between
+/// functions goes through a trampoline, on each controller.
+#[test]
+fn random_programs_match_interpreter_banked() {
+    let count = std::env::var("SPRK_EMU_FUZZ").map_or(15u64, |s| s.parse().expect("a count"));
+    let mbcs = [Mbc::Mbc1, Mbc::Mbc3, Mbc::Mbc5];
+    for seed in 1..=count {
+        let src = Gen::program(seed);
+        let setup = Setup {
+            spread: Some(mbcs[seed as usize % 3]),
+            ..Setup::default()
+        };
+        let result = std::panic::catch_unwind(|| check_module_with(&compile(&src), &setup));
         assert!(result.is_ok(), "seed {seed}:\n{src}");
     }
 }

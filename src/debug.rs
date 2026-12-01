@@ -4,7 +4,7 @@
 
 use std::ops::Range;
 
-use crate::codegen::{Code, DebugMap, Rom};
+use crate::codegen::{Code, DebugMap, Far, Rom, far};
 use crate::ir::{Module, SrcPos, VarHome};
 use crate::lexer::{self, TokenKind as T};
 use crate::load::SourceFile;
@@ -48,7 +48,7 @@ pub struct Function {
     pub name: String,
     pub file: usize,
     /// Where its code is, if it is in the ROM.
-    pub code: Option<Range<u16>>,
+    pub code: Option<Range<Far>>,
     /// Its parameters and locals, when the build kept them in known places (`-O0`).
     pub vars: Vec<Var>,
 }
@@ -66,7 +66,7 @@ pub struct Global {
     pub file: usize,
     pub ty: Ty,
     /// `None` when the build left it out.
-    pub addr: Option<u16>,
+    pub addr: Option<Far>,
 }
 
 struct Struct {
@@ -93,7 +93,8 @@ pub struct Info {
 /// A value the debugger shows: in memory at an address, or computed.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Value {
-    At(Ty, u16),
+    /// In memory: RAM or hardware, or ROM in the bank the address says.
+    At(Ty, Far),
     Int(Ty, i64),
 }
 
@@ -138,12 +139,12 @@ impl Info {
         let globals = program
             .globals
             .iter()
-            .zip(&rom.globals)
-            .map(|(g, &addr)| Global {
+            .zip(rom.globals.iter().zip(&rom.global_banks))
+            .map(|(g, (&addr, &bank))| Global {
                 name: g.name.clone(),
                 file: g.file,
                 ty: g.ty.clone(),
-                addr: (addr != 0).then_some(addr),
+                addr: (addr != 0).then_some(far(bank, addr)),
             })
             .collect();
         Info {
@@ -179,12 +180,12 @@ impl Info {
     }
 
     /// What code `pc` is in.
-    pub fn code_at(&self, pc: u16) -> Option<Code> {
+    pub fn code_at(&self, pc: Far) -> Option<Code> {
         self.map.code_at(pc).map(|(_, c)| c)
     }
 
     /// The function `pc` is in.
-    pub fn fn_at(&self, pc: u16) -> Option<usize> {
+    pub fn fn_at(&self, pc: Far) -> Option<usize> {
         match self.code_at(pc)? {
             Code::Function(f) => Some(f),
             _ => None,
@@ -192,7 +193,7 @@ impl Info {
     }
 
     /// The statement `pc` is in, if it is in a function.
-    pub fn pos_at(&self, pc: u16) -> Option<SrcPos> {
+    pub fn pos_at(&self, pc: Far) -> Option<SrcPos> {
         self.fn_at(pc)?;
         self.map.pos_at(pc)
     }
@@ -211,9 +212,9 @@ impl Info {
 
     /// Where the code of the first line at or after `line` (from 0) in `file` that has any starts:
     /// that line, and the start of each of its statements' code.
-    pub fn line_addrs(&self, file: usize, line: u32) -> Option<(u32, Vec<u16>)> {
+    pub fn line_addrs(&self, file: usize, line: u32) -> Option<(u32, Vec<Far>)> {
         let lines = &self.files.get(file)?.lines;
-        let mut best: Option<(u32, Vec<u16>)> = None;
+        let mut best: Option<(u32, Vec<Far>)> = None;
         for &(a, p) in &self.map.lines {
             if p.file as usize != file || self.fn_at(a).is_none() {
                 continue;
@@ -296,8 +297,8 @@ impl Info {
 
     /// The fields or elements of a value in memory, for showing it as a tree: their names, types,
     /// and addresses. Empty for a scalar.
-    pub fn children(&self, ty: &Ty, addr: u16, mem: &dyn Fn(u16) -> u8) -> Vec<(String, Value)> {
-        let word = |a: u16| u16::from_le_bytes([mem(a), mem(a.wrapping_add(1))]);
+    pub fn children(&self, ty: &Ty, addr: Far, mem: &dyn Fn(Far) -> u8) -> Vec<(String, Value)> {
+        let word = |a: Far| u16::from_le_bytes([mem(a), mem(step(a, 1))]);
         match ty {
             Ty::Struct(id) => {
                 let mut at = addr;
@@ -306,7 +307,7 @@ impl Info {
                     .iter()
                     .map(|(n, t)| {
                         let v = (n.clone(), Value::At(t.clone(), at));
-                        at = at.wrapping_add(self.size(t));
+                        at = step(at, self.size(t));
                         v
                     })
                     .collect()
@@ -315,17 +316,17 @@ impl Info {
                 let size = self.size(el);
                 (0..*n)
                     .map(|i| {
-                        let at = addr.wrapping_add(i.wrapping_mul(size));
+                        let at = step(addr, i.wrapping_mul(size));
                         (format!("[{i}]"), Value::At((**el).clone(), at))
                     })
                     .collect()
             }
             Ty::Slice(el, _, _) => {
-                let (start, len) = (word(addr), word(addr.wrapping_add(2)));
+                let (start, len) = (Far::from(word(addr)), word(step(addr, 2)));
                 let size = self.size(el);
                 (0..len.min(MAX_ELEMENTS))
                     .map(|i| {
-                        let at = start.wrapping_add(i.wrapping_mul(size));
+                        let at = step(start, i.wrapping_mul(size));
                         (format!("[{i}]"), Value::At((**el).clone(), at))
                     })
                     .collect()
@@ -346,7 +347,7 @@ impl Info {
         }
     }
 
-    fn read_int(&self, ty: &Ty, addr: u16, mem: &dyn Fn(u16) -> u8) -> i64 {
+    fn read_int(&self, ty: &Ty, addr: Far, mem: &dyn Fn(Far) -> u8) -> i64 {
         let lo = mem(addr);
         if self.size(ty) == 1 {
             return match ty {
@@ -354,7 +355,7 @@ impl Info {
                 _ => i64::from(lo),
             };
         }
-        let v = u16::from_le_bytes([lo, mem(addr.wrapping_add(1))]);
+        let v = u16::from_le_bytes([lo, mem(step(addr, 1))]);
         match ty {
             Ty::I16 | Ty::Fix(..) => i64::from(v as i16),
             _ => i64::from(v),
@@ -362,11 +363,11 @@ impl Info {
     }
 
     /// Shows a value as Sprocket would write it.
-    pub fn show(&self, v: &Value, mem: &dyn Fn(u16) -> u8) -> String {
+    pub fn show(&self, v: &Value, mem: &dyn Fn(Far) -> u8) -> String {
         self.show_depth(v, mem, 0)
     }
 
-    fn show_depth(&self, v: &Value, mem: &dyn Fn(u16) -> u8, depth: usize) -> String {
+    fn show_depth(&self, v: &Value, mem: &dyn Fn(Far) -> u8, depth: usize) -> String {
         let (ty, n) = match v {
             Value::Int(ty, n) => (ty, *n),
             Value::At(ty, addr) => match ty {
@@ -387,8 +388,8 @@ impl Info {
                     let total = match ty {
                         Ty::Array(_, n) => usize::from(*n),
                         Ty::Slice(..) => usize::from(u16::from_le_bytes([
-                            mem(addr.wrapping_add(2)),
-                            mem(addr.wrapping_add(3)),
+                            mem(step(*addr, 2)),
+                            mem(step(*addr, 3)),
                         ])),
                         _ => items.len(),
                     };
@@ -434,7 +435,7 @@ impl Info {
         expr: &str,
         scope: &[&Var],
         file: Option<usize>,
-        mem: &dyn Fn(u16) -> u8,
+        mem: &dyn Fn(Far) -> u8,
     ) -> Result<Value, String> {
         let (tokens, errors) = lexer::lex(expr);
         if !errors.is_empty() {
@@ -464,13 +465,18 @@ impl Info {
 /// Elements shown of an array or slice.
 const MAX_ELEMENTS: u16 = 64;
 
+/// `by` bytes on from `a`, in the same bank.
+fn step(a: Far, by: u16) -> Far {
+    a & !0xFFFF | Far::from((a as u16).wrapping_add(by))
+}
+
 struct Eval<'a> {
     info: &'a Info,
     toks: &'a [(T, &'a str)],
     at: usize,
     scope: &'a [&'a Var],
     file: Option<usize>,
-    mem: &'a dyn Fn(u16) -> u8,
+    mem: &'a dyn Fn(Far) -> u8,
 }
 
 impl<'a> Eval<'a> {
@@ -484,8 +490,8 @@ impl<'a> Eval<'a> {
         t
     }
 
-    fn word(&self, a: u16) -> u16 {
-        u16::from_le_bytes([(self.mem)(a), (self.mem)(a.wrapping_add(1))])
+    fn word(&self, a: Far) -> u16 {
+        u16::from_le_bytes([(self.mem)(a), (self.mem)(step(a, 1))])
     }
 
     /// Integer arithmetic over places: `ps[i + 1]`, `x * 2`.
@@ -594,7 +600,7 @@ impl<'a> Eval<'a> {
             }
             Some((T::Ident, name)) => {
                 if let Some(v) = self.scope.iter().rev().find(|v| v.name == name) {
-                    return Ok(Value::At(v.ty.clone(), v.addr));
+                    return Ok(Value::At(v.ty.clone(), Far::from(v.addr)));
                 }
                 let mut globals = self.info.globals.iter().filter(|g| g.name == name);
                 let first = globals.next();
@@ -614,16 +620,16 @@ impl<'a> Eval<'a> {
     }
 
     /// Follows pointers down to a value in memory.
-    fn deref(&self, v: Value) -> Result<(Ty, u16), String> {
+    fn deref(&self, v: Value) -> Result<(Ty, Far), String> {
         match v {
-            Value::At(Ty::Ptr(t, io), a) => Ok((Ty::Ptr(t, io), self.word(a))),
+            Value::At(Ty::Ptr(t, io), a) => Ok((Ty::Ptr(t, io), Far::from(self.word(a)))),
             Value::At(t, a) => Ok((t, a)),
             Value::Int(..) => Err("a number has no fields or elements".into()),
         }
     }
 
     /// `v` itself, or what it points to.
-    fn through(&self, v: Value) -> Result<(Ty, u16), String> {
+    fn through(&self, v: Value) -> Result<(Ty, Far), String> {
         match self.deref(v)? {
             (Ty::Ptr(t, _), a) => Ok((*t, a)),
             other => Ok(other),
@@ -636,10 +642,7 @@ impl<'a> Eval<'a> {
             match &ty {
                 Ty::Array(_, n) => return Ok(Value::Int(Ty::U16, i64::from(*n))),
                 Ty::Slice(..) => {
-                    return Ok(Value::Int(
-                        Ty::U16,
-                        i64::from(self.word(addr.wrapping_add(2))),
-                    ));
+                    return Ok(Value::Int(Ty::U16, i64::from(self.word(step(addr, 2)))));
                 }
                 _ => {}
             }
@@ -668,15 +671,15 @@ impl<'a> Eval<'a> {
             Ty::Array(el, n) => ((**el).clone(), i64::from(*n), addr),
             Ty::Slice(el, _, _) => (
                 (**el).clone(),
-                i64::from(self.word(addr.wrapping_add(2))),
-                self.word(addr),
+                i64::from(self.word(step(addr, 2))),
+                Far::from(self.word(addr)),
             ),
             _ => return Err(format!("`{}` cannot be indexed", self.info.type_name(&ty))),
         };
         if !(0..len).contains(&i) {
             return Err(format!("index {i} is out of bounds (length {len})"));
         }
-        let at = start.wrapping_add((i as u16).wrapping_mul(self.info.size(&el)));
+        let at = step(start, (i as u16).wrapping_mul(self.info.size(&el)));
         Ok(Value::At(el, at))
     }
 }
@@ -723,10 +726,10 @@ void main() {
         (info, Gameboy::new(rom.bytes).unwrap())
     }
 
-    fn run_to(gb: &mut Gameboy, addrs: &[u16]) {
+    fn run_to(gb: &mut Gameboy, addrs: &[Far]) {
         for _ in 0..1_000_000 {
             gb.step();
-            if addrs.contains(&gb.cpu.pc) {
+            if addrs.contains(&gb.far(gb.cpu.pc)) {
                 return;
             }
         }
@@ -741,13 +744,13 @@ void main() {
         assert_eq!(line, 6);
         for i in 0..3u16 {
             run_to(&mut gb, &addrs);
-            let pc = gb.cpu.pc;
+            let pc = gb.far(gb.cpu.pc);
             let f = info.fn_at(pc).unwrap();
             assert_eq!(info.fns[f].name, "add");
             let pos = info.pos_at(pc).unwrap();
             assert_eq!(info.describe(pos), "main.spk:7");
             let scope = info.vars_at(f, pos);
-            let mem = |a| gb.bus.peek(a);
+            let mem = |a| gb.peek_far(a);
             let show = |e: &str| info.show(&info.eval(e, &scope, Some(0), &mem).unwrap(), &mem);
             assert_eq!(show("b"), i.to_string());
             assert_eq!(show("s"), (i * (i + 1) / 2).to_string());
@@ -765,12 +768,12 @@ void main() {
         assert!(!addrs.is_empty());
         let (_, addrs) = info.line_addrs(0, 16).unwrap();
         run_to(&mut gb, &addrs);
-        let pc = gb.cpu.pc;
+        let pc = gb.far(gb.cpu.pc);
         let f = info.fn_at(pc).unwrap();
         let scope = info.vars_at(f, info.pos_at(pc).unwrap());
         let names: Vec<&str> = scope.iter().map(|v| v.name.as_str()).collect();
         assert_eq!(names, ["d", "f", "grid"]);
-        let mem = |a| gb.bus.peek(a);
+        let mem = |a| gb.peek_far(a);
         let show = |e: &str| info.show(&info.eval(e, &scope, Some(0), &mem).unwrap(), &mem);
         assert_eq!(show("d"), "Dir.Down");
         assert_eq!(show("f"), "1.5");
@@ -786,8 +789,8 @@ void main() {
             assert!(info.fns[main].vars.is_empty());
             let (_, addrs) = info.line_addrs(0, 16).unwrap();
             run_to(&mut gb, &addrs);
-            assert_eq!(info.fn_at(gb.cpu.pc), Some(main), "{opt:?}");
-            let mem = |a| gb.bus.peek(a);
+            assert_eq!(info.fn_at(gb.far(gb.cpu.pc)), Some(main), "{opt:?}");
+            let mem = |a| gb.peek_far(a);
             let v = info.eval("total", &[], Some(0), &mem).unwrap();
             assert_eq!(info.show(&v, &mem), "3", "{opt:?}");
         }

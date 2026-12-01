@@ -2,7 +2,7 @@
 //! lines and functions, stepping by statement (into, over, and out of calls), a call stack in
 //! Sprocket terms, and variables. `sprk debug` and `sprk dap` drive it.
 
-use crate::codegen::Code;
+use crate::codegen::{Code, Far, far, show_far};
 use crate::debug::{Info, Value, Var};
 use crate::emu::Gameboy;
 use crate::ir::SrcPos;
@@ -14,15 +14,16 @@ pub struct Breakpoint {
     /// The file and line (from 0) it stops on: the asked-for line, or the next one with code.
     pub file: usize,
     pub line: u32,
-    addrs: Vec<u16>,
+    addrs: Vec<Far>,
 }
 
-/// One call on the shadow stack: where it went and the stack pointer just after, which points
-/// at its return address.
+/// One call on the shadow stack: where it went, the stack pointer just after, which points at
+/// its return address, and the bank mapped when it was made, which the return address is in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Call {
-    target: u16,
+    target: Far,
     sp: u16,
+    bank: u16,
 }
 
 /// A frame of the call stack as the source sees it.
@@ -31,7 +32,7 @@ pub struct Frame {
     /// The function, or `None` for an interrupt's entry.
     pub function: Option<usize>,
     pub name: String,
-    pub pc: u16,
+    pub pc: Far,
     pub pos: Option<SrcPos>,
 }
 
@@ -73,17 +74,17 @@ pub struct Debugger {
     calls: Vec<Call>,
     mode: Mode,
     /// Statement starts in functions, in address order.
-    starts: Vec<u16>,
-    trap: Option<std::ops::Range<u16>>,
+    starts: Vec<Far>,
+    trap: Option<std::ops::Range<Far>>,
     /// Where the program jumped to the trap from, once it has.
-    trapped_at: Option<u16>,
+    trapped_at: Option<Far>,
     /// The two instructions run last, the latest first.
-    recent: [u16; 2],
+    recent: [Far; 2],
 }
 
 impl Debugger {
     pub fn new(gb: Gameboy, info: Info) -> Debugger {
-        let mut starts: Vec<u16> = info
+        let mut starts: Vec<Far> = info
             .map
             .lines
             .iter()
@@ -97,7 +98,7 @@ impl Debugger {
                 .iter()
                 .map(|s| s.0)
                 .find(|&a| a > syms[i].0)
-                .unwrap_or(u16::MAX);
+                .unwrap_or(Far::MAX);
             syms[i].0..end
         });
         Debugger {
@@ -133,7 +134,7 @@ impl Debugger {
         Some(self.add(file, line, vec![addr]))
     }
 
-    fn add(&mut self, file: usize, line: u32, addrs: Vec<u16>) -> &Breakpoint {
+    fn add(&mut self, file: usize, line: u32, addrs: Vec<Far>) -> &Breakpoint {
         self.breakpoints.push(Breakpoint {
             id: self.next_id,
             file,
@@ -197,7 +198,7 @@ impl Debugger {
     }
 
     /// Whether a call to `target` makes a frame people see: a function or an interrupt entry.
-    fn is_frame(&self, target: u16) -> bool {
+    fn is_frame(&self, target: Far) -> bool {
         matches!(
             self.info.map.code_at(target),
             Some((r, Code::Function(_))) if r.start == target
@@ -205,14 +206,20 @@ impl Debugger {
     }
 
     fn current_line(&self) -> Option<(usize, u32)> {
-        let p = self.info.pos_at(self.gb.cpu.pc)?;
+        let p = self.info.pos_at(self.pc())?;
         Some(self.info.line_of(p))
+    }
+
+    /// Where the CPU is, in the bank mapped now.
+    fn pc(&self) -> Far {
+        self.gb.far(self.gb.cpu.pc)
     }
 
     /// Runs one instruction, keeping the shadow stack.
     fn step_instruction(&mut self) {
         let pc = self.gb.cpu.pc;
         let sp = self.gb.cpu.sp;
+        let bank = self.gb.bus.cart.high_bank() as u16;
         let inst = decode(pc, |a| self.gb.bus.peek(a));
         self.gb.step();
         let (now, nsp) = (self.gb.cpu.pc, self.gb.cpu.sp);
@@ -222,9 +229,18 @@ impl Debugger {
             (0x40..0x68).contains(&now) && now % 8 == 0 && nsp == sp.wrapping_sub(2) && !called;
         if called || dispatched {
             self.calls.push(Call {
-                target: now,
+                target: self.pc(),
                 sp: nsp,
+                bank,
             });
+        }
+        // A trampoline calls into its routine, which maps the function's bank and jumps there:
+        // that call is the function's.
+        if inst.flow == Flow::Indirect
+            && let Some(last) = self.calls.last_mut()
+            && last.sp == nsp
+        {
+            last.target = crate::codegen::far(self.gb.bus.cart.high_bank() as u16, now);
         }
         while self.calls.last().is_some_and(|c| nsp > c.sp) {
             self.calls.pop();
@@ -251,15 +267,15 @@ impl Debugger {
                 return self.stop(Stop::Breakpoint(b));
             }
             first = false;
-            let from = self.gb.cpu.pc;
+            let from = self.pc();
             self.step_instruction();
-            let pc = self.gb.cpu.pc;
+            let pc = self.pc();
             self.recent = [from, self.recent[0]];
             if self.trap.as_ref().is_some_and(|r| r.start == pc) {
                 // A failed check may jump to a block that only jumps to the trap.
-                let lone = |a: u16| {
-                    let i = decode(a, |x| self.gb.bus.peek(x));
-                    matches!(i.flow, Flow::Jump { target, cond: false } if target == pc)
+                let lone = |a: Far| {
+                    let i = decode(a as u16, |x| self.gb.peek_far(far((a >> 16) as u16, x)));
+                    matches!(i.flow, Flow::Jump { target, cond: false } if Far::from(target) == pc)
                         && self.info.pos_at(a) != self.info.pos_at(self.recent[1])
                 };
                 let site = if lone(from) { self.recent[1] } else { from };
@@ -283,7 +299,7 @@ impl Debugger {
     }
 
     fn hit(&self) -> Option<u32> {
-        let pc = self.gb.cpu.pc;
+        let pc = self.pc();
         self.breakpoints
             .iter()
             .find(|b| b.addrs.contains(&pc))
@@ -309,7 +325,7 @@ impl Debugger {
     /// The call stack, innermost first.
     pub fn frames(&self) -> Vec<Frame> {
         let mut out = Vec::new();
-        let mut pc = self.trapped_at.unwrap_or(self.gb.cpu.pc);
+        let mut pc = self.trapped_at.unwrap_or(self.pc());
         let word =
             |a: u16| u16::from_le_bytes([self.gb.bus.peek(a), self.gb.bus.peek(a.wrapping_add(1))]);
         for call in self.calls.iter().rev() {
@@ -317,7 +333,7 @@ impl Debugger {
                 out.push(self.frame(pc));
             }
             // The caller is at the call, just before the return address.
-            pc = word(call.sp).wrapping_sub(1);
+            pc = far(call.bank, word(call.sp).wrapping_sub(1));
         }
         // The startup code that called `main` is no frame of the program's.
         if !matches!(self.info.map.code_at(pc), Some((_, Code::Startup)) | None) {
@@ -326,7 +342,7 @@ impl Debugger {
         out
     }
 
-    fn frame(&self, pc: u16) -> Frame {
+    fn frame(&self, pc: Far) -> Frame {
         let pos = self.info.pos_at(pc);
         match self.info.map.code_at(pc) {
             Some((_, Code::Function(f))) => Frame {
@@ -350,7 +366,7 @@ impl Debugger {
         }
     }
 
-    fn place_name(&self, pc: u16) -> String {
+    fn place_name(&self, pc: Far) -> String {
         if (0x40..0x68).contains(&pc) {
             return "interrupt".into();
         }
@@ -358,7 +374,7 @@ impl Debugger {
         let i = syms.partition_point(|s| s.0 <= pc);
         match i.checked_sub(1) {
             Some(i) => format!("{}+{}", syms[i].1, pc - syms[i].0),
-            None => format!("{pc:#06x}"),
+            None => show_far(pc),
         }
     }
 
@@ -374,25 +390,25 @@ impl Debugger {
     pub fn eval(&self, expr: &str, frame: Option<&Frame>) -> Result<Value, String> {
         let vars = frame.map(|f| self.vars(f)).unwrap_or_default();
         let file = frame.and_then(|f| f.pos).map(|p| p.file as usize);
-        self.info.eval(expr, &vars, file, &|a| self.gb.bus.peek(a))
+        self.info.eval(expr, &vars, file, &|a| self.gb.peek_far(a))
     }
 
     /// Shows a value as source would write it.
     pub fn show(&self, v: &Value) -> String {
-        self.info.show(v, &|a| self.gb.bus.peek(a))
+        self.info.show(v, &|a| self.gb.peek_far(a))
     }
 
     /// The fields or elements of a value, if it has any.
     pub fn children(&self, v: &Value) -> Vec<(String, Value)> {
         match v {
-            Value::At(ty, addr) => self.info.children(ty, *addr, &|a| self.gb.bus.peek(a)),
+            Value::At(ty, addr) => self.info.children(ty, *addr, &|a| self.gb.peek_far(a)),
             Value::Int(..) => Vec::new(),
         }
     }
 
     /// Where the program is, for people: `path:line` or a code address.
     pub fn location(&self) -> String {
-        let pc = self.trapped_at.unwrap_or(self.gb.cpu.pc);
+        let pc = self.trapped_at.unwrap_or(self.pc());
         match self.info.pos_at(pc) {
             Some(p) => {
                 let f = self.info.fn_at(pc).map(|f| self.info.fns[f].name.as_str());

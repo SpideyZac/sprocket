@@ -207,7 +207,7 @@ impl Repl {
         }
         vars.iter()
             .map(|v| {
-                let value = sprk::debug::Value::At(v.ty.clone(), v.addr);
+                let value = sprk::debug::Value::At(v.ty.clone(), u32::from(v.addr));
                 format!(
                     "{} {} = {}",
                     self.d.info.type_name(&v.ty),

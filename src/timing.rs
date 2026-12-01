@@ -6,7 +6,7 @@
 use std::collections::HashMap;
 use std::ops::Range;
 
-use crate::codegen::{Code, DebugMap, Rom};
+use crate::codegen::{Code, DebugMap, Far, Rom, far, rom_offset};
 
 /// What an instruction does to the flow of control.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -179,13 +179,13 @@ pub enum Max {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Why {
     /// A loop with no known bound starts here.
-    Loop(u16),
+    Loop(Far),
     /// `halt` or `stop` waits here.
-    Wait(u16),
+    Wait(Far),
     /// Control goes somewhere the analysis cannot follow from here.
-    Unknown(u16),
+    Unknown(Far),
     /// A copy or fill here runs for a length the analysis cannot see.
-    Length(u16),
+    Length(Far),
 }
 
 impl Max {
@@ -230,14 +230,24 @@ struct Edge {
 /// Interrupt dispatch: two idle cycles, pushing `PC`, and the jump to the vector.
 pub const DISPATCH: u32 = 5;
 /// The `oam_dma` routine in high RAM: start the copy, wait 40 rounds, return.
-const DMA_ROUTINE: (u16, u32) = (0xFF93, 168);
+const DMA_ROUTINE: (Far, u32) = (0xFF93, 168);
 
 /// Timing questions about one ROM.
 pub struct Timing<'a> {
     rom: &'a [u8],
     debug: &'a DebugMap,
-    memo: HashMap<u16, Cost>,
-    busy: Vec<u16>,
+    memo: HashMap<Far, Cost>,
+    busy: Vec<Far>,
+}
+
+/// `target` as code at `from` reaches it: in the same bank, or bank 0.
+fn reach(from: Far, target: u16) -> Far {
+    far((from >> 16) as u16, target)
+}
+
+/// The address `len` bytes after `at`.
+fn after(at: Far, len: u16) -> Far {
+    reach(at, (at as u16).wrapping_add(len))
 }
 
 impl<'a> Timing<'a> {
@@ -250,11 +260,15 @@ impl<'a> Timing<'a> {
         }
     }
 
-    fn byte(&self, a: u16) -> u8 {
-        self.rom.get(usize::from(a)).copied().unwrap_or(0xFF)
+    fn byte(&self, a: Far) -> u8 {
+        self.rom.get(rom_offset(a)).copied().unwrap_or(0xFF)
     }
 
-    fn region_of(&self, start: u16) -> Option<(Range<u16>, Code)> {
+    fn decode_at(&self, at: Far) -> Inst {
+        decode(at as u16, |x| self.byte(reach(at, x)))
+    }
+
+    fn region_of(&self, start: Far) -> Option<(Range<Far>, Code)> {
         self.debug
             .code
             .iter()
@@ -262,7 +276,7 @@ impl<'a> Timing<'a> {
             .cloned()
     }
 
-    fn symbol(&self, at: u16) -> Option<&str> {
+    fn symbol(&self, at: Far) -> Option<&str> {
         let i = self.debug.symbols.partition_point(|(a, _)| *a < at);
         self.debug.symbols[i..]
             .iter()
@@ -300,7 +314,7 @@ impl<'a> Timing<'a> {
     }
 
     /// The code that starts at `start`: a function, an interrupt entry, or a shared sequence.
-    fn code(&mut self, start: u16) -> Cost {
+    fn code(&mut self, start: Far) -> Cost {
         if let Some(c) = self.memo.get(&start) {
             return *c;
         }
@@ -325,9 +339,12 @@ impl<'a> Timing<'a> {
 
     /// What a call to `target` from `at` costs, the call itself aside. `None` for a call that
     /// never returns.
-    fn call(&mut self, target: u16, at: u16, bc: Option<u16>) -> Option<(u32, Max)> {
+    fn call(&mut self, target: Far, at: Far, bc: Option<u16>) -> Option<(u32, Max)> {
         if target == DMA_ROUTINE.0 {
             return Some((DMA_ROUTINE.1, Max::Cycles(DMA_ROUTINE.1)));
+        }
+        if let Some((_, Code::Trampoline(f))) = self.region_of(target) {
+            return self.far_call(target, f);
         }
         if let Some(name) = self.symbol(target) {
             let (_, cost) = RUNTIME
@@ -343,7 +360,7 @@ impl<'a> Timing<'a> {
                         .iter()
                         .map(|s| s.0)
                         .find(|&a| a > target)
-                        .unwrap_or(u16::MAX);
+                        .unwrap_or(Far::MAX);
                     let c = match self.memo.get(&target) {
                         Some(c) => *c,
                         None => {
@@ -367,18 +384,57 @@ impl<'a> Timing<'a> {
         c.min.map(|m| (m, c.max))
     }
 
+    /// A call through the trampoline at `stub` to function `f`: the trampoline and its routine,
+    /// which maps `f`'s bank, calls it (through a `jp hl`), and maps the caller's bank back.
+    fn far_call(&mut self, stub: Far, f: usize) -> Option<(u32, Max)> {
+        let callee = self.function(f)?;
+        let mut at = stub;
+        let mut cycles = 0;
+        for _ in 0..64 {
+            let i = self.decode_at(at);
+            match i.flow {
+                Flow::Next => {
+                    cycles += i.cycles;
+                    at = after(at, i.len);
+                }
+                Flow::Jump {
+                    target,
+                    cond: false,
+                } => {
+                    cycles += i.taken;
+                    at = reach(at, target);
+                }
+                Flow::Call {
+                    target,
+                    cond: false,
+                } if self.decode_at(reach(at, target)).flow == Flow::Indirect => {
+                    cycles += i.taken + self.decode_at(reach(at, target)).cycles;
+                    at = after(at, i.len);
+                }
+                Flow::Ret { cond: false } => {
+                    cycles += i.taken;
+                    return callee
+                        .min
+                        .map(|m| (m + cycles, Max::Cycles(cycles).plus(callee.max)));
+                }
+                _ => break,
+            }
+        }
+        Some((0, Max::Unbounded(Why::Unknown(stub))))
+    }
+
     /// The value `BC` surely holds before instruction `i`: one `ld bc` earlier in the same
     /// straight run of code (or in a shared sequence it calls), with nothing after writing `B`
     /// or `C`.
     fn known_bc(
         &self,
-        insts: &[(u16, Inst)],
+        insts: &[(Far, Inst)],
         i: usize,
-        targets: &std::collections::HashSet<u16>,
+        targets: &std::collections::HashSet<Far>,
     ) -> Option<u16> {
         let mut at = insts[i].0;
         for &(p, inst) in insts[..i].iter().rev() {
-            if p.wrapping_add(inst.len) != at || targets.contains(&at) {
+            if after(p, inst.len) != at || targets.contains(&at) {
                 return None;
             }
             match inst.flow {
@@ -390,12 +446,12 @@ impl<'a> Timing<'a> {
                 Flow::Call {
                     target,
                     cond: false,
-                } if matches!(self.region_of(target), Some((_, Code::Shared))) => {
+                } if matches!(self.region_of(reach(p, target)), Some((_, Code::Shared))) => {
                     // A shared sequence is straight code up to its `ret`.
                     let mut last = BcWrite::None;
-                    let mut a = target;
+                    let mut a = reach(p, target);
                     loop {
-                        let x = decode(a, |b| self.byte(b));
+                        let x = self.decode_at(a);
                         match x.flow {
                             Flow::Next => {}
                             Flow::Ret { cond: false } => break,
@@ -405,7 +461,7 @@ impl<'a> Timing<'a> {
                             BcWrite::None => {}
                             w => last = w,
                         }
-                        a = a.wrapping_add(x.len);
+                        a = after(a, x.len);
                     }
                     match last {
                         BcWrite::Set(n) => return Some(n),
@@ -421,10 +477,10 @@ impl<'a> Timing<'a> {
     }
 
     /// What the instruction at `p` does to `BC`.
-    fn bc_write(&self, p: u16) -> BcWrite {
-        let cb = self.byte(p.wrapping_add(1));
+    fn bc_write(&self, p: Far) -> BcWrite {
+        let cb = self.byte(after(p, 1));
         match self.byte(p) {
-            0x01 => BcWrite::Set(u16::from_le_bytes([cb, self.byte(p.wrapping_add(2))])),
+            0x01 => BcWrite::Set(u16::from_le_bytes([cb, self.byte(after(p, 2))])),
             0x03 | 0x0B | 0x04..=0x06 | 0x0C..=0x0E | 0x40..=0x4F | 0xC1 => BcWrite::Other,
             0xCB if cb & 7 < 2 && !(0x40..0x80).contains(&cb) => BcWrite::Other,
             _ => BcWrite::None,
@@ -433,22 +489,22 @@ impl<'a> Timing<'a> {
 
     /// The code from `entry` within `range`. `rounds` bounds every loop in it, the least and the
     /// most times it goes back; otherwise the build's loop bounds apply.
-    fn analyze(&mut self, entry: u16, range: Range<u16>, rounds: Option<(u32, u32)>) -> Cost {
+    fn analyze(&mut self, entry: Far, range: Range<Far>, rounds: Option<(u32, u32)>) -> Cost {
         // The instructions reachable from the entry, in address order.
-        let mut insts: Vec<(u16, Inst)> = Vec::new();
+        let mut insts: Vec<(Far, Inst)> = Vec::new();
         let mut work = vec![entry];
         let mut seen = std::collections::HashSet::new();
         while let Some(a) = work.pop() {
             if !range.contains(&a) || !seen.insert(a) {
                 continue;
             }
-            let inst = decode(a, |x| self.byte(x));
+            let inst = self.decode_at(a);
             insts.push((a, inst));
-            let next = a.wrapping_add(inst.len);
+            let next = after(a, inst.len);
             match inst.flow {
                 Flow::Next | Flow::Call { .. } | Flow::Wait => work.push(next),
                 Flow::Jump { target, cond } => {
-                    work.push(target);
+                    work.push(reach(a, target));
                     if cond {
                         work.push(next);
                     }
@@ -458,12 +514,12 @@ impl<'a> Timing<'a> {
             }
         }
         insts.sort_by_key(|i| i.0);
-        let index: HashMap<u16, usize> = insts.iter().enumerate().map(|(i, x)| (x.0, i)).collect();
+        let index: HashMap<Far, usize> = insts.iter().enumerate().map(|(i, x)| (x.0, i)).collect();
         let exit = insts.len();
-        let targets: std::collections::HashSet<u16> = insts
+        let targets: std::collections::HashSet<Far> = insts
             .iter()
-            .filter_map(|(_, i)| match i.flow {
-                Flow::Jump { target, .. } => Some(target),
+            .filter_map(|&(a, i)| match i.flow {
+                Flow::Jump { target, .. } => Some(reach(a, target)),
                 _ => None,
             })
             .collect();
@@ -476,8 +532,8 @@ impl<'a> Timing<'a> {
         let mut edges = Vec::new();
         let mut unbounded_at: Vec<(usize, Why)> = Vec::new();
         for (i, &(a, inst)) in insts.iter().enumerate() {
-            let next = a.wrapping_add(inst.len);
-            let mut to = |target: u16, min: u32, max: Max, edges: &mut Vec<Edge>| {
+            let next = after(a, inst.len);
+            let mut to = |target: Far, min: u32, max: Max, edges: &mut Vec<Edge>| {
                 match index.get(&target) {
                     Some(&t) if range.contains(&target) => edges.push(Edge {
                         from: i,
@@ -494,14 +550,19 @@ impl<'a> Timing<'a> {
                 Flow::Next => to(next, inst.cycles, Max::Cycles(inst.cycles), &mut edges),
                 Flow::Wait => to(next, inst.cycles, Max::Unbounded(Why::Wait(a)), &mut edges),
                 Flow::Jump { target, cond } => {
-                    to(target, inst.taken, Max::Cycles(inst.taken), &mut edges);
+                    to(
+                        reach(a, target),
+                        inst.taken,
+                        Max::Cycles(inst.taken),
+                        &mut edges,
+                    );
                     if cond {
                         to(next, inst.cycles, Max::Cycles(inst.cycles), &mut edges);
                     }
                 }
                 Flow::Call { target, cond } => {
                     let bc = self.known_bc(&insts, i, &targets);
-                    if let Some((lo, hi)) = self.call(target, a, bc) {
+                    if let Some((lo, hi)) = self.call(reach(a, target), a, bc) {
                         let hi = Max::Cycles(inst.taken).plus(hi);
                         to(next, inst.taken + lo, hi, &mut edges);
                     }
@@ -585,7 +646,7 @@ fn paths(
     mut edges: Vec<Edge>,
     loops: &HashMap<usize, (u32, u32)>,
     stuck: &[(usize, Why)],
-    addr: impl Fn(usize) -> u16,
+    addr: impl Fn(usize) -> Far,
 ) -> Cost {
     let succs = |edges: &[Edge]| {
         let mut s = vec![Vec::new(); n];
@@ -842,7 +903,7 @@ mod tests {
     }
 
     /// The cycles of every call to the function at `entry` while the program runs to its end.
-    fn measure(rom: &crate::codegen::Rom, entry: u16) -> Vec<u32> {
+    fn measure(rom: &crate::codegen::Rom, entry: Far) -> Vec<u32> {
         let mut gb = Gameboy::new(rom.bytes.clone()).unwrap();
         let mut calls = Vec::new();
         for _ in 0..2_000_000 {
@@ -850,7 +911,7 @@ mod tests {
                 return calls;
             }
             gb.step();
-            if gb.cpu.pc == entry {
+            if gb.far(gb.cpu.pc) == entry {
                 let sp = gb.cpu.sp;
                 let back = u16::from_le_bytes([gb.bus.peek(sp), gb.bus.peek(sp + 1)]);
                 let start = gb.bus.cycles;
