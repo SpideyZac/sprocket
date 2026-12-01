@@ -906,7 +906,7 @@ mod tests {
         let module = crate::build::build(&files, &program);
         let opts = crate::codegen::Options {
             opt,
-            spread,
+            spread: spread.then_some(1),
             ..Default::default()
         };
         crate::codegen::compile(&module, &opts).unwrap()

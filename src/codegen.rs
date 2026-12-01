@@ -34,9 +34,9 @@ pub struct Options {
     /// cartridge RAM.
     pub battery: bool,
     pub header: Header,
-    /// For tests: bank the ROM with each function in a bank of its own, the banks at different
-    /// addresses where they fit, so no two bytes of the ROM share an address.
-    pub spread: bool,
+    /// For tests: bank the ROM with each function in a bank of its own, from this bank up, the
+    /// banks at different addresses where they fit, so no two bytes of the ROM share an address.
+    pub spread: Option<u16>,
 }
 
 pub struct Rom {
@@ -1089,7 +1089,7 @@ fn compile_with(m: &ir::Module, opts: &Options, keep_data_calls: bool) -> Result
             .zip(&global_at)
             .any(|(g, w)| matches!(w, Word::Label(..)) && g.bank.is_some_and(|b| b > 0));
     let (mut g, handler_stack) = emit(false, false);
-    let flat = if asks_banks || opts.spread {
+    let flat = if asks_banks || opts.spread.is_some() {
         None
     } else {
         let stack = 2 * (m.call_depth(main.0) + 1) + handler_stack;
@@ -1567,7 +1567,7 @@ impl Gen<'_> {
         let entries = stub_items;
         // For tests, banks can start where the one before ended, so no two bytes of the ROM
         // share an address.
-        let disjoint = opts.spread && p.used[1..].iter().sum::<u32>() <= bank::BANK_SIZE;
+        let disjoint = opts.spread.is_some() && p.used[1..].iter().sum::<u32>() <= bank::BANK_SIZE;
         let mut next = 0x4000u32;
         let mut sections = Vec::new();
         let mut entries = Some(entries);

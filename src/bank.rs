@@ -387,8 +387,8 @@ pub(crate) struct Request<'a> {
     pub fixed: u32,
     /// Bytes per trampoline.
     pub stub: u32,
-    /// For tests: each function in a bank of its own.
-    pub spread: bool,
+    /// For tests: each function in a bank of its own, from this bank up.
+    pub spread: Option<u16>,
     /// The most banks the cartridge can have.
     pub max_banks: u32,
 }
@@ -420,6 +420,21 @@ struct Unit {
     shared: bool,
     /// It reads data `bank(n)` put in bank `n`, so it goes there too.
     pin: Option<u16>,
+}
+
+/// A global as people know it: by name, or for a constant the build copied, by the name of the
+/// constant it copies.
+fn shown(m: &Module, g: usize) -> String {
+    let global = &m.globals[g];
+    if !global.name.starts_with('.') {
+        return format!("`{}`", global.name);
+    }
+    m.globals
+        .iter()
+        .find(|o| o.readonly && !o.name.starts_with('.') && o.init == global.init)
+        .map_or("constant data".into(), |o| {
+            format!("a copy of `{}`", o.name)
+        })
 }
 
 fn kib(n: u32) -> String {
@@ -497,7 +512,7 @@ pub(crate) fn place(r: &Request) -> Result<Placement, String> {
     };
     for (g, &size) in r.data.iter().enumerate() {
         if size > BANK_SIZE {
-            return Err(too_big(format!("`{}`", m.globals[g].name), size));
+            return Err(too_big(shown(m, g), size));
         }
     }
     for &size in r.floating {
@@ -510,7 +525,7 @@ pub(crate) fn place(r: &Request) -> Result<Placement, String> {
     // Units: a function and the functions only it calls, unless each function is to have a bank
     // of its own.
     let mut root: Vec<usize> = (0..n).collect();
-    if !r.spread {
+    if r.spread.is_none() {
         let find = |root: &[usize], mut f: usize| {
             while root[f] != f {
                 f = root[f];
@@ -550,7 +565,12 @@ pub(crate) fn place(r: &Request) -> Result<Placement, String> {
             // A function several others call goes in bank 0, where it runs with its callers'
             // banks: no trampolines to it, and it can read their data through its parameters.
             let callers = callers[rt].iter().filter(|&&c| r.live[c]).count();
-            units.push(unit(Vec::new(), None, 0, !r.spread && callers >= 2));
+            units.push(unit(
+                Vec::new(),
+                None,
+                0,
+                r.spread.is_none() && callers >= 2,
+            ));
         }
         unit_of[f] = unit_of[rt];
         units[unit_of[f]].fns.push(f);
@@ -582,7 +602,7 @@ pub(crate) fn place(r: &Request) -> Result<Placement, String> {
     // A function handed addresses of read-only data goes in bank 0 on its own, to read
     // whatever bank each call maps. Then the data calls get units of their own, placed with the
     // data they pass.
-    if !units.is_empty() && !r.spread {
+    if !units.is_empty() && r.spread.is_none() {
         let saved = pseudo(&mut units);
         let (bank, sites) = assemble(&units);
         let targets = reads(m, r.main, &bank, &sites).data_targets;
@@ -654,7 +674,7 @@ pub(crate) fn place(r: &Request) -> Result<Placement, String> {
     };
     let mut weight = weights(&mut units);
     // A unit too big for a bank splits into its functions.
-    if !r.spread {
+    if r.spread.is_none() {
         let mut i = 0;
         while i < units.len() {
             if weight[i] > BANK_SIZE && units[i].fns.len() > 1 && !units[i].shared {
@@ -686,9 +706,9 @@ pub(crate) fn place(r: &Request) -> Result<Placement, String> {
             })
             .expect("some bank is empty")
     };
-    if r.spread {
+    if let Some(first) = r.spread {
         for (i, u) in units.iter_mut().enumerate() {
-            u.bank = i as u16 + 1;
+            u.bank = first + i as u16;
         }
     } else {
         // Functions first, biggest first; then each data call with its caller when there is
@@ -856,7 +876,7 @@ pub(crate) fn place(r: &Request) -> Result<Placement, String> {
             // handlers, or it holds the program's fixed parts.
             let mut parts: Vec<(u32, String)> = (0..m.globals.len())
                 .filter(|&g| data[g] == 0 && r.data[g] > 0)
-                .map(|g| (r.data[g], format!("`{}`", m.globals[g].name)))
+                .map(|g| (r.data[g], shown(m, g)))
                 .chain(
                     (0..n)
                         .filter(|&f| bank[f] == 0 && r.code[f] > 0)
@@ -870,9 +890,10 @@ pub(crate) fn place(r: &Request) -> Result<Placement, String> {
                 .map(|(s, p)| format!("{p} ({s} bytes)"))
                 .collect();
             return Err(format!(
-                "bank 0 needs {u} bytes, but holds {BANK_SIZE}; the most in it: {}. Read-only \
-                 data goes in bank 0 when code in several banks reads it, or an interrupt \
-                 handler does; handlers and what they call are in bank 0 too",
+                "bank 0 needs {u} bytes, but holds {BANK_SIZE}; the most in it: {}. Code sees \
+                 bank 0 and one other bank at a time, so read-only data lands in bank 0 when \
+                 the bank of the code reading it is full, when code in several banks reads it, \
+                 or when an interrupt handler does; read big tables from separate functions",
                 list.join(", ")
             ));
         }
@@ -1041,7 +1062,7 @@ mod tests {
             floating: &[],
             fixed: 1000,
             stub: 8,
-            spread: false,
+            spread: None,
             max_banks: 512,
         }
     }
@@ -1136,7 +1157,7 @@ mod tests {
         let m = module("u8 a() { return 1; } u8 b() { return a(); } void main() { b(); }");
         let live = vec![true; 3];
         let mut r = request(&m, &live, &[10, 10, 10], &[]);
-        r.spread = true;
+        r.spread = Some(1);
         let p = place(&r).unwrap();
         let mut banks = p.fns.clone();
         banks.sort();

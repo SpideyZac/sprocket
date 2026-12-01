@@ -450,7 +450,7 @@ void main() {
         let module = build::build(&files, &program);
         let opts = Options {
             opt,
-            spread,
+            spread: spread.then_some(1),
             ..Options::default()
         };
         let rom = codegen::compile(&module, &opts).unwrap();

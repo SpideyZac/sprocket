@@ -228,8 +228,9 @@ type Run = ((OptLevel, Emulator), codegen::Rom, Dump);
 struct Setup {
     /// Cartridge RAM to start with, as a battery would have kept it.
     sav: Option<Vec<u8>>,
-    /// Bank the ROM with each function in a bank of its own, on this controller.
-    spread: Option<Mbc>,
+    /// Bank the ROM with each function in a bank of its own, on this controller, from this bank
+    /// up.
+    spread: Option<(Mbc, u16)>,
 }
 
 /// Compiles at each optimization level and runs the ROM in the built-in emulator, and at `-O0`
@@ -255,15 +256,19 @@ fn run_everywhere_with(module: &Module, setup: &Setup) -> Vec<Run> {
                         &Options {
                             test_dump: true,
                             opt,
-                            spread: setup.spread.is_some(),
-                            mbc: setup.spread,
+                            spread: setup.spread.map(|s| s.1),
+                            mbc: setup.spread.map(|s| s.0),
                             ..Options::default()
                         },
                     )
                     .expect("compiles");
-                    if let Some(mbc) = setup.spread {
+                    if let Some((mbc, first)) = setup.spread {
                         assert_eq!(rom.cart.mbc, mbc);
-                        assert!(!rom.usage.banks.is_empty(), "the ROM is banked");
+                        assert!(
+                            rom.usage.banks.len() > usize::from(first),
+                            "banked from {first}"
+                        );
+                        assert_eq!(rom.bytes.len(), rom.cart.banks as usize * 0x4000);
                     }
                     let sav = setup.sav.as_deref();
                     let dump = match emu {
@@ -455,9 +460,15 @@ fn calls_between_banks() {
             return g16 + gp.y + (u16)g8 + (u16)ticks;
         }";
     let module = compile(src);
-    for mbc in [Mbc::Mbc1, Mbc::Mbc3, Mbc::Mbc5] {
+    // From bank 250 up, banks need nine bits: an 8 MiB MBC5 cartridge.
+    for spread in [
+        (Mbc::Mbc1, 1),
+        (Mbc::Mbc3, 1),
+        (Mbc::Mbc5, 1),
+        (Mbc::Mbc5, 250),
+    ] {
         let setup = Setup {
-            spread: Some(mbc),
+            spread: Some(spread),
             ..Setup::default()
         };
         let dump = check_module_with(&module, &setup);
@@ -1733,7 +1744,7 @@ fn random_programs_match_interpreter_banked() {
     for seed in 1..=count {
         let src = Gen::program(seed);
         let setup = Setup {
-            spread: Some(mbcs[seed as usize % 3]),
+            spread: Some((mbcs[seed as usize % 3], 1)),
             ..Setup::default()
         };
         let result = std::panic::catch_unwind(|| check_module_with(&compile(&src), &setup));
