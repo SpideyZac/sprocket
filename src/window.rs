@@ -25,9 +25,11 @@ const KEYS: [(Key, u8); 9] = [
 
 /// What a session in the window does each frame.
 pub trait Hooks {
+    fn machine(&mut self) -> &mut Gameboy;
+
     /// Runs the machine for about a frame.
-    fn advance(&mut self, gb: &mut Gameboy) {
-        gb.run_frame();
+    fn advance(&mut self) {
+        self.machine().run_frame();
     }
 
     /// Text for the title bar, asked for once a second.
@@ -42,22 +44,21 @@ pub trait Hooks {
 }
 
 /// Just runs the program.
-pub struct Plain;
+pub struct Plain(pub Gameboy);
 
-impl Hooks for Plain {}
+impl Hooks for Plain {
+    fn machine(&mut self) -> &mut Gameboy {
+        &mut self.0
+    }
+}
 
-/// Runs `gb` until the window closes or `hooks` is done. Battery-backed cartridge RAM is loaded
+/// Runs `hooks`' machine until the window closes or `hooks` is done. Battery-backed cartridge RAM is loaded
 /// from and saved to `save`.
-pub fn run(
-    title: &str,
-    gb: &mut Gameboy,
-    save: &Path,
-    hooks: &mut dyn Hooks,
-) -> Result<(), String> {
-    let battery = gb.bus.cart.battery();
+pub fn run(title: &str, save: &Path, hooks: &mut dyn Hooks) -> Result<(), String> {
+    let battery = hooks.machine().bus.cart.battery();
     if battery
         && let Ok(data) = std::fs::read(save)
-        && let Err(e) = gb.bus.cart.load_ram(&data)
+        && let Err(e) = hooks.machine().bus.cart.load_ram(&data)
     {
         eprintln!("warning: {}: {e}; starting with empty RAM", save.display());
     }
@@ -76,7 +77,7 @@ pub fn run(
     window.set_target_fps(0);
     let audio = match crate::audio::Audio::open() {
         Ok(a) => {
-            gb.bus.apu.set_sample_rate(a.push(&[]));
+            hooks.machine().bus.apu.set_sample_rate(a.push(&[]));
             Some(a)
         }
         Err(e) => {
@@ -94,8 +95,8 @@ pub fn run(
             .iter()
             .filter(|(k, _)| window.is_key_down(*k))
             .fold(0, |b, (_, v)| b | v);
-        gb.set_buttons(pressed);
-        hooks.advance(gb);
+        hooks.machine().set_buttons(pressed);
+        hooks.advance();
         if second.elapsed() >= Duration::from_secs(1) {
             second = Instant::now();
             if let Some(s) = hooks.status() {
@@ -103,11 +104,11 @@ pub fn run(
             }
         }
         if let Some(a) = &audio {
-            let rate = a.push(&gb.bus.apu.samples);
-            gb.bus.apu.samples.clear();
-            gb.bus.apu.set_sample_rate(rate);
+            let rate = a.push(&hooks.machine().bus.apu.samples);
+            hooks.machine().bus.apu.samples.clear();
+            hooks.machine().bus.apu.set_sample_rate(rate);
         }
-        for (p, &s) in pixels.iter_mut().zip(gb.screen()) {
+        for (p, &s) in pixels.iter_mut().zip(hooks.machine().screen()) {
             *p = inspect::PALETTE[usize::from(s)];
         }
         window
@@ -121,7 +122,7 @@ pub fn run(
         }
         if let Some(ins) = &mut inspector {
             if ins.window.is_open() {
-                ins.update(gb)?;
+                ins.update(hooks.machine())?;
             } else {
                 inspector = None;
             }
@@ -136,7 +137,7 @@ pub fn run(
         }
     }
     if battery {
-        std::fs::write(save, gb.bus.cart.ram())
+        std::fs::write(save, hooks.machine().bus.cart.ram())
             .map_err(|e| format!("cannot write {}: {e}", save.display()))?;
     }
     Ok(())

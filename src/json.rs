@@ -49,7 +49,12 @@ impl Value {
 
     /// An object from its fields.
     pub fn object<'a>(fields: impl IntoIterator<Item = (&'a str, Value)>) -> Value {
-        Value::Object(fields.into_iter().map(|(k, v)| (k.to_string(), v)).collect())
+        Value::Object(
+            fields
+                .into_iter()
+                .map(|(k, v)| (k.to_string(), v))
+                .collect(),
+        )
     }
 }
 
@@ -129,7 +134,6 @@ impl std::fmt::Display for Value {
             }
         }
     }
-
 }
 
 /// Deeper nesting is refused so no input can overflow the stack.
@@ -316,7 +320,10 @@ mod tests {
             ("l", vec![Value::Null, true.into()].into()),
         ]);
         let text = v.to_string();
-        assert_eq!(text, r#"{"s":"a\"b\\c\nd\u0001é","n":-12,"f":1.5,"l":[null,true]}"#);
+        assert_eq!(
+            text,
+            r#"{"s":"a\"b\\c\nd\u0001é","n":-12,"f":1.5,"l":[null,true]}"#
+        );
         assert_eq!(parse(&text).unwrap(), v);
     }
     #[test]

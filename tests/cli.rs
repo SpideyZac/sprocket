@@ -165,3 +165,61 @@ fn profile_headless() {
     assert!(!ok);
     let _ = std::fs::remove_dir_all(path.parent().unwrap());
 }
+
+#[test]
+fn debug_headless() {
+    use std::io::Write;
+    let dir = std::env::temp_dir().join(format!("sprk-debug-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("d.spk");
+    std::fs::write(
+        &path,
+        "u8 g;
+u8 add(u8 a, u8 b) {
+    u8 s = a + b;
+    return s;
+}
+void main() {
+    g = add(g, 1);
+    g = add(g, 2);
+    u8 t[2] = {1, 2};
+    g = t[g];
+}
+",
+    )
+    .unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_sprk"))
+        .args(["debug", path.to_str().unwrap(), "--headless"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"break d.spk:3\nbreak nowhere\nc\nbt\np a + b\nlocals\ndisplay g\nn\nfinish\nc\nprint b * 10 + a\ndelete 1\nc\nbt\nfrobnicate\nq\n")
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    let out = String::from_utf8_lossy(&out.stdout).replace('\\', "/");
+    for expect in [
+        "breakpoint 1 at ",
+        "no code at `nowhere`",
+        "breakpoint 1, ",
+        "d.spk:3 in add\n    3 |     u8 s = a + b;",
+        "#0 add at ",
+        "#1 main at ",
+        "a + b = 1",
+        "u8 a = 0\nu8 b = 1\n",
+        "d.spk:4 in add\n    4 |     return s;\n1: g = 0",
+        "d.spk:7 in main",
+        "b * 10 + a = 21",
+        "deleted breakpoint 1",
+        "trap: an array index was out of bounds at ",
+        "d.spk:10 in main",
+        "unknown command `frobnicate`",
+    ] {
+        assert!(out.contains(expect), "missing {expect:?} in:\n{out}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

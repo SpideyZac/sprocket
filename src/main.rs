@@ -1,4 +1,5 @@
 mod audio;
+mod repl;
 mod window;
 
 use std::path::{Path, PathBuf};
@@ -15,6 +16,7 @@ const USAGE: &str = "usage: sprk check <file.spk>
        sprk size <file.spk> [-O<level>]
        sprk disasm <file.spk> [-O<level>]
        sprk profile <file.spk> [-O<level>] [--frames <n>]
+       sprk debug <file.spk> [-O<level>] [--headless]
        sprk bench [dir] [--check | --save]
        sprk fmt [--check] <file.spk | dir>...
 levels: -O0 (default), -O1, -O2, -Os, -Oz, -Ocycles
@@ -32,6 +34,7 @@ fn main() -> ExitCode {
         [cmd, path, rest @ ..] if cmd == "size" => size(path, rest),
         [cmd, path, rest @ ..] if cmd == "disasm" => disasm(path, rest),
         [cmd, path, rest @ ..] if cmd == "profile" => profile(path, rest),
+        [cmd, path, rest @ ..] if cmd == "debug" => debug(path, rest),
         [cmd, rest @ ..] if cmd == "bench" => bench(rest),
         [cmd, rest @ ..] if cmd == "fmt" => fmt(rest),
         _ => usage(),
@@ -266,7 +269,7 @@ fn run(path: &str, rest: &[String]) -> ExitCode {
     };
     let name = p.file_name().map_or(path.into(), |n| n.to_string_lossy());
     eprintln!("{}", window::CONTROLS);
-    let mut gb = match sprk::emu::Gameboy::new(rom) {
+    let gb = match sprk::emu::Gameboy::new(rom) {
         Ok(gb) => gb,
         Err(err) => {
             eprintln!("error: {err}");
@@ -274,12 +277,7 @@ fn run(path: &str, rest: &[String]) -> ExitCode {
         }
     };
     let title = format!("sprk: {name}");
-    match window::run(
-        &title,
-        &mut gb,
-        &p.with_extension("sav"),
-        &mut window::Plain,
-    ) {
+    match window::run(&title, &p.with_extension("sav"), &mut window::Plain(gb)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             eprintln!("error: {err}");
@@ -419,13 +417,18 @@ fn disasm(path: &str, rest: &[String]) -> ExitCode {
 
 /// Profiles in the window, showing how busy the CPU is in the title.
 struct Profiling<'a> {
+    gb: sprk::emu::Gameboy,
     profile: sprk::profile::Profile,
     info: &'a sprk::debug::Info,
 }
 
 impl window::Hooks for Profiling<'_> {
-    fn advance(&mut self, gb: &mut sprk::emu::Gameboy) {
-        self.profile.frame(gb, self.info);
+    fn machine(&mut self) -> &mut sprk::emu::Gameboy {
+        &mut self.gb
+    }
+
+    fn advance(&mut self) {
+        self.profile.frame(&mut self.gb, self.info);
     }
 
     fn status(&mut self) -> Option<String> {
@@ -459,7 +462,7 @@ fn profile(path: &str, rest: &[String]) -> ExitCode {
         return ExitCode::FAILURE;
     };
     let info = sprk::debug::Info::new(&built.files, &built.program, &built.module, &built.rom);
-    let mut gb = match sprk::emu::Gameboy::new(built.rom.bytes.clone()) {
+    let gb = match sprk::emu::Gameboy::new(built.rom.bytes.clone()) {
         Ok(gb) => gb,
         Err(err) => {
             eprintln!("error: {err}");
@@ -467,13 +470,14 @@ fn profile(path: &str, rest: &[String]) -> ExitCode {
         }
     };
     let mut hooks = Profiling {
+        gb,
         profile: sprk::profile::Profile::default(),
         info: &info,
     };
     match frames {
         Some(n) => {
             for _ in 0..n {
-                hooks.profile.frame(&mut gb, &info);
+                hooks.profile.frame(&mut hooks.gb, &info);
             }
         }
         None => {
@@ -481,7 +485,7 @@ fn profile(path: &str, rest: &[String]) -> ExitCode {
             let p = Path::new(path);
             let name = p.file_name().map_or(path.into(), |n| n.to_string_lossy());
             let title = format!("sprk profile: {name}");
-            if let Err(err) = window::run(&title, &mut gb, &p.with_extension("sav"), &mut hooks) {
+            if let Err(err) = window::run(&title, &p.with_extension("sav"), &mut hooks) {
                 eprintln!("error: {err}");
                 return ExitCode::FAILURE;
             }
@@ -489,4 +493,48 @@ fn profile(path: &str, rest: &[String]) -> ExitCode {
     }
     print!("{}", hooks.profile.report(&info));
     ExitCode::SUCCESS
+}
+
+/// Debugs a program at a prompt, with the game in a window or `--headless`.
+fn debug(path: &str, rest: &[String]) -> ExitCode {
+    let mut opts = Options::default();
+    let mut limits = Limits::default();
+    let mut headless = false;
+    for arg in rest {
+        match arg.as_str() {
+            "--headless" => headless = true,
+            a if opt_flag(a, &mut opts, &mut limits) => {}
+            _ => return usage(),
+        }
+    }
+    let Some(built) = compile(path, &opts, &limits) else {
+        return ExitCode::FAILURE;
+    };
+    let info = sprk::debug::Info::new(&built.files, &built.program, &built.module, &built.rom);
+    let gb = match sprk::emu::Gameboy::new(built.rom.bytes) {
+        Ok(gb) => gb,
+        Err(err) => {
+            eprintln!("error: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let repl = repl::Repl::new(sprk::debugger::Debugger::new(gb, info));
+    if headless {
+        repl::headless(repl);
+        return ExitCode::SUCCESS;
+    }
+    eprintln!("{}", window::CONTROLS);
+    let p = Path::new(path);
+    let name = p.file_name().map_or(path.into(), |n| n.to_string_lossy());
+    match repl::windowed(
+        repl,
+        &format!("sprk debug: {name}"),
+        &p.with_extension("sav"),
+    ) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("error: {err}");
+            ExitCode::FAILURE
+        }
+    }
 }

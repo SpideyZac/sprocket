@@ -6,6 +6,7 @@ pub mod build;
 pub mod codegen;
 pub mod cost;
 pub mod debug;
+pub mod debugger;
 pub mod diag;
 pub mod emu;
 pub mod escape;

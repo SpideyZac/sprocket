@@ -253,7 +253,6 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
     fn run(mut self, decl: &ast::FnDecl) -> Function {
         let info = &self.program.fns[self.id];
         debug_assert_eq!(info.name, decl.name.name);
-        self.pos(decl.name.span.start);
         let mut params = Vec::new();
         for ty in &info.params {
             let i = self.next_local;
