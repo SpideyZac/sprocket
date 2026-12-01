@@ -30,6 +30,34 @@ pub struct Program {
     /// Per file, indexed by `ExprId`. `None` for expressions sema never evaluated, such as the
     /// enum name in `Dir.Up`.
     pub exprs: Vec<Vec<Option<ExprInfo>>>,
+    /// Every name in the source and what it names, for editors.
+    pub index: Index,
+}
+
+/// A named thing in the program. Ids index [`Program`]'s vectors; a local is its function's
+/// and its index there, a member its type's and its index there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Sym {
+    Struct(usize),
+    Enum(usize),
+    Bits(usize),
+    Global(usize),
+    Fn(usize),
+    Local(usize, usize),
+    Field(usize, usize),
+    Variant(usize, usize),
+    BitField(usize, usize),
+    /// A source file, named by an `import`.
+    File(usize),
+}
+
+#[derive(Debug, Default)]
+pub struct Index {
+    /// Each name in the source, declarations included: its file, its span, and what it names,
+    /// in file and source order.
+    pub refs: Vec<(usize, Span, Sym)>,
+    /// Where each symbol is declared.
+    pub defs: HashMap<Sym, (usize, Span)>,
 }
 
 #[derive(Debug)]
@@ -393,6 +421,16 @@ enum Def {
     Fn(usize),
 }
 
+fn def_sym(d: Def) -> Sym {
+    match d {
+        Def::Struct(i) => Sym::Struct(i),
+        Def::Enum(i) => Sym::Enum(i),
+        Def::Bits(i) => Sym::Bits(i),
+        Def::Global(i) => Sym::Global(i),
+        Def::Fn(i) => Sym::Fn(i),
+    }
+}
+
 /// What a top-level name means inside one file.
 #[derive(Clone, Copy)]
 enum Name {
@@ -489,6 +527,7 @@ struct Checker<'a> {
     /// Converted assets by file and call position, so each converts once.
     assets: HashMap<(usize, usize), Val>,
     diags: Vec<FileDiagnostic>,
+    index: Index,
 }
 
 impl<'a> Checker<'a> {
@@ -530,6 +569,7 @@ impl<'a> Checker<'a> {
             fast_globals: Vec::new(),
             assets: HashMap::new(),
             diags: Vec::new(),
+            index: Index::default(),
         };
         for (file, source) in files.iter().enumerate() {
             cx.file = file;
@@ -543,10 +583,17 @@ impl<'a> Checker<'a> {
 
     fn declare_items(&mut self, module: &'a Module) {
         let cx = self;
+        let mut imports = cx.files[cx.file].imports.iter();
         for item in &module.items {
             cx.attrs(item);
             let (name, def) = match &item.kind {
-                ItemKind::Import(_) => continue,
+                ItemKind::Import(_) => {
+                    if let Some(&Some(to)) = imports.next() {
+                        cx.index.defs.entry(Sym::File(to)).or_insert((to, 0..0));
+                        cx.note(item.span.clone(), Sym::File(to));
+                    }
+                    continue;
+                }
                 ItemKind::Struct(s) => {
                     cx.struct_decls.push(s);
                     cx.structs.push(Slot::Todo);
@@ -576,6 +623,27 @@ impl<'a> Checker<'a> {
             cx.defs.insert(def, (cx.file, item.public));
             if name.name.is_empty() {
                 continue;
+            }
+            cx.declared(name.span.clone(), def_sym(def));
+            match (&item.kind, def) {
+                (ItemKind::Struct(s), Def::Struct(id)) => {
+                    for (i, f) in s.fields.iter().enumerate() {
+                        cx.declared(f.name.span.clone(), Sym::Field(id, i));
+                    }
+                }
+                (ItemKind::Enum(e), Def::Enum(id)) => {
+                    for (i, v) in e.variants.iter().enumerate() {
+                        cx.declared(v.name.span.clone(), Sym::Variant(id, i));
+                    }
+                }
+                (ItemKind::Bits(b), Def::Bits(id)) => {
+                    for (i, f) in b.fields.iter().enumerate() {
+                        if f.name.name != "_" {
+                            cx.declared(f.name.span.clone(), Sym::BitField(id, i));
+                        }
+                    }
+                }
+                _ => {}
             }
             let names = &mut cx.names[cx.file];
             if is_builtin_type(&name.name) {
@@ -983,6 +1051,14 @@ impl<'a> Checker<'a> {
             globals,
             fns,
             exprs: std::mem::take(&mut self.exprs),
+            index: {
+                let mut index = std::mem::take(&mut self.index);
+                index
+                    .refs
+                    .sort_by(|a, b| (a.0, a.1.start, a.1.end).cmp(&(b.0, b.1.start, b.1.end)));
+                index.refs.dedup();
+                index
+            },
         }
     }
 
@@ -1005,6 +1081,20 @@ impl<'a> Checker<'a> {
     }
 
     /// The item `name` refers to in the current file, if it is unambiguous.
+    /// Records that `span` in the current file names `sym`.
+    fn note(&mut self, span: Span, sym: Sym) {
+        self.index.refs.push((self.file, span, sym));
+    }
+
+    /// Records where `sym` is declared.
+    fn declared(&mut self, span: Span, sym: Sym) {
+        self.index
+            .defs
+            .entry(sym)
+            .or_insert((self.file, span.clone()));
+        self.note(span, sym);
+    }
+
     fn peek_item(&self, name: &str) -> Option<Def> {
         match self.names[self.file].get(name)? {
             Name::Own(def) | Name::Imported(def) => Some(*def),
@@ -1019,7 +1109,11 @@ impl<'a> Checker<'a> {
             self.error(msg, span.clone());
             return Err(());
         }
-        Ok(self.peek_item(name))
+        let def = self.peek_item(name);
+        if let Some(d) = def {
+            self.note(span.clone(), def_sym(d));
+        }
+        Ok(def)
     }
 
     /// Reports that `name` does not exist, pointing out a non-`public` item in an imported file.
@@ -1763,6 +1857,7 @@ impl<'a> Checker<'a> {
             self.error(msg, name.span.clone());
             return;
         }
+        let sym = Sym::Local(self.current_fn, self.locals.len());
         scope.insert(name.name.clone(), self.locals.len());
         self.locals.push(Local {
             name: name.name.clone(),
@@ -1771,6 +1866,7 @@ impl<'a> Checker<'a> {
             value,
             zeroed: false,
         });
+        self.declared(name.span.clone(), sym);
         let i = self.locals.len() - 1;
         self.flow.assigned.resize(i, false);
         self.flow.assigned.push(assigned);
@@ -2255,8 +2351,9 @@ impl<'a> Checker<'a> {
             } else {
                 Place::Mut
             };
-            let mut v = Val::at(local.ty.clone(), local.value.clone(), place, span);
+            let mut v = Val::at(local.ty.clone(), local.value.clone(), place, span.clone());
             v.res = Some(Res::Local(i));
+            self.note(span, Sym::Local(self.current_fn, i));
             return v;
         }
         let Ok(def) = self.lookup_item(name, &span) else {
@@ -2959,6 +3056,7 @@ impl<'a> Checker<'a> {
             self.error(msg, field.span.clone());
             return Val::error(span);
         };
+        self.note(field.span.clone(), Sym::BitField(id, i));
         let f = &info.fields[i];
         let reads = use_ != Use::Write;
         let writes = use_ != Use::Read;
@@ -2996,12 +3094,17 @@ impl<'a> Checker<'a> {
             && self.lookup_local(name).is_none()
             && let Some(Def::Enum(id)) = self.peek_item(name)
         {
+            self.note(base.span.clone(), Sym::Enum(id));
             let decl = self.enum_decls[id];
             let values = match self.enum_partial.get(&id) {
                 Some(partial) => partial.clone(),
                 None => self.enum_values(id),
             };
-            return match decl.variants.iter().position(|v| v.name.name == field.name) {
+            let found = decl.variants.iter().position(|v| v.name.name == field.name);
+            if let Some(i) = found {
+                self.note(field.span.clone(), Sym::Variant(id, i));
+            }
+            return match found {
                 Some(i) if i < values.len() => {
                     Val::temp(Ty::Enum(id), Some(Const::Int(values[i])), span)
                 }
@@ -3078,6 +3181,7 @@ impl<'a> Checker<'a> {
             self.error(msg, field.span.clone());
             return Val::error(span);
         };
+        self.note(field.span.clone(), Sym::Field(id, i));
         let value = match &b.value {
             Some(Const::List(items)) => items.get(i).cloned(),
             _ => None,
@@ -3222,6 +3326,7 @@ impl Checker<'_> {
                 value = None;
                 continue;
             };
+            self.note(name.span.clone(), Sym::BitField(id, i));
             let f = &info.fields[i];
             if seen.contains(&i) {
                 let msg = format!("field `{}` is given twice", f.name);
@@ -3446,6 +3551,57 @@ mod tests {
     }
 
     /// Checks a program of in-memory files; the first is the root. Returns `(file, message)`.
+    #[test]
+    fn index_records_names_and_declarations() {
+        let lib = "public struct P { u8 x; u8 y; }\npublic u8 twice(u8 v) { return v * 2; }";
+        let main = "import \"lib.spk\";
+enum Dir { Up, Down }
+bits B: u8 { bool on; u8 _ : 7; }
+B flags;
+P p = {1, 2};
+void main() {
+    u8 x = twice(p.x);
+    Dir d = Dir.Down;
+    flags = { .on = true };
+    flags.on = x == 2;
+    p.y = x;
+}";
+        let (files, diags) = load_mem(&[("main.spk", main), ("lib.spk", lib)]);
+        assert!(diags.is_empty(), "{diags:?}");
+        let (program, diags) = check(&files);
+        assert!(diags.is_empty(), "{diags:?}");
+        let index = &program.index;
+        let named = |file: usize, sym: Sym| -> Vec<String> {
+            index
+                .refs
+                .iter()
+                .filter(|r| r.0 == file && r.2 == sym)
+                .map(|r| files[file].src[r.1.clone()].to_string())
+                .collect()
+        };
+        let lib_file = files
+            .iter()
+            .position(|f| f.path.ends_with("lib.spk"))
+            .unwrap();
+        let p = program.structs.iter().position(|s| s.name == "P").unwrap();
+        assert_eq!(named(0, Sym::Field(p, 0)), ["x"]);
+        assert_eq!(named(0, Sym::Field(p, 1)), ["y"]);
+        assert_eq!(named(lib_file, Sym::Field(p, 0)), ["x"]);
+        assert_eq!(named(0, Sym::Struct(p)), ["P"]);
+        let twice = program.fns.iter().position(|f| f.name == "twice").unwrap();
+        assert_eq!(named(0, Sym::Fn(twice)), ["twice"]);
+        assert_eq!(index.defs[&Sym::Fn(twice)].0, lib_file);
+        let main_fn = program.fns.iter().position(|f| f.name == "main").unwrap();
+        assert_eq!(named(0, Sym::Local(main_fn, 0)), ["x", "x", "x"]);
+        assert_eq!(named(0, Sym::Variant(0, 1)), ["Down", "Down"]);
+        assert_eq!(named(0, Sym::Enum(0)), ["Dir", "Dir", "Dir"]);
+        assert_eq!(named(0, Sym::BitField(0, 0)), ["on", "on", "on"]);
+        assert_eq!(named(0, Sym::File(lib_file)), ["import \"lib.spk\";"]);
+        for (_, _, sym) in &index.refs {
+            assert!(index.defs.contains_key(sym), "{sym:?} has no declaration");
+        }
+    }
+
     fn errors_in(files: &[(&str, &str)]) -> Vec<(String, String)> {
         let (loaded, diags) = load_mem(files);
         assert!(diags.is_empty(), "load errors: {diags:#?}");
