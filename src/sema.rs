@@ -511,6 +511,8 @@ struct Checker<'a> {
     exprs: Vec<Vec<Option<ExprInfo>>>,
     fn_locals: Vec<Vec<LocalInfo>>,
     current_fn: usize,
+    /// Checking a function's body, so `current_fn` is the function whose calls these are.
+    in_body: bool,
     /// Per function: each call it makes, with the call's span.
     calls: Vec<Vec<(usize, Span)>>,
     /// Per function: each built-in function it calls, with the call's span.
@@ -560,6 +562,7 @@ impl<'a> Checker<'a> {
                 .collect(),
             fn_locals: Vec::new(),
             current_fn: 0,
+            in_body: false,
             calls: Vec::new(),
             builtin_calls: Vec::new(),
             handles: Vec::new(),
@@ -1885,12 +1888,14 @@ impl<'a> Checker<'a> {
         self.locals.clear();
         self.scopes = vec![HashMap::new()];
         self.flow = Flow::start();
+        self.in_body = true;
         for (param, ty) in decl.params.iter().zip(sig.params) {
             self.declare(&param.name, ty, false, None, true);
         }
         for stmt in &decl.body.stmts {
             self.stmt(stmt);
         }
+        self.in_body = false;
         if self.flow.live && !matches!(self.ret, Ty::Void | Ty::Error) {
             let msg = format!(
                 "`{}` can reach its end without returning a value",
@@ -2767,7 +2772,9 @@ impl<'a> Checker<'a> {
         }
         let mut v = Val::temp(sig.ret, None, span);
         v.res = Some(Res::Fn(id));
-        self.calls[self.current_fn].push((id, v.span.clone()));
+        if self.in_body {
+            self.calls[self.current_fn].push((id, v.span.clone()));
+        }
         v
     }
 
@@ -2937,7 +2944,9 @@ impl<'a> Checker<'a> {
                 self.check_expr(arg, None);
             }
         }
-        self.builtin_calls[self.current_fn].push((b, span.clone()));
+        if self.in_body {
+            self.builtin_calls[self.current_fn].push((b, span.clone()));
+        }
         let mut v = Val::temp(Ty::Void, None, span);
         v.res = Some(Res::Builtin(b));
         v
@@ -3549,6 +3558,26 @@ mod tests {
     }
 
     /// Checks a program of in-memory files; the first is the root. Returns `(file, message)`.
+    #[test]
+    fn calls_outside_functions_are_errors() {
+        fails(
+            "u8 f() { return 1; } u8 g = f(); void main() {}",
+            "global initializers must be constant",
+        );
+        fails(
+            "u8 g = f(); u8 f() { return 1; } void main() {}",
+            "global initializers must be constant",
+        );
+        fails(
+            "u8 g[halt()]; void main() {}",
+            "expected an integer, found `void`",
+        );
+        fails(
+            "enum E { A = f() } u8 f() { return 1; } void main() {}",
+            "expected a constant expression",
+        );
+    }
+
     #[test]
     fn index_records_names_and_declarations() {
         let lib = "public struct P { u8 x; u8 y; }\npublic u8 twice(u8 v) { return v * 2; }";
