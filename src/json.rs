@@ -1,5 +1,5 @@
-//! A small JSON parser for asset files such as Aseprite's sprite sheet data. Objects keep their
-//! keys in file order.
+//! A small JSON reader and writer, for asset files such as Aseprite's sprite sheet data and for
+//! the debug adapter and language server protocols. Objects keep their keys in file order.
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Value {
@@ -32,6 +32,104 @@ impl Value {
             _ => None,
         }
     }
+
+    pub fn as_bool(&self) -> Option<bool> {
+        match self {
+            Value::Bool(b) => Some(*b),
+            _ => None,
+        }
+    }
+
+    pub fn as_array(&self) -> Option<&[Value]> {
+        match self {
+            Value::Array(a) => Some(a),
+            _ => None,
+        }
+    }
+
+    /// An object from its fields.
+    pub fn object<'a>(fields: impl IntoIterator<Item = (&'a str, Value)>) -> Value {
+        Value::Object(fields.into_iter().map(|(k, v)| (k.to_string(), v)).collect())
+    }
+}
+
+impl From<&str> for Value {
+    fn from(s: &str) -> Value {
+        Value::String(s.to_string())
+    }
+}
+
+impl From<String> for Value {
+    fn from(s: String) -> Value {
+        Value::String(s)
+    }
+}
+
+impl From<bool> for Value {
+    fn from(b: bool) -> Value {
+        Value::Bool(b)
+    }
+}
+
+impl From<i64> for Value {
+    fn from(n: i64) -> Value {
+        Value::Number(n as f64)
+    }
+}
+
+impl From<Vec<Value>> for Value {
+    fn from(a: Vec<Value>) -> Value {
+        Value::Array(a)
+    }
+}
+
+/// Compact JSON.
+impl std::fmt::Display for Value {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        match self {
+            Value::Null => f.write_str("null"),
+            Value::Bool(b) => write!(f, "{b}"),
+            Value::Number(n) if n.fract() == 0.0 && n.abs() < 1e15 => write!(f, "{}", *n as i64),
+            Value::Number(n) if n.is_finite() => write!(f, "{n}"),
+            Value::Number(_) => f.write_str("null"),
+            Value::String(s) => {
+                f.write_str("\"")?;
+                for c in s.chars() {
+                    match c {
+                        '"' => f.write_str("\\\"")?,
+                        '\\' => f.write_str("\\\\")?,
+                        '\n' => f.write_str("\\n")?,
+                        '\r' => f.write_str("\\r")?,
+                        '\t' => f.write_str("\\t")?,
+                        c if (c as u32) < 0x20 => write!(f, "\\u{:04x}", c as u32)?,
+                        c => write!(f, "{c}")?,
+                    }
+                }
+                f.write_str("\"")
+            }
+            Value::Array(items) => {
+                f.write_str("[")?;
+                for (i, v) in items.iter().enumerate() {
+                    if i > 0 {
+                        f.write_str(",")?;
+                    }
+                    write!(f, "{v}")?;
+                }
+                f.write_str("]")
+            }
+            Value::Object(fields) => {
+                f.write_str("{")?;
+                for (i, (k, v)) in fields.iter().enumerate() {
+                    if i > 0 {
+                        f.write_str(",")?;
+                    }
+                    write!(f, "{}:{v}", Value::String(k.clone()))?;
+                }
+                f.write_str("}")
+            }
+        }
+    }
+
 }
 
 /// Deeper nesting is refused so no input can overflow the stack.
@@ -209,6 +307,18 @@ impl Parser<'_> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn writes_what_it_reads() {
+        let v = Value::object([
+            ("s", "a\"b\\c\nd\u{1}é".into()),
+            ("n", Value::from(-12i64)),
+            ("f", Value::Number(1.5)),
+            ("l", vec![Value::Null, true.into()].into()),
+        ]);
+        let text = v.to_string();
+        assert_eq!(text, r#"{"s":"a\"b\\c\nd\u0001é","n":-12,"f":1.5,"l":[null,true]}"#);
+        assert_eq!(parse(&text).unwrap(), v);
+    }
     #[test]
     fn parses() {
         let v = parse(r#" {"a": [1, -2.5e1, true, false, null], "b": {"c": "x\"y\u00e9\n"}} "#)
