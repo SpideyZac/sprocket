@@ -1,0 +1,126 @@
+{
+  "name": "sprocket",
+  "displayName": "Sprocket",
+  "description": "Sprocket for the Game Boy: errors, navigation, costs, formatting, and debugging, through sprk.",
+  "version": "0.1.0",
+  "publisher": "sprocket",
+  "license": "Apache-2.0",
+  "engines": {
+    "vscode": "^1.91.0"
+  },
+  "categories": [
+    "Programming Languages",
+    "Debuggers",
+    "Formatters"
+  ],
+  "main": "./extension.js",
+  "activationEvents": [
+    "onDebug"
+  ],
+  "contributes": {
+    "languages": [
+      {
+        "id": "sprocket",
+        "aliases": [
+          "Sprocket"
+        ],
+        "extensions": [
+          ".spk"
+        ],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "sprocket",
+        "scopeName": "source.sprocket",
+        "path": "./syntaxes/sprocket.tmLanguage.json"
+      }
+    ],
+    "breakpoints": [
+      {
+        "language": "sprocket"
+      }
+    ],
+    "debuggers": [
+      {
+        "type": "sprk",
+        "label": "Sprocket",
+        "languages": [
+          "sprocket"
+        ],
+        "configurationAttributes": {
+          "launch": {
+            "required": [
+              "program"
+            ],
+            "properties": {
+              "program": {
+                "type": "string",
+                "description": "The .spk file to debug.",
+                "default": "${file}"
+              },
+              "optimization": {
+                "type": "string",
+                "enum": [
+                  "-O0",
+                  "-O1",
+                  "-O2",
+                  "-Os",
+                  "-Oz",
+                  "-Ocycles"
+                ],
+                "description": "The optimization level to build at. Variables show only at -O0.",
+                "default": "-O0"
+              },
+              "stopOnEntry": {
+                "type": "boolean",
+                "description": "Stop before the program starts.",
+                "default": false
+              },
+              "noWindow": {
+                "type": "boolean",
+                "description": "Run without the emulator window.",
+                "default": false
+              }
+            }
+          }
+        },
+        "initialConfigurations": [
+          {
+            "type": "sprk",
+            "request": "launch",
+            "name": "Debug the Sprocket program",
+            "program": "${file}"
+          }
+        ]
+      }
+    ],
+    "configuration": {
+      "title": "Sprocket",
+      "properties": {
+        "sprocket.path": {
+          "type": "string",
+          "default": "sprk",
+          "description": "The sprk command, if it is not on the PATH."
+        },
+        "sprocket.optimization": {
+          "type": "string",
+          "enum": [
+            "-O0",
+            "-O1",
+            "-O2",
+            "-Os",
+            "-Oz",
+            "-Ocycles"
+          ],
+          "default": "-O0",
+          "description": "The optimization level that costs, hints, and budget checks in the editor assume."
+        }
+      }
+    }
+  },
+  "dependencies": {
+    "vscode-languageclient": "12.0.0"
+  }
+}

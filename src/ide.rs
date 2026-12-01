@@ -45,38 +45,6 @@ pub struct Completion {
     pub detail: String,
 }
 
-const KEYWORDS: [&str; 30] = [
-    "import",
-    "public",
-    "const",
-    "struct",
-    "enum",
-    "bits",
-    "void",
-    "if",
-    "else",
-    "while",
-    "for",
-    "do",
-    "switch",
-    "case",
-    "default",
-    "break",
-    "continue",
-    "return",
-    "true",
-    "false",
-    "at",
-    "io",
-    "readonly",
-    "writeonly",
-    "interrupt",
-    "inline",
-    "noinline",
-    "hot",
-    "cold",
-    "fast_ram",
-];
 const TYPES: [&str; 7] = ["u8", "i8", "u16", "i16", "bool", "fix8_8", "fix9_7"];
 const BUILTINS: [&str; 9] = [
     "halt",
@@ -502,8 +470,10 @@ impl Analysis {
         for b in BUILTINS {
             add(&mut out, b, Kind::Function, "built-in".into());
         }
-        for k in KEYWORDS {
-            add(&mut out, k, Kind::Keyword, String::new());
+        for (k, kind) in lexer::KEYWORDS {
+            if !matches!(kind, TokenKind::KwUnion | TokenKind::KwAsm) {
+                add(&mut out, k, Kind::Keyword, String::new());
+            }
         }
         out
     }

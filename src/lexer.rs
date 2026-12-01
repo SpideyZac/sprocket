@@ -380,44 +380,45 @@ impl Lexer<'_> {
     }
 }
 
+/// Every keyword and its token. `union` and `asm` are reserved for later.
+pub const KEYWORDS: [(&str, TokenKind); 33] = [
+    ("import", TokenKind::KwImport),
+    ("public", TokenKind::KwPublic),
+    ("const", TokenKind::KwConst),
+    ("struct", TokenKind::KwStruct),
+    ("enum", TokenKind::KwEnum),
+    ("union", TokenKind::KwUnion),
+    ("void", TokenKind::KwVoid),
+    ("if", TokenKind::KwIf),
+    ("else", TokenKind::KwElse),
+    ("while", TokenKind::KwWhile),
+    ("for", TokenKind::KwFor),
+    ("do", TokenKind::KwDo),
+    ("switch", TokenKind::KwSwitch),
+    ("case", TokenKind::KwCase),
+    ("default", TokenKind::KwDefault),
+    ("break", TokenKind::KwBreak),
+    ("continue", TokenKind::KwContinue),
+    ("return", TokenKind::KwReturn),
+    ("true", TokenKind::KwTrue),
+    ("false", TokenKind::KwFalse),
+    ("asm", TokenKind::KwAsm),
+    ("at", TokenKind::KwAt),
+    ("io", TokenKind::KwIo),
+    ("bits", TokenKind::KwBits),
+    ("readonly", TokenKind::KwReadonly),
+    ("writeonly", TokenKind::KwWriteonly),
+    ("interrupt", TokenKind::KwInterrupt),
+    ("inline", TokenKind::KwInline),
+    ("noinline", TokenKind::KwNoinline),
+    ("hot", TokenKind::KwHot),
+    ("cold", TokenKind::KwCold),
+    ("optimize", TokenKind::KwOptimize),
+    ("fast_ram", TokenKind::KwFastRam),
+];
+
 fn keyword(text: &str) -> Option<TokenKind> {
-    use TokenKind::*;
-    Some(match text {
-        "import" => KwImport,
-        "public" => KwPublic,
-        "const" => KwConst,
-        "struct" => KwStruct,
-        "enum" => KwEnum,
-        "union" => KwUnion,
-        "void" => KwVoid,
-        "if" => KwIf,
-        "else" => KwElse,
-        "while" => KwWhile,
-        "for" => KwFor,
-        "do" => KwDo,
-        "switch" => KwSwitch,
-        "case" => KwCase,
-        "default" => KwDefault,
-        "break" => KwBreak,
-        "continue" => KwContinue,
-        "return" => KwReturn,
-        "true" => KwTrue,
-        "false" => KwFalse,
-        "asm" => KwAsm,
-        "at" => KwAt,
-        "io" => KwIo,
-        "bits" => KwBits,
-        "readonly" => KwReadonly,
-        "writeonly" => KwWriteonly,
-        "interrupt" => KwInterrupt,
-        "inline" => KwInline,
-        "noinline" => KwNoinline,
-        "hot" => KwHot,
-        "cold" => KwCold,
-        "optimize" => KwOptimize,
-        "fast_ram" => KwFastRam,
-        _ => return None,
-    })
+    KEYWORDS.iter().find(|k| k.0 == text).map(|k| k.1)
 }
 
 #[cfg(test)]
