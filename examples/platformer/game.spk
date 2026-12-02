@@ -47,6 +47,8 @@ bool won;
 bool playing;
 
 u8 frames;
+// Frames of play, for animation: unlike `frames`, it does not depend on how long loading took.
+u8 ticks;
 u8 scroll;
 // The handler copies a few characters of `hud` to the window each frame, and one changed level
 // tile, because vblank leaves time for little else.
@@ -171,6 +173,7 @@ void touch() {
 }
 
 void step() {
+    ticks++;
     vx = 0;
     if ((pad_held & LEFT) != 0) {
         vx = -WALK;
@@ -209,7 +212,7 @@ void draw() {
     u8 tile = STAND;
     if (!grounded) {
         tile = JUMP;
-    } else if (vx != 0 && (frames & 8) != 0) {
+    } else if (vx != 0 && (ticks & 8) != 0) {
         tile = RUN;
     }
     sprite_put(0, px - view, y >> 4, tile, left ? FLIP_X : 0);

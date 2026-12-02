@@ -58,6 +58,8 @@ i16 slime_x = SLIME_LEFT;
 bool slime_right = true;
 
 u8 frames;
+// Frames of play, for animation: unlike `frames`, it does not depend on how long loading took.
+u8 ticks;
 u8 scroll_x;
 u8 scroll_y;
 
@@ -151,6 +153,7 @@ bool touching(i16 x, i16 y) {
 }
 
 void step() {
+    ticks++;
     i16 dx = 0;
     i16 dy = 0;
     if ((pad_held & LEFT) != 0) {
@@ -177,7 +180,7 @@ void step() {
         }
     }
     // The slime moves every other frame.
-    if ((frames & 1) == 0) {
+    if ((ticks & 1) == 0) {
         if (slime_right) {
             slime_x++;
             slime_right = slime_x < SLIME_RIGHT;
@@ -228,7 +231,7 @@ void draw() {
         tile = HERO_SIDE;
         flags = facing == Facing.Left ? FLIP_X : 0;
     }
-    if (walking && (frames & 8) != 0) {
+    if (walking && (ticks & 8) != 0) {
         tile++;
     }
     place(0, hx, hy, view_x, view_y, tile, flags);
@@ -238,7 +241,7 @@ void draw() {
         place(1, KEY_X, KEY_Y, view_x, view_y, KEY, 0);
     }
     place(2, CHEST_X, CHEST_Y, view_x, view_y, CHEST, 0);
-    u8 slime = (frames & 16) != 0 ? SLIME + 1 : SLIME;
+    u8 slime = (ticks & 16) != 0 ? SLIME + 1 : SLIME;
     place(3, slime_x, SLIME_Y, view_x, view_y, slime, 0);
 }
 
