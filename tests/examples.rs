@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 
 use sprk::codegen::{self, OptLevel, Options};
 use sprk::emu::{Gameboy, HEIGHT, WIDTH, button};
+use sprk::testing::{self, Shot};
 use sprk::{build, fmt, load, sema};
 
 fn examples() -> PathBuf {
@@ -40,6 +41,58 @@ fn play(name: &str, mut play: impl FnMut(&mut Gameboy, OptLevel)) {
             std::fs::write(Path::new(&dir).join(file), png(gb.screen())).unwrap();
         }
     }
+}
+
+/// Runs a game in `examples/<dir>` at every optimization level: its `test` functions must pass and
+/// its screenshot scripts must match the approved pictures, so every level plays frame for frame
+/// the same.
+fn game(dir: &str) {
+    let root = examples().join(dir).join("game.spk");
+    let (files, diags) = load::load(&root, |p| std::fs::read(p)).unwrap();
+    assert!(diags.is_empty(), "{dir}: {diags:#?}");
+    let (program, diags) = sema::check(&files);
+    let msgs: Vec<_> = diags.iter().map(|(_, d)| &d.message).collect();
+    assert!(msgs.is_empty(), "{dir}: {msgs:#?}");
+    let module = build::build(&files, &program);
+    let tests = testing::tests(&program);
+    let scripts = testing::scripts(&root);
+    assert!(
+        !tests.is_empty() && !scripts.is_empty(),
+        "{dir} needs tests and shots"
+    );
+    for opt in OptLevel::ALL {
+        let opts = Options {
+            opt,
+            ..Options::default()
+        };
+        for &f in &tests {
+            let failed = testing::run_test(&files, &program, &module, f, &opts).unwrap();
+            assert_eq!(failed, None, "{dir} {opt:?}: test {}", program.fns[f].name);
+        }
+        let rom = codegen::compile(&module, &opts).unwrap();
+        for script in &scripts {
+            let steps = testing::parse(&std::fs::read_to_string(script).unwrap()).unwrap();
+            let shots = testing::run_script(&rom, &steps, &testing::shots_dir(&root), false);
+            for (name, shot) in shots.unwrap() {
+                assert_eq!(shot, Shot::Matched, "{dir} {opt:?}: shot {name}");
+            }
+        }
+    }
+}
+
+#[test]
+fn platformer() {
+    game("platformer");
+}
+
+#[test]
+fn puzzle() {
+    game("puzzle");
+}
+
+#[test]
+fn adventure() {
+    game("adventure");
 }
 
 fn frames(gb: &mut Gameboy, n: u32) {
@@ -85,11 +138,20 @@ fn every_example_is_tested() {
     let mut names: Vec<String> = std::fs::read_dir(examples())
         .unwrap()
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-        .filter(|n| n.ends_with(".spk"))
         .collect();
     names.sort();
     let src = include_str!("examples.rs");
     for name in names {
+        if examples().join(&name).join("game.spk").is_file() {
+            assert!(
+                src.contains(&format!("game(\"{name}\")")),
+                "examples/{name}/ has no test in tests/examples.rs"
+            );
+            continue;
+        }
+        if !name.ends_with(".spk") {
+            continue;
+        }
         let quoted = format!("\"{name}\"");
         let imported = std::fs::read_dir(examples()).unwrap().any(|e| {
             let path = e.unwrap().path();

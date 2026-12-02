@@ -1,0 +1,20 @@
+# The world loads, then waits for start.
+wait 300
+shot title
+hold start
+wait 2
+# Along the path and up past the trees to the key.
+hold right
+wait 24
+hold up
+wait 150
+shot path
+hold left
+wait 8
+hold up
+wait 44
+hold right
+wait 8
+hold
+wait 30
+shot key

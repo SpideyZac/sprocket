@@ -1,0 +1,312 @@
+// Quest: a top-down adventure. Walk with the d-pad. Find the key, cross the river, open the
+// castle door with it, and reach the treasure. The slime sends you back to the start. The
+// world is a Tiled map bigger than the screen, so the view scrolls both ways.
+
+import "std/gb.spk";
+import "std/sprite.spk";
+import "std/input.spk";
+import "std/text.spk";
+import "std/math.spk";
+import "std/collide.spk";
+import "std/sound.spk";
+
+const u8 SPRITES[][16] = tiles("sprites.png");
+const u8 TILESET[][16] = tiles("tiles.png");
+const u8 WORLD[][32] = tilemap("world.tmx");
+
+// Sprite tiles: the hero facing down, up, and sideways, two steps each, then the key, the
+// chest, and the slime's two frames. The world's tiles follow, then the font from tile 32.
+const u8 HERO_DOWN = 0;
+const u8 HERO_UP = 2;
+const u8 HERO_SIDE = 4;
+const u8 KEY = 6;
+const u8 CHEST = 7;
+const u8 SLIME = 8;
+const u8 BASE = 16;
+// World tiles, as the map numbers them.
+const u8 TREE = 1;
+const u8 WATER = 2;
+const u8 WALL = 3;
+const u8 FLOOR = 4;
+const u8 DOOR = 5;
+
+const i16 START_X = 3 * 8;
+const i16 START_Y = 27 * 8;
+const i16 KEY_X = 6 * 8;
+const i16 KEY_Y = 3 * 8;
+const i16 CHEST_X = 24 * 8;
+const i16 CHEST_Y = 5 * 8;
+// The slime paces along this row between these columns.
+const i16 SLIME_Y = 12 * 8;
+const i16 SLIME_LEFT = 19 * 8;
+const i16 SLIME_RIGHT = 28 * 8;
+// The world is 256 pixels square; the view shows 160 by 136 above the window line.
+const i16 VIEW_W = 160;
+const i16 VIEW_H = 136;
+
+enum Facing { Down, Up, Left, Right }
+
+i16 hx = START_X;
+i16 hy = START_Y;
+Facing facing = Facing.Down;
+bool walking;
+bool has_key;
+bool door_open;
+bool won;
+bool playing;
+i16 slime_x = SLIME_LEFT;
+bool slime_right = true;
+
+u8 frames;
+u8 scroll_x;
+u8 scroll_y;
+
+// Both background maps as one row of tiles: the world from 0, the window line from 1024.
+u8 MAPS[2048] at(0x9800);
+
+// Changes to the maps wait in a ring here, and the handler makes as many as fit in vblank.
+const u8 QUEUE = 64;
+u16 q_at[QUEUE];
+u8 q_tile[QUEUE];
+u8 q_head;
+u8 q_tail;
+
+interrupt(vblank) void on_vblank() {
+    sprites_flush();
+    SCX = scroll_x;
+    SCY = scroll_y;
+    // Vblank is lines 144 to 153; stopping early leaves time for the last write.
+    while (q_head != q_tail && LY >= 144 && LY < 149) {
+        MAPS[q_at[q_head]] = q_tile[q_head];
+        q_head = (q_head + 1) & (QUEUE - 1);
+    }
+    frames++;
+}
+
+void change(u16 at_index, u8 tile) {
+    q_at[q_tail] = at_index;
+    q_tile[q_tail] = tile;
+    q_tail = (q_tail + 1) & (QUEUE - 1);
+}
+
+// Shows `text` on the window line, padded with spaces.
+void say(const u8 text[]) {
+    for (u8 i = 0; i < 20; i++) {
+        u8 c = i < text.len ? text[i] : 32;
+        change(1024 + (u16)i, c - 32 + font_base);
+    }
+}
+
+bool solid(i16 px, i16 py) {
+    if (px < 0 || py < 0 || px >= 256 || py >= 256) {
+        return true;
+    }
+    u8 t = WORLD[(u8)(py >> 3)][(u8)(px >> 3)];
+    if (t == DOOR) {
+        return !door_open;
+    }
+    return t == TREE || t == WATER || t == WALL;
+}
+
+// Whether the hero, with its top left corner at (`px`, `py`), stands on anything solid. The
+// feet are a box 6 wide and 4 tall at the bottom of the sprite, so the head can overlap walls.
+bool blocked(i16 px, i16 py) {
+    return solid(px + 1, py + 4) || solid(px + 6, py + 4) || solid(px + 1, py + 7)
+        || solid(px + 6, py + 7);
+}
+
+// Whether the hero's feet touch a door.
+bool at_door(i16 px, i16 py) {
+    for (i16 dy = 4; dy <= 7; dy += 3) {
+        for (i16 dx = 1; dx <= 6; dx += 5) {
+            i16 x = px + dx;
+            i16 y = py + dy;
+            if (x >= 0 && y >= 0 && x < 256 && y < 256) {
+                if (WORLD[(u8)(y >> 3)][(u8)(x >> 3)] == DOOR) {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+void open_door() {
+    door_open = true;
+    for (u8 r = 0; r < 32; r++) {
+        for (u8 c = 0; c < 32; c++) {
+            if (WORLD[r][c] == DOOR) {
+                change((u16)r << 5 | c, BASE + FLOOR);
+            }
+        }
+    }
+    say("THE DOOR OPENS");
+    sfx_tone(1, 31, 2, 12, 3);
+}
+
+bool touching(i16 x, i16 y) {
+    Rect hero = {hx + 1, hy + 1, 6, 7};
+    Rect thing = {x + 1, y + 1, 6, 6};
+    return overlaps(&hero, &thing);
+}
+
+void step() {
+    i16 dx = 0;
+    i16 dy = 0;
+    if ((pad_held & LEFT) != 0) {
+        dx = -1;
+        facing = Facing.Left;
+    } else if ((pad_held & RIGHT) != 0) {
+        dx = 1;
+        facing = Facing.Right;
+    } else if ((pad_held & UP) != 0) {
+        dy = -1;
+        facing = Facing.Up;
+    } else if ((pad_held & DOWN) != 0) {
+        dy = 1;
+        facing = Facing.Down;
+    }
+    walking = dx != 0 || dy != 0;
+    if (walking) {
+        if (!blocked(hx + dx, hy + dy)) {
+            hx += dx;
+            hy += dy;
+        } else if (has_key && !door_open && at_door(hx + dx, hy + dy)) {
+            has_key = false;
+            open_door();
+        }
+    }
+    // The slime moves every other frame.
+    if ((frames & 1) == 0) {
+        if (slime_right) {
+            slime_x++;
+            slime_right = slime_x < SLIME_RIGHT;
+        } else {
+            slime_x--;
+            slime_right = slime_x <= SLIME_LEFT;
+        }
+    }
+    if (touching(slime_x, SLIME_Y)) {
+        hx = START_X;
+        hy = START_Y;
+        facing = Facing.Down;
+        sfx_noise(0x45, 12, 2);
+    }
+    if (!has_key && !door_open && touching(KEY_X, KEY_Y)) {
+        has_key = true;
+        say("YOU HAVE THE KEY");
+        sfx_tone(1, 40, 2, 12, 2);
+    }
+    if (touching(CHEST_X, CHEST_Y)) {
+        won = true;
+        say("TREASURE FOUND!");
+        sfx_tone(2, 48, 2, 15, 4);
+    }
+}
+
+// Puts sprite `i` at world position (`x`, `y`), hidden when it is out of view.
+void place(u8 i, i16 x, i16 y, i16 view_x, i16 view_y, u8 tile, u8 flags) {
+    i16 sx = x - view_x;
+    i16 sy = y - view_y;
+    if (sx <= -8 || sy <= -8 || sx >= VIEW_W || sy >= VIEW_H) {
+        sprite_hide(i);
+    } else {
+        sprite_put(i, sx, sy, tile, flags);
+    }
+}
+
+void draw() {
+    i16 view_x = clamp_i16(hx - 76, 0, 256 - VIEW_W);
+    i16 view_y = clamp_i16(hy - 64, 0, 256 - VIEW_H - 8);
+    scroll_x = (u8)view_x;
+    scroll_y = (u8)view_y;
+    u8 tile = HERO_DOWN;
+    u8 flags = 0;
+    if (facing == Facing.Up) {
+        tile = HERO_UP;
+    } else if (facing == Facing.Left || facing == Facing.Right) {
+        tile = HERO_SIDE;
+        flags = facing == Facing.Left ? FLIP_X : 0;
+    }
+    if (walking && (frames & 8) != 0) {
+        tile++;
+    }
+    place(0, hx, hy, view_x, view_y, tile, flags);
+    if (has_key || door_open) {
+        sprite_hide(1);
+    } else {
+        place(1, KEY_X, KEY_Y, view_x, view_y, KEY, 0);
+    }
+    place(2, CHEST_X, CHEST_Y, view_x, view_y, CHEST, 0);
+    u8 slime = (frames & 16) != 0 ? SLIME + 1 : SLIME;
+    place(3, slime_x, SLIME_Y, view_x, view_y, slime, 0);
+}
+
+void main() {
+    lcd_off();
+    for (u8 t = 0; t < SPRITES.len; t++) {
+        TILES[t] = SPRITES[t];
+    }
+    for (u8 t = 0; t < TILESET.len; t++) {
+        TILES[BASE + t] = TILESET[t];
+    }
+    font_load(32, Shade.Black);
+    for (u8 r = 0; r < 32; r++) {
+        for (u8 c = 0; c < 32; c++) {
+            MAP[r][c] = BASE + WORLD[r][c];
+        }
+    }
+    say("PRESS START");
+    while (q_head != q_tail) {
+        MAPS[q_at[q_head]] = q_tile[q_head];
+        q_head = (q_head + 1) & (QUEUE - 1);
+    }
+    sprites_hide_all();
+    draw();
+    BGP = { .c0 = Shade.White, .c1 = Shade.Light, .c2 = Shade.Dark, .c3 = Shade.Black };
+    OBP0 = { .c0 = Shade.White, .c1 = Shade.Light, .c2 = Shade.Dark, .c3 = Shade.Black };
+    WY = 136;
+    WX = 7;
+    LCDC = {
+        .lcd_on = true, .bg_on = true, .obj_on = true, .tiles_lo = true, .win_on = true,
+        .win_map_hi = true
+    };
+    sound_on();
+    IF = {};
+    IE = { .vblank = true };
+    enable_interrupts();
+
+    u8 last = frames;
+    while (true) {
+        while (frames == last) {
+            halt();
+        }
+        last = frames;
+        pad_update();
+        if (!playing) {
+            if ((pad_pressed & START) != 0) {
+                playing = true;
+                say("FIND THE KEY");
+            }
+        } else if (!won) {
+            step();
+        }
+        draw();
+    }
+}
+
+test bool water_and_trees_block() {
+    return solid(0, 0) && solid(14 * 8, 2 * 8) && !solid(8, 8) && solid(-1, 8)
+        && blocked(13 * 8, 2 * 8) && !blocked(START_X, START_Y);
+}
+
+test bool the_door_opens_with_the_key() {
+    q_tail = q_head;
+    bool shut = solid(24 * 8, 8 * 8);
+    has_key = true;
+    hx = 24 * 8;
+    hy = 9 * 8 - 4;
+    pad_held = UP;
+    step();
+    return shut && door_open && !has_key && !solid(24 * 8, 8 * 8);
+}

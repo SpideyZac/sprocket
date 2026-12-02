@@ -2,3 +2,4 @@
 /tools
 /editors/vscode/node_modules
 *.sav
+*.actual.png

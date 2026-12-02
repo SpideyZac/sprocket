@@ -1,0 +1,17 @@
+# The shuffled board.
+wait 300
+shot shuffled
+# Three slides: each press moves one tile into the gap.
+hold left
+wait 2
+hold
+wait 30
+hold up
+wait 2
+hold
+wait 30
+hold right
+wait 2
+hold
+wait 40
+shot slid

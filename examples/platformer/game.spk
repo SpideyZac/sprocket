@@ -1,0 +1,309 @@
+// Hop: a platformer. Run with left and right, jump with A, collect the coins, and touch the flag.
+// Falling into a pit puts you back at the start. The level is a Tiled map wider than the
+// screen, so the view scrolls; a window line at the bottom shows the coins.
+
+import "std/gb.spk";
+import "std/sprite.spk";
+import "std/input.spk";
+import "std/text.spk";
+import "std/math.spk";
+import "std/sound.spk";
+
+const u8 SPRITES[][16] = tiles("sprites.png");
+const u8 TILESET[][16] = tiles("tiles.png");
+const u8 LEVEL[][32] = tilemap("level.tmx");
+
+// Sprite tiles first, then the level's, then the font from tile 32.
+const u8 STAND = 0;
+const u8 RUN = 1;
+const u8 JUMP = 2;
+const u8 BASE = 8;
+// Level tiles, as the map numbers them.
+const u8 SKY = 0;
+const u8 BRICK = 3;
+const u8 COIN = 4;
+const u8 POLE = 5;
+const u8 FLAG = 6;
+
+// Positions and speeds are in sixteenths of a pixel.
+const i16 WALK = 24;
+const i16 JUMP_SPEED = -76;
+const i16 GRAVITY = 5;
+const i16 FALL_MAX = 64;
+const i16 START_X = 16 * 16;
+const i16 START_Y = 112 * 16;
+// How far the view can scroll: the level is 256 pixels wide, the screen 160.
+const i16 SCROLL_MAX = 96;
+
+u8 level[18][32];
+i16 x = START_X;
+i16 y = START_Y;
+i16 vx;
+i16 vy;
+bool grounded = true;
+bool left;
+u8 coins;
+bool won;
+bool playing;
+
+u8 frames;
+u8 scroll;
+// The handler copies a few characters of `hud` to the window each frame, and one changed level
+// tile, because vblank leaves time for little else.
+u8 hud[20];
+u8 hud_next;
+bool tile_changed;
+u8 tile_x;
+u8 tile_y;
+
+interrupt(vblank) void on_vblank() {
+    for (u8 i = 0; i < 4; i++) {
+        MAP_HI[0][hud_next] = hud[hud_next] - 32 + font_base;
+        hud_next++;
+        if (hud_next == 20) {
+            hud_next = 0;
+        }
+    }
+    if (tile_changed) {
+        MAP[tile_y][tile_x] = BASE + level[tile_y][tile_x];
+        tile_changed = false;
+    }
+    SCX = scroll;
+    sprites_flush();
+    frames++;
+}
+
+// Puts `text` in the window line from column `col`.
+void put(u8 col, const u8 text[]) {
+    for (u8 i = 0; i < text.len; i++) {
+        hud[col + i] = text[i];
+    }
+}
+
+void show_coins() {
+    for (u8 i = 0; i < 20; i++) {
+        hud[i] = 32;
+    }
+    put(0, "COINS");
+    // Dividing calls a slow routine; the tens are few enough to count.
+    u8 ones = coins;
+    u8 tens = 0;
+    while (ones >= 10) {
+        ones -= 10;
+        tens++;
+    }
+    hud[6] = 48 + tens;
+    hud[7] = 48 + ones;
+    if (won) {
+        put(10, "YOU WIN!");
+    }
+}
+
+bool solid(i16 px, i16 py) {
+    if (px < 0 || px >= 256) {
+        return true;
+    }
+    if (py < 0 || py >= 144) {
+        return false;
+    }
+    u8 t = level[(u8)(py >> 3)][(u8)(px >> 3)];
+    return t != SKY && t < COIN;
+}
+
+// Whether the player, with its top left corner at pixel (`px`, `py`), overlaps a solid tile.
+// The box is 6 pixels wide and 8 tall, smaller than a tile, so its corners are enough.
+bool blocked(i16 px, i16 py) {
+    return solid(px + 1, py) || solid(px + 6, py) || solid(px + 1, py + 7)
+        || solid(px + 6, py + 7);
+}
+
+// Moves across by `d`, stopping against a wall. Speeds stay under a tile a frame, so one check
+// at the new place is enough: if it is blocked, the player goes back to the wall's edge.
+void move_x(i16 d) {
+    i16 px = (x + d) >> 4;
+    if (!blocked(px, y >> 4)) {
+        x += d;
+    } else if (d > 0) {
+        x = ((((px + 6) >> 3) << 3) - 7) << 4;
+    } else {
+        x = (((((px + 1) >> 3) + 1) << 3) - 1) << 4;
+    }
+}
+
+// Moves down by `d` (up when negative), stopping on floors and at ceilings.
+void move_y(i16 d) {
+    i16 py = (y + d) >> 4;
+    if (!blocked(x >> 4, py)) {
+        y += d;
+        return;
+    }
+    if (d > 0) {
+        y = ((((py + 7) >> 3) << 3) - 8) << 4;
+    } else {
+        y = (((py >> 3) + 1) << 3) << 4;
+    }
+    vy = 0;
+}
+
+// Collects what the middle of the player touches.
+void touch() {
+    i16 cx = (x >> 4) + 4;
+    i16 cy = (y >> 4) + 4;
+    if (cy < 0 || cy >= 144) {
+        return;
+    }
+    u8 tx = (u8)(cx >> 3);
+    u8 ty = (u8)(cy >> 3);
+    u8 t = level[ty][tx];
+    if (t == COIN) {
+        level[ty][tx] = SKY;
+        tile_x = tx;
+        tile_y = ty;
+        tile_changed = true;
+        coins++;
+        sfx_tone(1, 43, 2, 12, 2);
+        show_coins();
+    } else if (t == POLE || t == FLAG) {
+        won = true;
+        sfx_tone(1, 48, 2, 15, 4);
+        show_coins();
+    }
+}
+
+void step() {
+    vx = 0;
+    if ((pad_held & LEFT) != 0) {
+        vx = -WALK;
+        left = true;
+    }
+    if ((pad_held & RIGHT) != 0) {
+        vx = WALK;
+        left = false;
+    }
+    if (grounded && (pad_pressed & A) != 0) {
+        vy = JUMP_SPEED;
+        sfx_tone(1, 24, 1, 10, 1);
+    }
+    vy = min_i16(vy + GRAVITY, FALL_MAX);
+    move_x(vx);
+    move_y(vy);
+    // Standing on something: stop falling, and stay on whole pixels so it lasts.
+    grounded = vy >= 0 && blocked(x >> 4, (y >> 4) + 1);
+    if (grounded) {
+        vy = 0;
+        y = (y >> 4) << 4;
+    }
+    if ((y >> 4) >= 144) {
+        x = START_X;
+        y = START_Y;
+        vy = 0;
+        sfx_noise(0x55, 12, 2);
+    }
+    touch();
+}
+
+void draw() {
+    i16 px = x >> 4;
+    i16 view = clamp_i16(px - 76, 0, SCROLL_MAX);
+    scroll = (u8)view;
+    u8 tile = STAND;
+    if (!grounded) {
+        tile = JUMP;
+    } else if (vx != 0 && (frames & 8) != 0) {
+        tile = RUN;
+    }
+    sprite_put(0, px - view, y >> 4, tile, left ? FLIP_X : 0);
+}
+
+void main() {
+    lcd_off();
+    for (u8 t = 0; t < SPRITES.len; t++) {
+        TILES[t] = SPRITES[t];
+    }
+    for (u8 t = 0; t < TILESET.len; t++) {
+        TILES[BASE + t] = TILESET[t];
+    }
+    font_load(32, Shade.Black);
+    for (u8 r = 0; r < 18; r++) {
+        for (u8 c = 0; c < 32; c++) {
+            level[r][c] = LEVEL[r][c];
+            MAP[r][c] = BASE + LEVEL[r][c];
+        }
+    }
+    for (u8 i = 0; i < 20; i++) {
+        hud[i] = 32;
+    }
+    put(4, "PRESS START");
+    for (u8 i = 0; i < 20; i++) {
+        MAP_HI[0][i] = hud[i] - 32 + font_base;
+    }
+    sprites_hide_all();
+    draw();
+    BGP = { .c0 = Shade.White, .c1 = Shade.Light, .c2 = Shade.Dark, .c3 = Shade.Black };
+    OBP0 = { .c0 = Shade.White, .c1 = Shade.Light, .c2 = Shade.Dark, .c3 = Shade.Black };
+    WY = 136;
+    WX = 7;
+    LCDC = {
+        .lcd_on = true, .bg_on = true, .obj_on = true, .tiles_lo = true, .win_on = true,
+        .win_map_hi = true
+    };
+    sound_on();
+    IF = {};
+    IE = { .vblank = true };
+    enable_interrupts();
+
+    u8 last = frames;
+    while (true) {
+        while (frames == last) {
+            halt();
+        }
+        last = frames;
+        pad_update();
+        if (!playing) {
+            if ((pad_pressed & START) != 0) {
+                playing = true;
+                show_coins();
+            }
+        } else if (!won) {
+            step();
+        }
+        draw();
+    }
+}
+
+test bool bricks_and_ground_are_solid() {
+    for (u8 r = 0; r < 18; r++) {
+        for (u8 c = 0; c < 32; c++) {
+            level[r][c] = LEVEL[r][c];
+        }
+    }
+    return solid(4 * 8, 12 * 8) && solid(0, 15 * 8) && !solid(4 * 8, 11 * 8)
+        && !solid(15 * 8, 15 * 8) && solid(-1, 0) && !solid(8, 150);
+}
+
+test bool walls_stop_the_player() {
+    for (u8 r = 0; r < 18; r++) {
+        for (u8 c = 0; c < 32; c++) {
+            level[r][c] = LEVEL[r][c];
+        }
+    }
+    x = 2 * 16;
+    y = START_Y;
+    move_x(-WALK * 4);
+    bool stopped = x >> 4 == -1;
+    x = 13 * 8 * 16;
+    y = 13 * 8 * 16;
+    move_y(JUMP_SPEED);
+    return stopped && y >> 4 == 13 * 8 && vy == 0;
+}
+
+test bool jumping_rises() {
+    for (u8 r = 0; r < 18; r++) {
+        for (u8 c = 0; c < 32; c++) {
+            level[r][c] = LEVEL[r][c];
+        }
+    }
+    pad_pressed = A;
+    step();
+    return y < START_Y;
+}

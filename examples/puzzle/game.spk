@@ -1,0 +1,239 @@
+// Slide: the fifteen puzzle. The d-pad slides a tile into the gap; put the tiles in order with
+// the gap last. The board starts shuffled by random slides, so it can always be solved.
+
+import "std/gb.spk";
+import "std/input.spk";
+import "std/text.spk";
+import "std/math.spk";
+import "std/sound.spk";
+
+const u8 TILESET[][16] = tiles("tiles.png");
+
+// Tile 0 is the background, 1 the gap, and 2 to 13 a numbered tile's frame, 4 across and 3 down.
+const u8 GAP = 1;
+const u8 FRAME = 2;
+// Where the board's top left corner is on the map.
+const u8 LEFT_COL = 2;
+const u8 TOP_ROW = 3;
+const u8 SHUFFLE = 120;
+
+// The number on each square, 0 for the gap.
+u8 board[16];
+u8 gap;
+u16 moves;
+bool solved;
+// The slides the shuffle made, in order.
+u8 shuffled[SHUFFLE];
+
+// The background map as one row of 1024 tiles, so a change is one index.
+u8 MAP_FLAT[1024] at(0x9800);
+
+// Changes to the map wait in a ring here, and the handler makes as many as fit in vblank.
+const u8 QUEUE = 64;
+u16 q_at[QUEUE];
+u8 q_tile[QUEUE];
+u8 q_head;
+u8 q_tail;
+// While the LCD is off, the map can change at once.
+bool direct = true;
+
+u8 frames;
+
+interrupt(vblank) void on_vblank() {
+    // Vblank is lines 144 to 153. Stopping a few lines early leaves time for the last write
+    // even unoptimized, so none lands after vblank, when the hardware would drop it.
+    while (q_head != q_tail && LY >= 144 && LY < 149) {
+        MAP_FLAT[q_at[q_head]] = q_tile[q_head];
+        q_head = (q_head + 1) & (QUEUE - 1);
+    }
+    frames++;
+}
+
+void put_tile(u8 row, u8 col, u8 tile) {
+    if (direct) {
+        MAP[row][col] = tile;
+        return;
+    }
+    q_at[q_tail] = (u16)row << 5 | col;
+    q_tile[q_tail] = tile;
+    q_tail = (q_tail + 1) & (QUEUE - 1);
+}
+
+void put_text(u8 row, u8 col, const u8 text[]) {
+    for (u8 i = 0; i < text.len; i++) {
+        put_tile(row, col + i, text[i] - 32 + font_base);
+    }
+}
+
+// Draws square `s`: a framed number, or the gap. Shifts and adds stand in for multiplying,
+// which calls a slow routine when the program is not optimized.
+void draw_square(u8 s) {
+    u8 col = LEFT_COL + ((s & 3) << 2);
+    u8 down = s >> 2;
+    u8 row = TOP_ROW + (down << 1) + down;
+    u8 n = board[s];
+    u8 tens = n >= 10 ? 49 : 32;
+    u8 ones = n >= 10 ? n - 10 + 48 : n + 48;
+    u8 frame = FRAME;
+    for (u8 r = 0; r < 3; r++) {
+        for (u8 c = 0; c < 4; c++) {
+            u8 tile = GAP;
+            if (n != 0) {
+                tile = frame;
+                if (r == 1 && c == 1) {
+                    tile = tens - 32 + font_base;
+                } else if (r == 1 && c == 2) {
+                    tile = ones - 32 + font_base;
+                }
+            }
+            put_tile(row + r, col + c, tile);
+            frame++;
+        }
+    }
+}
+
+void draw_moves() {
+    u16 n = moves;
+    u8 digits[3] = {48, 48, 48};
+    while (n >= 100) {
+        n -= 100;
+        digits[0]++;
+    }
+    while (n >= 10) {
+        n -= 10;
+        digits[1]++;
+    }
+    digits[2] += (u8)n;
+    put_text(16, 8, digits);
+}
+
+// Slides the square next to the gap in direction `dir` (a d-pad bit) into it, without drawing
+// it. Returns whether there was one.
+bool slide(u8 dir) {
+    u8 gx = gap & 3;
+    u8 gy = gap >> 2;
+    u8 from = 0;
+    if (dir == LEFT && gx < 3) {
+        from = gap + 1;
+    } else if (dir == RIGHT && gx > 0) {
+        from = gap - 1;
+    } else if (dir == UP && gy < 3) {
+        from = gap + 4;
+    } else if (dir == DOWN && gy > 0) {
+        from = gap - 4;
+    } else {
+        return false;
+    }
+    board[gap] = board[from];
+    board[from] = 0;
+    gap = from;
+    return true;
+}
+
+bool is_solved() {
+    for (u8 s = 0; s < 15; s++) {
+        if (board[s] != s + 1) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void reset() {
+    for (u8 s = 0; s < 15; s++) {
+        board[s] = s + 1;
+    }
+    board[15] = 0;
+    gap = 15;
+}
+
+const u8 DIRS[4] = {LEFT, RIGHT, UP, DOWN};
+
+// Makes `SHUFFLE` random slides, never undoing the one before.
+void shuffle() {
+    rand_seed(2024);
+    u8 last = 0;
+    u8 done = 0;
+    while (done < SHUFFLE) {
+        u8 dir = DIRS[rand() & 3];
+        bool undo = (dir == LEFT && last == RIGHT) || (dir == RIGHT && last == LEFT)
+            || (dir == UP && last == DOWN) || (dir == DOWN && last == UP);
+        if (!undo && slide(dir)) {
+            shuffled[done] = dir;
+            done++;
+            last = dir;
+        }
+    }
+}
+
+void main() {
+    lcd_off();
+    for (u8 t = 0; t < TILESET.len; t++) {
+        TILES[t] = TILESET[t];
+    }
+    font_load(32, Shade.Black);
+    for (u8 r = 0; r < 18; r++) {
+        for (u8 c = 0; c < 20; c++) {
+            MAP[r][c] = 0;
+        }
+    }
+    reset();
+    shuffle();
+    for (u8 s = 0; s < 16; s++) {
+        draw_square(s);
+    }
+    put_text(1, 7, "SLIDE");
+    put_text(16, 2, "MOVES");
+    draw_moves();
+    direct = false;
+    BGP = { .c0 = Shade.White, .c1 = Shade.Light, .c2 = Shade.Dark, .c3 = Shade.Black };
+    LCDC = { .lcd_on = true, .bg_on = true, .tiles_lo = true };
+    sound_on();
+    IF = {};
+    IE = { .vblank = true };
+    enable_interrupts();
+
+    u8 last = frames;
+    while (true) {
+        while (frames == last) {
+            halt();
+        }
+        last = frames;
+        pad_update();
+        // One slide at a time: the last one is still being drawn.
+        if (solved || q_head != q_tail) {
+            continue;
+        }
+        u8 dir = pad_pressed & 0x0F;
+        u8 was = gap;
+        if (dir != 0 && slide(dir)) {
+            draw_square(was);
+            draw_square(gap);
+            moves++;
+            draw_moves();
+            sfx_tone(1, 36, 2, 10, 1);
+            if (is_solved()) {
+                solved = true;
+                put_text(16, 13, "SOLVED");
+                sfx_tone(2, 48, 2, 15, 3);
+            }
+        }
+    }
+}
+
+const u8 OPPOSITE[9] = {0, LEFT, RIGHT, 0, DOWN, 0, 0, 0, UP};
+
+test bool undoing_the_shuffle_solves() {
+    reset();
+    shuffle();
+    bool mixed = !is_solved();
+    for (u8 i = SHUFFLE; i > 0; i--) {
+        slide(OPPOSITE[shuffled[i - 1]]);
+    }
+    return mixed && is_solved();
+}
+
+test bool edges_stop_slides() {
+    reset();
+    return !slide(LEFT) && !slide(UP) && slide(DOWN) && board[11] == 0 && board[15] == 12;
+}

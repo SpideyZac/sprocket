@@ -1,0 +1,19 @@
+# The level loads, then waits for start.
+wait 300
+shot title
+hold start
+wait 2
+# Jump straight up, then drift right onto the bricks for two coins.
+hold a
+wait 6
+hold right a
+wait 24
+hold right
+wait 6
+hold
+wait 10
+shot coins
+# Run off the bricks and into the first pit.
+hold right
+wait 46
+shot falling
