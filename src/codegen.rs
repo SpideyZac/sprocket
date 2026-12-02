@@ -2140,16 +2140,26 @@ impl Gen<'_> {
             Op::Ret(None),
         ]);
 
-        // mul32: ACC = ACC * OPND, keeping the low 32 bits.
+        // mul32: ACC = ACC * OPND, keeping the low 32 bits. One round per bit of OPND, stopping
+        // once no set bits are left, so small multipliers are quick.
         self.at(rt.mul32);
         self.op(Op::Arith(Alu::Xor, R8::A));
         for i in 0..4 {
             self.op(Op::SthA(REM + i));
         }
-        self.ops([Op::LdI(R8::A, 32), Op::SthA(CNT)]);
         let lp = self.label();
         let skip = self.label();
+        let done = self.label();
         self.at(lp);
+        self.ops([Op::LdhA(OPND), Op::Ld(R8::B, R8::A)]);
+        for i in 1..4 {
+            self.ops([
+                Op::LdhA(OPND + i),
+                Op::Arith(Alu::Or, R8::B),
+                Op::Ld(R8::B, R8::A),
+            ]);
+        }
+        self.op(jp(Some(Cond::Z), done));
         self.shift_right(OPND, Rot::Srl);
         self.op(jp(Some(Cond::Nc), skip));
         for i in 0..4 {
@@ -2163,12 +2173,8 @@ impl Gen<'_> {
         }
         self.at(skip);
         self.shift_left(ACC);
-        self.ops([
-            Op::LdhA(CNT),
-            Op::Dec(R8::A),
-            Op::SthA(CNT),
-            jp(Some(Cond::Nz), lp),
-        ]);
+        self.op(jp(None, lp));
+        self.at(done);
         for i in 0..4 {
             self.ops([Op::LdhA(REM + i), Op::SthA(ACC + i)]);
         }

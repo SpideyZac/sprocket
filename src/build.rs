@@ -1194,24 +1194,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                 self.switch_to(in_bounds);
                 let base = self.vreg(Width::W16);
                 self.emit(Inst::AddrOf { dst: base, addr });
-                // A sum of a few shifts is far cheaper than the multiply routine.
-                let scaled = if size.count_ones() <= 4 {
-                    let mut sum: Option<Operand> = None;
-                    for bit in (0..16u16).filter(|b| size >> b & 1 != 0) {
-                        let part = if bit == 0 {
-                            i
-                        } else {
-                            self.binary(crate::ir::BinOp::Shl, Width::W16, i, Operand::Imm(bit))
-                        };
-                        sum = Some(match sum {
-                            None => part,
-                            Some(s) => self.binary(crate::ir::BinOp::Add, Width::W16, s, part),
-                        });
-                    }
-                    sum.expect("element sizes are not 0")
-                } else {
-                    self.binary(crate::ir::BinOp::Mul, Width::W16, i, Operand::Imm(size))
-                };
+                let scaled = self.times(Width::W16, i, size, 4);
                 let at = self.binary(
                     crate::ir::BinOp::Add,
                     Width::W16,
@@ -1365,6 +1348,31 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
         Operand::Reg(dst)
     }
 
+    /// `v * k` in width `w`. A `k` with at most `bits` set bits becomes a sum of shifts, far
+    /// cheaper than the multiply routine.
+    fn times(&mut self, w: Width, v: Operand, k: u16, bits: u32) -> Operand {
+        let k = match w {
+            Width::W8 => k & 0xFF,
+            Width::W16 => k,
+        };
+        if k == 0 || k.count_ones() > bits || matches!(v, Operand::Imm(_)) {
+            return self.binary(crate::ir::BinOp::Mul, w, v, Operand::Imm(k));
+        }
+        let mut sum: Option<Operand> = None;
+        for bit in (0..16u16).filter(|b| k >> b & 1 != 0) {
+            let part = if bit == 0 {
+                v
+            } else {
+                self.binary(crate::ir::BinOp::Shl, w, v, Operand::Imm(bit))
+            };
+            sum = Some(match sum {
+                None => part,
+                Some(s) => self.binary(crate::ir::BinOp::Add, w, s, part),
+            });
+        }
+        sum.expect("k is not 0")
+    }
+
     fn cmp(&mut self, op: CmpOp, w: Width, a: Operand, b: Operand) -> Operand {
         let dst = self.vreg(Width::W8);
         self.emit(Inst::Cmp {
@@ -1386,7 +1394,22 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
             BinOp::Add => I::Add,
             BinOp::Sub => I::Sub,
             BinOp::Mul if fix => I::FixMul(frac(ty)),
-            BinOp::Mul => I::Mul,
+            BinOp::Mul => match (a, b) {
+                (v @ Operand::Reg(_), Operand::Imm(k)) | (Operand::Imm(k), v @ Operand::Reg(_)) => {
+                    // Powers of two only, so even unoptimized code multiplies by them quickly;
+                    // `opt` weighs longer sequences against the routine for each aim.
+                    let w = self.width(ty);
+                    let product = self.times(w, v, k, 1);
+                    if product != v {
+                        return product;
+                    }
+                    // Times 1: still a value of its own, as every operator's result is.
+                    let dst = self.vreg(w);
+                    self.emit(Inst::Copy { dst, src: v });
+                    return Operand::Reg(dst);
+                }
+                _ => I::Mul,
+            },
             BinOp::Div if fix => I::FixDiv(frac(ty)),
             BinOp::Div if signed => I::DivS,
             BinOp::Div => I::DivU,

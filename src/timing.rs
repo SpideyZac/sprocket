@@ -612,7 +612,7 @@ enum BcWrite {
 }
 
 /// The runtime routines' costs from the call's end through their `ret`, as `codegen` writes
-/// them; `tests::runtime_costs` checks these against the emulator.
+/// them; `tests::counted_loops_and_runtime_calls_stay_within_bounds` checks them in the emulator.
 #[derive(Debug, Clone, Copy)]
 enum Routine {
     /// Its one loop goes back at least and at most this many times.
@@ -626,8 +626,8 @@ enum Routine {
 const RUNTIME: [(&str, Routine); 9] = [
     ("memcpy", Routine::PerByte(14, 3)),
     ("memset", Routine::PerByte(11, 3)),
-    // 32 rounds, one per bit.
-    ("mul32", Routine::Loop(31, 31)),
+    // One round per bit of the multiplier up to its highest set one: 0 to 32.
+    ("mul32", Routine::Loop(0, 32)),
     ("sdiv32", Routine::Loop(31, 31)),
     // One round per bit shifted, 1 to 31; shifting by 0 or by 32 or more skips the loop.
     ("shl32", Routine::Loop(0, 30)),
