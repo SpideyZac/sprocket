@@ -12,7 +12,8 @@ use sprk::codegen::{Listing, OptLevel, Options, Rom};
 use sprk::ir::Module;
 use sprk::load::SourceFile;
 
-const USAGE: &str = "usage: sprk check <file.spk>
+const USAGE: &str = "usage: sprk new <dir>  (a new game to start from)
+       sprk check <file.spk>
        sprk build <file.spk> [-o <out.gb>] [-O<level>] [--report] [--test-dump]
        sprk pack <file.spk | dir> [-o <out.gb>] [-O<level>] [--verify] [--label <out.svg>]
        sprk run <file.spk | file.gb> [-O<level>]
@@ -42,6 +43,16 @@ fn main() -> ExitCode {
         let file = args.remove(i + 1);
         args[i] = format!("--profile={file}");
     }
+    // A game's folder stands for the file its manifest names as `main`.
+    let takes_root = [
+        "check", "build", "pack", "run", "test", "size", "disasm", "profile", "debug",
+    ];
+    if args.len() >= 2 && takes_root.contains(&args[0].as_str()) && Path::new(&args[1]).is_dir() {
+        match root_of(&args[1]) {
+            Some(root) => args[1] = root.to_string_lossy().into_owned(),
+            None => return ExitCode::FAILURE,
+        }
+    }
     match args.as_slice() {
         [cmd, path] if cmd == "check" => match check(path) {
             Some(_) => ExitCode::SUCCESS,
@@ -49,6 +60,7 @@ fn main() -> ExitCode {
         },
         [cmd, path, rest @ ..] if cmd == "build" => build(path, rest),
         [cmd, path, rest @ ..] if cmd == "pack" => pack(path, rest),
+        [cmd, path] if cmd == "new" => new(path),
         [cmd, path, rest @ ..] if cmd == "test" => test(path, rest),
         [cmd, path, rest @ ..] if cmd == "run" => run(path, rest),
         [cmd, path, rest @ ..] if cmd == "size" => size(path, rest),
@@ -174,9 +186,6 @@ fn load_profile(p: &Path, files: &[SourceFile]) -> Option<std::sync::Arc<sprk::f
 /// The root file `path` means: the file itself, or the `main` file of the folder's manifest.
 fn root_of(path: &str) -> Option<PathBuf> {
     let dir = Path::new(path);
-    if !dir.is_dir() {
-        return Some(dir.to_path_buf());
-    }
     let manifest = match sprk::manifest::beside(&dir.join("x.spk"), |p| std::fs::read(p)) {
         Ok(m) => m,
         Err(msg) => {
@@ -196,11 +205,55 @@ fn root_of(path: &str) -> Option<PathBuf> {
     }
 }
 
+/// Starts a game in a new folder `path`: a program, a test, a screenshot script, and a manifest.
+fn new(path: &str) -> ExitCode {
+    let dir = Path::new(path);
+    if std::fs::read_dir(dir).is_ok_and(|mut d| d.next().is_some()) {
+        eprintln!("error: {path} is not empty");
+        return ExitCode::FAILURE;
+    }
+    let name = std::path::absolute(dir)
+        .ok()
+        .and_then(|d| d.file_name().map(|n| n.to_string_lossy().into_owned()))
+        .unwrap_or_default();
+    // The cartridge title: printable ASCII, at most 15 characters.
+    let mut title: String = name
+        .chars()
+        .map(|c| c.to_ascii_uppercase())
+        .filter(|c| (' '..='~').contains(c) && *c != '"' && *c != '\\')
+        .take(15)
+        .collect();
+    if title.trim().is_empty() {
+        title = "GAME".into();
+    }
+    let files = [
+        (
+            "sprocket.toml",
+            format!("main = \"game.spk\"\ntitle = \"{}\"\n", title.trim()),
+        ),
+        ("game.spk", include_str!("../templates/new/game.spk").into()),
+        (
+            "shots/start.txt",
+            include_str!("../templates/new/shots/start.txt").into(),
+        ),
+        (".gitignore", "*.gb\n*.sav\n*.actual.png\n".into()),
+    ];
+    for (file, text) in files {
+        let at = dir.join(file);
+        let written = std::fs::create_dir_all(at.parent().expect("a folder"))
+            .and_then(|()| std::fs::write(&at, text));
+        if let Err(err) = written {
+            eprintln!("error: cannot write {}: {err}", at.display());
+            return ExitCode::FAILURE;
+        }
+    }
+    println!("made {path}: play it with `sprk run {path}`, check it with `sprk test {path}`");
+    ExitCode::SUCCESS
+}
+
 /// Runs the program's `test` functions and its screenshot scripts in the emulator.
 fn test(path: &str, rest: &[String]) -> ExitCode {
-    let Some(root) = root_of(path) else {
-        return ExitCode::FAILURE;
-    };
+    let root = PathBuf::from(path);
     let mut opts = Options::default();
     let mut limits = Limits::default();
     let mut profile = None;
@@ -407,32 +460,13 @@ fn build(path: &str, rest: &[String]) -> ExitCode {
 /// checks it; `--label` draws a label for the cartridge. `path` is the root file, or a directory
 /// whose manifest names it.
 fn pack(path: &str, rest: &[String]) -> ExitCode {
-    let dir = Path::new(path);
-    let manifest = if dir.is_dir() {
-        sprk::manifest::beside(&dir.join("x.spk"), |p| std::fs::read(p))
-    } else {
-        sprk::manifest::beside(dir, |p| std::fs::read(p))
-    };
-    let manifest = match manifest {
+    let root = PathBuf::from(path);
+    let manifest = match sprk::manifest::beside(&root, |p| std::fs::read(p)) {
         Ok(m) => m,
         Err(msg) => {
             eprintln!("error: {msg}");
             return ExitCode::FAILURE;
         }
-    };
-    let root = if dir.is_dir() {
-        match &manifest.main {
-            Some(main) => dir.join(main),
-            None => {
-                eprintln!(
-                    "error: {} names no `main` file",
-                    dir.join(sprk::manifest::FILE).display()
-                );
-                return ExitCode::FAILURE;
-            }
-        }
-    } else {
-        dir.to_path_buf()
     };
     let mut out = root.with_extension("gb");
     let mut opts = Options {

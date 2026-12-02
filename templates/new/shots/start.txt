@@ -1,0 +1,8 @@
+# Wait for the game to load, press right for a second, then compare the screen with
+# shots/moved.png. The first run writes that picture; look at it, then keep it.
+wait 120
+hold right
+wait 60
+hold
+wait 2
+shot moved

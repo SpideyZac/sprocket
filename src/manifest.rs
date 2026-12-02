@@ -69,7 +69,17 @@ impl Manifest {
                 _ => Err(err(format!("`{key}` takes `true` or `false`"))),
             };
             match key {
-                "main" => m.main = Some(string(value)?),
+                "main" => {
+                    let file = string(value)?;
+                    // Every command looks for this file beside the root file, so they share it.
+                    // Strings here cannot hold `\`, so `/` is the only separator to refuse.
+                    if file.is_empty() || file.contains('/') || file == "." || file == ".." {
+                        return Err(err(
+                            "`main` names a file beside sprocket.toml, without folders".into(),
+                        ));
+                    }
+                    m.main = Some(file);
+                }
                 "title" => {
                     let t = string(value)?;
                     if t.chars().count() > 15 || !t.chars().all(|c| (' '..='~').contains(&c)) {
@@ -249,6 +259,12 @@ mod tests {
             "sprocket.toml:1: the title is at most 15 characters of printable ASCII"
         );
         assert!(e("mbc = \"mbc2\"").contains("unknown controller `mbc2`"));
+        for bad in ["src/game.spk", "", ".."] {
+            assert_eq!(
+                e(&format!("main = \"{bad}\"")),
+                "sprocket.toml:1: `main` names a file beside sprocket.toml, without folders"
+            );
+        }
         assert!(e("opt = \"fast\"").contains("unknown level `-fast`"));
         assert_eq!(
             e("main = \"a\"\nmain = \"b\""),

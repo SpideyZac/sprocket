@@ -1,0 +1,71 @@
+// A new game: a ball you move with the d-pad. `sprk run .` plays it, `sprk test .` checks it.
+
+import "std/gb.spk";
+import "std/sprite.spk";
+import "std/input.spk";
+import "std/text.spk";
+
+// One bit per pixel, top row first, leftmost pixel in the high bit.
+const u8 BALL[8] = {0x3C, 0x7E, 0xFF, 0xFF, 0xFF, 0xFF, 0x7E, 0x3C};
+
+i16 x = 76;
+i16 y = 72;
+u8 frames;
+
+// Runs at the start of every vblank, the only time the screen can change.
+interrupt(vblank) void on_vblank() {
+    sprites_flush();
+    frames++;
+}
+
+// Moves the ball one pixel the way `buttons` say, keeping it on screen.
+void step(u8 buttons) {
+    if ((buttons & LEFT) != 0 && x > 0) {
+        x--;
+    }
+    if ((buttons & RIGHT) != 0 && x < 152) {
+        x++;
+    }
+    if ((buttons & UP) != 0 && y > 0) {
+        y--;
+    }
+    if ((buttons & DOWN) != 0 && y < 136) {
+        y++;
+    }
+}
+
+void main() {
+    lcd_off();
+    put_glyph(0, BALL, Shade.Black);
+    font_load(32, Shade.Black);
+    clear_screen(font_base);
+    print(5, 2, "HELLO, GAME");
+    sprites_hide_all();
+    BGP = { .c0 = Shade.White, .c1 = Shade.Light, .c2 = Shade.Dark, .c3 = Shade.Black };
+    OBP0 = { .c0 = Shade.White, .c1 = Shade.Light, .c2 = Shade.Dark, .c3 = Shade.Black };
+    LCDC = { .lcd_on = true, .bg_on = true, .obj_on = true, .tiles_lo = true };
+    IF = {};
+    IE = { .vblank = true };
+    enable_interrupts();
+
+    u8 last = frames;
+    while (true) {
+        // Sleep until the handler has run, so each pass is one frame.
+        while (frames == last) {
+            halt();
+        }
+        last = frames;
+        pad_update();
+        step(pad_held);
+        sprite_put(0, x, y, 0, 0);
+    }
+}
+
+test bool the_ball_stays_on_screen() {
+    x = 0;
+    step(LEFT);
+    bool left_ok = x == 0;
+    x = 152;
+    step(RIGHT);
+    return left_ok && x == 152;
+}

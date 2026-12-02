@@ -161,7 +161,7 @@ fn fmt_rewrites_and_checks() {
 #[test]
 fn repository_sources_are_formatted() {
     let root = env!("CARGO_MANIFEST_DIR");
-    let dirs = ["std", "examples", "bench"].map(|d| format!("{root}/{d}"));
+    let dirs = ["std", "examples", "bench", "templates"].map(|d| format!("{root}/{d}"));
     let mut args = vec!["fmt", "--check"];
     args.extend(dirs.iter().map(String::as_str));
     let (ok, out, err) = sprk(&args);
@@ -464,4 +464,28 @@ void main() {
         assert!(out.contains(expect), "missing {expect:?} in:\n{out}");
     }
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn new_makes_a_game_that_passes_its_tests() {
+    let dir = std::env::temp_dir().join(format!("sprk-cli-new-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let game = dir.join("my game");
+    let g = game.to_str().unwrap();
+    let (ok, out, err) = sprk(&["new", g]);
+    assert!(ok, "{out}{err}");
+    let manifest = std::fs::read_to_string(game.join("sprocket.toml")).unwrap();
+    assert!(manifest.contains("title = \"MY GAME\""), "{manifest}");
+    // The first run writes the picture; every level must then match it.
+    let (ok, out, err) = sprk(&["test", g]);
+    assert!(ok && out.contains("wrote"), "{out}{err}");
+    for level in ["-O0", "-O1", "-O2", "-Os", "-Oz", "-Ocycles"] {
+        let (ok, out, err) = sprk(&["test", g, level]);
+        assert!(ok && out.contains("2 passed, 0 failed"), "{level}: {out}{err}");
+    }
+    let (ok, out, err) = sprk(&["build", g]);
+    assert!(ok, "{out}{err}");
+    let (ok, _, err) = sprk(&["new", g]);
+    assert!(!ok && err.contains("is not empty"), "{err}");
+    std::fs::remove_dir_all(&dir).unwrap();
 }
