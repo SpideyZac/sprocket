@@ -481,7 +481,10 @@ fn new_makes_a_game_that_passes_its_tests() {
     assert!(ok && out.contains("wrote"), "{out}{err}");
     for level in ["-O0", "-O1", "-O2", "-Os", "-Oz", "-Ocycles"] {
         let (ok, out, err) = sprk(&["test", g, level]);
-        assert!(ok && out.contains("2 passed, 0 failed"), "{level}: {out}{err}");
+        assert!(
+            ok && out.contains("2 passed, 0 failed"),
+            "{level}: {out}{err}"
+        );
     }
     let (ok, out, err) = sprk(&["build", g]);
     assert!(ok, "{out}{err}");

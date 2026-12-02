@@ -13,15 +13,15 @@ use sprk::ir::Module;
 use sprk::load::SourceFile;
 
 const USAGE: &str = "usage: sprk new <dir>  (a new game to start from)
-       sprk check <file.spk>
-       sprk build <file.spk> [-o <out.gb>] [-O<level>] [--report] [--test-dump]
+       sprk check <file.spk | dir>
+       sprk build <file.spk | dir> [-o <out.gb>] [-O<level>] [--report] [--test-dump]
        sprk pack <file.spk | dir> [-o <out.gb>] [-O<level>] [--verify] [--label <out.svg>]
-       sprk run <file.spk | file.gb> [-O<level>]
+       sprk run <file.spk | dir | file.gb> [-O<level>]
        sprk test <file.spk | dir> [-O<level>] [--update]  (test functions and shots/*.txt)
-       sprk size <file.spk> [-O<level>]
-       sprk disasm <file.spk> [-O<level>]
-       sprk profile <file.spk> [-O<level>] [--frames <n>] [--save <run.prof>]
-       sprk debug <file.spk> [-O<level>] [--headless]
+       sprk size <file.spk | dir> [-O<level>]
+       sprk disasm <file.spk | dir> [-O<level>]
+       sprk profile <file.spk | dir> [-O<level>] [--frames <n>] [--save <run.prof>]
+       sprk debug <file.spk | dir> [-O<level>] [--headless]
        sprk dap  (the debugger for editors, over the Debug Adapter Protocol)
        sprk lsp  (the language server for editors)
        sprk bench [dir] [--check | --save]  (bench/ and the games in examples/ by default)
@@ -32,7 +32,7 @@ optimizer (build, pack, run, size, disasm, profile, debug): --profile <run.prof>
   counts `sprk profile --save` recorded; --opt-bisect=N runs only its first N steps
 limits (build, pack, run, size, disasm): --max-rom=N, --max-ram=N, --max-hram=N bytes
 controller (build, pack, run): --mbc=none|mbc1|mbc3|mbc5, else the smallest that fits
-a sprocket.toml beside the root file describes the cartridge; see the documentation";
+a dir is a game: its sprocket.toml names the root file and describes the cartridge";
 
 fn main() -> ExitCode {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
