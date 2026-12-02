@@ -379,6 +379,9 @@ pub(crate) struct Request<'a> {
     pub main: usize,
     /// Per function: bytes of code, at most.
     pub code: &'a [u32],
+    /// Per function: how often each block runs ([`crate::freq::weights`]), which weighs its
+    /// calls.
+    pub weights: &'a [Vec<u64>],
     /// Per global: bytes of read-only data in ROM, 0 for none.
     pub data: &'a [u32],
     /// Other data any bank can hold, read only at startup: the RAM images.
@@ -437,12 +440,18 @@ fn shown(m: &Module, g: usize) -> String {
         })
 }
 
+/// The unit holding function `f`, if any.
+fn unit_of_fn(units: &[Unit], f: usize) -> Option<usize> {
+    units.iter().position(|u| u.fns.contains(&f))
+}
+
 fn kib(n: u32) -> String {
     format!("{} KiB", n.div_ceil(1024))
 }
 
 /// Places functions and data in banks so each bank fits, read-only data is read only with its
-/// bank mapped, and trampolines are few: functions called only from one function stay with it.
+/// bank mapped, and trampolines are few: functions called only from one function stay with it,
+/// and units that call each other often share a bank when one has room.
 pub(crate) fn place(r: &Request) -> Result<Placement, String> {
     let m = r.m;
     let n = m.fns.len();
@@ -721,6 +730,20 @@ pub(crate) fn place(r: &Request) -> Result<Placement, String> {
                 std::cmp::Reverse(weight[i]),
             )
         });
+        // How often each pair of units calls between them.
+        let mut traffic: BTreeMap<(usize, usize), u64> = BTreeMap::new();
+        for f in (0..n).filter(|&f| r.live[f] && free(f)) {
+            let u = unit_of_fn(&units, f);
+            for ((_, b, _), g) in calls(m, f) {
+                if let Some(v) = unit_of_fn(&units, g).filter(|&v| Some(v) != u)
+                    && let Some(u) = u
+                {
+                    let w = r.weights[f][b].max(1);
+                    let e = traffic.entry((u.min(v), u.max(v))).or_default();
+                    *e = e.saturating_add(w);
+                }
+            }
+        }
         for i in order {
             let home = units[i].site.map(|(f, _, _)| {
                 fixed[f].unwrap_or_else(|| {
@@ -737,7 +760,27 @@ pub(crate) fn place(r: &Request) -> Result<Placement, String> {
                 {
                     h
                 }
-                _ => first_fit(&fill, weight[i], &BTreeSet::new()),
+                _ => {
+                    // The bank with room whose units it calls, or is called by, most.
+                    let mut with: BTreeMap<u16, u64> = BTreeMap::new();
+                    for (&(u, v), &w) in &traffic {
+                        let other = match (u == i, v == i) {
+                            (true, _) => v,
+                            (_, true) => u,
+                            _ => continue,
+                        };
+                        let k = units[other].bank;
+                        if k != 0 && !units[other].shared && units[other].site.is_none() {
+                            *with.entry(k).or_default() += w;
+                        }
+                    }
+                    with.into_iter()
+                        .filter(|&(k, _)| {
+                            fill.get(&k).copied().unwrap_or(0) + weight[i] <= BANK_SIZE
+                        })
+                        .max_by_key(|&(k, w)| (w, std::cmp::Reverse(k)))
+                        .map_or_else(|| first_fit(&fill, weight[i], &BTreeSet::new()), |(k, _)| k)
+                }
             };
             units[i].bank = b;
             *fill.entry(b).or_default() += weight[i];
@@ -1058,6 +1101,13 @@ mod tests {
             live,
             main: m.fn_named("main").unwrap().0,
             code,
+            weights: Box::leak(
+                m.fns
+                    .iter()
+                    .map(|f| crate::freq::weights(f, None))
+                    .collect::<Vec<_>>()
+                    .into_boxed_slice(),
+            ),
             data,
             floating: &[],
             fixed: 1000,
@@ -1065,6 +1115,29 @@ mod tests {
             spread: None,
             max_banks: 512,
         }
+    }
+
+    #[test]
+    fn units_that_call_often_share_a_bank() {
+        let m = module(
+            "u8 g;
+             void x1() { g += 1; }
+             void x2() { g += 2; }
+             void x3() { g += 3; }
+             void x4() { g += 4; }
+             void main() { x1(); x2(); x3(); for (u8 i = 0; i < 9; i++) { x4(); } }",
+        );
+        let live = vec![true; m.fns.len()];
+        let f = |n: &str| m.fn_named(n).unwrap().0;
+        let mut code = vec![100; m.fns.len()];
+        for x in ["x1", "x2", "x3", "x4"] {
+            code[f(x)] = 6000;
+        }
+        let data = vec![0; m.globals.len()];
+        let p = place(&request(&m, &live, &code, &data)).unwrap();
+        let banks: Vec<u16> = ["x1", "x2", "x3", "x4"].map(|x| p.fns[f(x)]).to_vec();
+        assert_eq!(banks, [1, 1, 2, 2], "biggest first, first fit");
+        assert_eq!(p.fns[f("main")], 2, "with x4, which it calls in a loop");
     }
 
     #[test]

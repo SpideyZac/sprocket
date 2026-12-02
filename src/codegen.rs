@@ -16,7 +16,7 @@ use crate::ir::{
 use crate::opt::Report;
 use crate::regalloc::{self, Home};
 use crate::sm83::{self, Alu, Cond, Ind, Label, Op, R8, R16, Rot, Stk, Word};
-use crate::{bank, link};
+use crate::{bank, cost, link};
 
 pub use crate::opt::OptLevel;
 
@@ -37,6 +37,10 @@ pub struct Options {
     /// For tests: bank the ROM with each function in a bank of its own, from this bank up, the
     /// banks at different addresses where they fit, so no two bytes of the ROM share an address.
     pub spread: Option<u16>,
+    /// Execution counts from a profiled run, guiding the optimizer above `-O1`.
+    pub profile: Option<std::sync::Arc<crate::freq::Counts>>,
+    /// `--opt-bisect=N`: run only the first `N` optimization steps.
+    pub opt_bisect: Option<u32>,
 }
 
 pub struct Rom {
@@ -52,6 +56,8 @@ pub struct Rom {
     pub debug: DebugMap,
     /// The code as assembly, with its source positions, when [`Options::listing`] asks.
     pub listing: Option<Vec<Listing>>,
+    /// With [`Options::opt_bisect`]: each optimization step, and whether it ran.
+    pub bisect: Vec<String>,
 }
 
 /// A line of an assembly listing.
@@ -351,6 +357,10 @@ struct Gen<'m> {
     outlined: Vec<Label>,
     /// Headers of loops with known bounds, and the bounds.
     loop_heads: Vec<(Label, u32, u32)>,
+    /// Per function: the order of its blocks.
+    orders: Vec<Vec<usize>>,
+    /// `-Oz` shares repeated code (unless `--opt-bisect` stopped it).
+    outline: bool,
 }
 
 /// Where a register lives, with frame offsets resolved to addresses.
@@ -432,26 +442,101 @@ fn zero_test(
     None
 }
 
-/// An order for a function's blocks that lets each block fall through into a successor where it
-/// can, starting from the entry.
-fn block_order(f: &ir::Function) -> Vec<usize> {
+/// How far past the end of its instruction a `jr` reaches, in bytes, less a margin for the
+/// estimate.
+const JR_REACH: u32 = 96;
+
+/// An order for a function's blocks that lets each block fall through into its heaviest
+/// successor where it can, starting from the entry; the lighter successors follow the chain
+/// they branch from, within reach of a `jr`. Blocks of weight 0 (never run in the
+/// profile, or leading only to a trap) are kept out of that path: each run of them goes at the
+/// first gap after the branch to it (after a block that does not fall through), where the hot
+/// code does not have to jump over it and a `jr` still reaches it.
+fn block_order(f: &ir::Function, weights: &[u64]) -> Vec<usize> {
     let n = f.blocks.len();
-    let mut placed = vec![false; n];
-    let mut order = Vec::with_capacity(n);
-    let mut next = Some(0);
-    while order.len() < n {
-        let b = next
-            .filter(|&b| !placed[b])
-            .or_else(|| placed.iter().position(|&p| !p))
-            .expect("a block is left");
-        placed[b] = true;
-        order.push(b);
-        next = f.blocks[b]
+    let cold = |b: usize| weights[b] == 0 && b != 0;
+    let succs = |b: usize| -> Vec<usize> {
+        f.blocks[b]
             .term
             .succs()
             .into_iter()
             .map(|s| s.0 as usize)
-            .find(|&s| !placed[s]);
+            .collect()
+    };
+    // About how many bytes the chain from `b` takes, following first successors.
+    let reach = |b: usize, placed: &[bool]| -> u32 {
+        let mut seen = placed.to_vec();
+        let mut bytes = 0;
+        let mut at = Some(b);
+        while let Some(b) = at.filter(|&b| !seen[b]) {
+            seen[b] = true;
+            let block = &f.blocks[b];
+            bytes += block
+                .insts
+                .iter()
+                .map(|i| cost::inst(f, i).bytes)
+                .sum::<u32>();
+            bytes += cost::term(f, &block.term).bytes;
+            at = succs(b).into_iter().find(|&s| !seen[s]);
+        }
+        bytes
+    };
+    let mut placed = vec![false; n];
+    // Chains of blocks each falling into the next, hot ones first.
+    let chain = |start: usize, placed: &mut Vec<bool>| -> Vec<usize> {
+        let mut out = Vec::new();
+        let mut next = Some(start);
+        while let Some(b) = next {
+            placed[b] = true;
+            out.push(b);
+            let open: Vec<usize> = succs(b)
+                .into_iter()
+                .filter(|&s| !placed[s] && cold(s) == cold(start))
+                .collect();
+            // The first of the heaviest, so ties keep the order the branches are written in.
+            let heavy = open.iter().copied().rev().max_by_key(|&s| weights[s]);
+            // Falling into a later successor puts the earlier ones after the chain that follows:
+            // worth it only if a `jr` still reaches them there.
+            next = match (heavy, open.first()) {
+                (Some(h), Some(&first)) if h != first && reach(h, placed) > JR_REACH => Some(first),
+                _ => heavy,
+            };
+        }
+        out
+    };
+    // Each new chain starts at a successor of the last block placed that has one left, so a
+    // block the heavier path skipped lands near its branch.
+    let mut order = chain(0, &mut placed);
+    loop {
+        let next = order
+            .iter()
+            .rev()
+            .find_map(|&b| succs(b).into_iter().find(|&s| !placed[s] && !cold(s)));
+        match next.or_else(|| (0..n).find(|&b| !placed[b] && !cold(b))) {
+            Some(b) => {
+                let run = chain(b, &mut placed);
+                order.extend(run);
+            }
+            None => break,
+        }
+    }
+    let falls_into = |a: usize, b: Option<&usize>| match (&f.blocks[a].term, b) {
+        (Term::Jump(t), Some(&b)) => t.0 as usize == b,
+        (Term::Branch { then, els, .. }, Some(&b)) => then.0 as usize == b || els.0 as usize == b,
+        _ => false,
+    };
+    for b in 0..n {
+        if placed[b] {
+            continue;
+        }
+        let run = chain(b, &mut placed);
+        let from = (0..order.len())
+            .find(|&k| succs(order[k]).contains(&b))
+            .unwrap_or(order.len());
+        let at = (from..order.len())
+            .find(|&k| !falls_into(order[k], order.get(k + 1)))
+            .map_or(order.len(), |k| k + 1);
+        order.splice(at..at, run);
     }
     order
 }
@@ -518,12 +603,13 @@ struct Hram {
 
 /// Chooses what to put in `free` bytes of high RAM, where `ldh` reaches a byte with one byte and
 /// cycle less. Globals are weighed by their accesses at fixed addresses, and register frames by
-/// their accesses and by the arguments callers write there, each access counted ten times per
-/// loop around it, and ten times more or less in `hot` or `cold` functions. The densest go in
-/// first while they fit; frames that never run together share bytes.
+/// their accesses and by the arguments callers write there, each access counted by the weight
+/// of its block ([`crate::freq::weights`]). The densest go in first while they fit; frames
+/// that never run together share bytes.
 fn plan_hram(
     m: &ir::Module,
     allocs: &[regalloc::Alloc],
+    weights: &[Vec<u64>],
     live: &[bool],
     free: u32,
     report: &mut Report,
@@ -534,14 +620,8 @@ fn plan_hram(
         if !live[fi] {
             continue;
         }
-        let heat = |w: u64| match f.hints.heat {
-            ir::Heat::Hot => w * 10,
-            ir::Heat::Cold => w.div_ceil(10),
-            ir::Heat::Normal => w,
-        };
         let in_memory = |r: VReg| matches!(allocs[fi].homes[r.0 as usize], Home::Mem(_));
-        for (block, depth) in f.blocks.iter().zip(regalloc::loop_depth(f)) {
-            let w = heat(10u64.pow(depth.min(4)));
+        for (block, &w) in f.blocks.iter().zip(&weights[fi]) {
             for inst in &block.insts {
                 match inst {
                     Inst::Load {
@@ -685,6 +765,8 @@ impl From<&str> for Failed {
 fn compile_with(m: &ir::Module, opts: &Options, keep_data_calls: bool) -> Result<Rom, Failed> {
     let optimized;
     let mut report = Report::default();
+    let bisect = crate::opt::Bisect::new(opts.opt_bisect);
+    let counts = opts.profile.as_deref().filter(|_| opts.opt.full());
     let m = match opts.opt {
         OptLevel::O0 => m,
         level => {
@@ -700,7 +782,7 @@ fn compile_with(m: &ir::Module, opts: &Options, keep_data_calls: bool) -> Result
                     );
                 }
             }
-            let notes = crate::opt::optimize(&mut o, level);
+            let notes = crate::opt::optimize_with(&mut o, level, counts, &bisect);
             report.notes.extend(notes.notes);
             optimized = o;
             &optimized
@@ -757,12 +839,21 @@ fn compile_with(m: &ir::Module, opts: &Options, keep_data_calls: bool) -> Result
             }
         }
     }
+    let weights: Vec<Vec<u64>> = m
+        .fns
+        .iter()
+        .map(|f| crate::freq::weights(f, counts))
+        .collect();
     let allocs: Vec<regalloc::Alloc> = m
         .fns
         .iter()
-        .map(|f| match opts.opt {
+        .zip(&weights)
+        .map(|(f, w)| match opts.opt {
             OptLevel::O0 => regalloc::naive(f),
-            _ => regalloc::allocate(f, clobbers),
+            _ if !bisect.allow(|| format!("register allocation in `{}`", f.name)) => {
+                regalloc::naive(f)
+            }
+            _ => regalloc::allocate(f, w, clobbers),
         })
         .collect();
     let fast: u32 = m
@@ -771,10 +862,11 @@ fn compile_with(m: &ir::Module, opts: &Options, keep_data_calls: bool) -> Result
         .filter(|g| g.fast)
         .map(|g| u32::from(g.size))
         .sum();
-    let plan = if opts.opt.full() {
+    let plan = if opts.opt.full() && bisect.allow(|| "high RAM placement".into()) {
         plan_hram(
             m,
             &allocs,
+            &weights,
             &live,
             u32::from(HRAM_FREE).saturating_sub(fast),
             &mut report,
@@ -971,6 +1063,21 @@ fn compile_with(m: &ir::Module, opts: &Options, keep_data_calls: bool) -> Result
     let placed = [image, hram_image];
     let save_at = frames_end;
     let optimize = opts.opt != OptLevel::O0;
+    let orders: Vec<Vec<usize>> = m
+        .fns
+        .iter()
+        .zip(&weights)
+        .zip(&live)
+        .map(|((f, w), &live)| {
+            if live && optimize && bisect.allow(|| format!("block layout in `{}`", f.name)) {
+                block_order(f, w)
+            } else {
+                (0..f.blocks.len()).collect()
+            }
+        })
+        .collect();
+    let peephole = optimize && bisect.allow(|| "peephole rewrites".into());
+    let outline = opts.opt == OptLevel::Oz && bisect.allow(|| "sharing repeated code".into());
     // Generates the program. Banked code maps the bank of the RAM images before copying them,
     // and has the trampoline routine; `wide` banks need nine bits.
     let emit = |banked: bool, wide: bool| {
@@ -1001,6 +1108,8 @@ fn compile_with(m: &ir::Module, opts: &Options, keep_data_calls: bool) -> Result
             site: (0, 0),
             outlined: Vec::new(),
             loop_heads: Vec::new(),
+            orders: orders.clone(),
+            outline,
         };
         g.items.push(Item::Piece(Piece::Fixed));
         g.startup(main, &images, opts);
@@ -1011,11 +1120,11 @@ fn compile_with(m: &ir::Module, opts: &Options, keep_data_calls: bool) -> Result
                 g.function(f);
             }
         }
-        if g.optimize {
+        if peephole {
             g.items = crate::peephole::run(std::mem::take(&mut g.items));
         }
         // Banked code shares sequences bank by bank, once the banks are known.
-        if !banked && opts.opt == OptLevel::Oz {
+        if !banked && outline {
             let first = live.iter().position(|&l| l).map(|f| g.fn_labels[f]);
             let from = g
                 .items
@@ -1119,7 +1228,7 @@ fn compile_with(m: &ir::Module, opts: &Options, keep_data_calls: bool) -> Result
                 let (gb, handler_stack) = emit(true, wide);
                 g = gb;
                 let banked = g
-                    .place(opts, handler_stack, ram, battery)
+                    .place(opts, handler_stack, ram, battery, &weights)
                     .map_err(|e| Failed(e, true))?;
                 if banked.cart.banks > 256 && !wide {
                     wide = true;
@@ -1355,6 +1464,7 @@ fn compile_with(m: &ir::Module, opts: &Options, keep_data_calls: bool) -> Result
             loops,
         },
         listing,
+        bisect: bisect.log(),
     })
 }
 
@@ -1449,6 +1559,7 @@ impl Gen<'_> {
         handler_stack: u32,
         ram: u32,
         battery: bool,
+        weights: &[Vec<u64>],
     ) -> Result<Banked, String> {
         let m = self.m;
         if opts.mbc == Some(Mbc::None) {
@@ -1482,6 +1593,7 @@ impl Gen<'_> {
             live: &live,
             main,
             code: &code,
+            weights,
             data: &data,
             floating: &floating,
             fixed,
@@ -1545,7 +1657,7 @@ impl Gen<'_> {
             retarget(items, b as u16);
         }
         retarget(&mut entries, 0);
-        if opts.opt == OptLevel::Oz {
+        if self.outline {
             for (b, items) in code_items.iter_mut().enumerate() {
                 let from = if b == 0 { prefix.unwrap_or(0) } else { 0 };
                 let (subroutines, labels) = crate::outline::run(items, from, &mut self.next_label);
@@ -2664,11 +2776,7 @@ impl Gen<'_> {
         }
         let entry = self.fn_labels[f];
         self.at(entry);
-        let order = if self.optimize {
-            block_order(func)
-        } else {
-            (0..func.blocks.len()).collect()
-        };
+        let order = std::mem::take(&mut self.orders[f]);
         for (pos, &i) in order.iter().enumerate() {
             let block = &func.blocks[i];
             self.at(block_labels[i]);

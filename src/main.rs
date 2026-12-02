@@ -18,19 +18,28 @@ const USAGE: &str = "usage: sprk check <file.spk>
        sprk run <file.spk | file.gb> [-O<level>]
        sprk size <file.spk> [-O<level>]
        sprk disasm <file.spk> [-O<level>]
-       sprk profile <file.spk> [-O<level>] [--frames <n>]
+       sprk profile <file.spk> [-O<level>] [--frames <n>] [--save <run.prof>]
        sprk debug <file.spk> [-O<level>] [--headless]
        sprk dap  (the debugger for editors, over the Debug Adapter Protocol)
        sprk lsp  (the language server for editors)
        sprk bench [dir] [--check | --save]
        sprk fmt [--check] <file.spk | dir>...
 levels: -O0 (default), -O1, -O2, -Os, -Oz, -Ocycles; pack builds at -O2 unless told
+optimizer (build, pack, run, size, disasm, profile, debug): --profile <run.prof> guides it with
+  counts `sprk profile --save` recorded; --opt-bisect=N runs only its first N steps
 limits (build, pack, run, size, disasm): --max-rom=N, --max-ram=N, --max-hram=N bytes
 controller (build, pack, run): --mbc=none|mbc1|mbc3|mbc5, else the smallest that fits
 a sprocket.toml beside the root file describes the cartridge; see the documentation";
 
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    while let Some(i) = args.iter().position(|a| a == "--profile") {
+        if i + 1 >= args.len() {
+            return usage();
+        }
+        let file = args.remove(i + 1);
+        args[i] = format!("--profile={file}");
+    }
     match args.as_slice() {
         [cmd, path] if cmd == "check" => match check(path) {
             Some(_) => ExitCode::SUCCESS,
@@ -100,7 +109,8 @@ struct Built {
     program: sprk::sema::Program,
 }
 
-fn compile(path: &str, opts: &Options, limits: &Limits) -> Option<Built> {
+/// Builds the program at `path`, guided by the profile at `profile` if one is given.
+fn compile(path: &str, opts: &Options, limits: &Limits, profile: Option<&Path>) -> Option<Built> {
     let root = Path::new(path);
     let mut opts = opts.clone();
     match sprk::manifest::beside(root, |p| std::fs::read(p)) {
@@ -111,6 +121,18 @@ fn compile(path: &str, opts: &Options, limits: &Limits) -> Option<Built> {
         }
     }
     let (files, program) = check(path)?;
+    if let Some(p) = profile {
+        let counts = std::fs::read_to_string(p)
+            .map_err(|e| format!("cannot read {}: {e}", p.display()))
+            .and_then(|text| sprk::freq::Counts::parse(&text, &files));
+        match counts {
+            Ok(c) => opts.profile = Some(std::sync::Arc::new(c)),
+            Err(msg) => {
+                eprintln!("error: {}: {msg}", p.display());
+                return None;
+            }
+        }
+    }
     let module = sprk::build::build(&files, &program);
     let rom = match sprk::codegen::compile(&module, &opts) {
         Ok(rom) => rom,
@@ -140,10 +162,24 @@ fn compile(path: &str, opts: &Options, limits: &Limits) -> Option<Built> {
     })
 }
 
-/// Reads an optimization level, a `--max-*` limit, or `--mbc=`.
-fn opt_flag(arg: &str, opts: &mut Options, limits: &mut Limits) -> bool {
+/// Reads an optimization level, a `--max-*` limit, `--mbc=`, `--opt-bisect=`, or
+/// `--profile=` (which `main` also accepts as two arguments).
+fn opt_flag(
+    arg: &str,
+    opts: &mut Options,
+    limits: &mut Limits,
+    profile: &mut Option<PathBuf>,
+) -> bool {
     if let Some(ok) = limits.flag(arg) {
         return ok;
+    }
+    if let Some(file) = arg.strip_prefix("--profile=") {
+        *profile = Some(PathBuf::from(file));
+        return !file.is_empty();
+    }
+    if let Some(n) = arg.strip_prefix("--opt-bisect=") {
+        opts.opt_bisect = n.parse().ok();
+        return opts.opt_bisect.is_some();
     }
     if let Some(name) = arg.strip_prefix("--mbc=") {
         opts.mbc = sprk::cartridge::Mbc::from_name(name);
@@ -160,6 +196,7 @@ fn build(path: &str, rest: &[String]) -> ExitCode {
     let mut out = PathBuf::from(path).with_extension("gb");
     let mut opts = Options::default();
     let mut limits = Limits::default();
+    let mut profile = None;
     let mut report = false;
     let mut i = 0;
     while i < rest.len() {
@@ -170,14 +207,17 @@ fn build(path: &str, rest: &[String]) -> ExitCode {
             }
             "--test-dump" => opts.test_dump = true,
             "--report" => report = true,
-            arg if opt_flag(arg, &mut opts, &mut limits) => {}
+            arg if opt_flag(arg, &mut opts, &mut limits, &mut profile) => {}
             _ => return usage(),
         }
         i += 1;
     }
-    let Some(Built { rom, .. }) = compile(path, &opts, &limits) else {
+    let Some(Built { rom, .. }) = compile(path, &opts, &limits, profile.as_deref()) else {
         return ExitCode::FAILURE;
     };
+    for step in &rom.bisect {
+        eprintln!("{step}");
+    }
     if report {
         if opts.opt == OptLevel::O0 {
             println!("-O0 optimizes nothing");
@@ -235,6 +275,7 @@ fn pack(path: &str, rest: &[String]) -> ExitCode {
         ..Options::default()
     };
     let mut limits = Limits::default();
+    let mut profile = None;
     let mut verify = false;
     let mut label = None;
     let mut i = 0;
@@ -249,13 +290,13 @@ fn pack(path: &str, rest: &[String]) -> ExitCode {
                 i += 1;
             }
             "--verify" => verify = true,
-            arg if opt_flag(arg, &mut opts, &mut limits) => {}
+            arg if opt_flag(arg, &mut opts, &mut limits, &mut profile) => {}
             _ => return usage(),
         }
         i += 1;
     }
     let root_str = root.to_string_lossy().into_owned();
-    let Some(Built { rom, .. }) = compile(&root_str, &opts, &limits) else {
+    let Some(Built { rom, .. }) = compile(&root_str, &opts, &limits, profile.as_deref()) else {
         return ExitCode::FAILURE;
     };
     let written = std::fs::write(&out, &rom.bytes)
@@ -332,12 +373,16 @@ fn pack(path: &str, rest: &[String]) -> ExitCode {
 fn size(path: &str, rest: &[String]) -> ExitCode {
     let mut opts = Options::default();
     let mut limits = Limits::default();
-    if !rest.iter().all(|a| opt_flag(a, &mut opts, &mut limits)) {
+    let mut profile = None;
+    if !rest
+        .iter()
+        .all(|a| opt_flag(a, &mut opts, &mut limits, &mut profile))
+    {
         return usage();
     }
     let Some(Built {
         rom, module, files, ..
-    }) = compile(path, &opts, &limits)
+    }) = compile(path, &opts, &limits, profile.as_deref())
     else {
         return ExitCode::FAILURE;
     };
@@ -409,7 +454,11 @@ fn bench(rest: &[String]) -> ExitCode {
 fn run(path: &str, rest: &[String]) -> ExitCode {
     let mut opts = Options::default();
     let mut limits = Limits::default();
-    if !rest.iter().all(|a| opt_flag(a, &mut opts, &mut limits)) {
+    let mut profile = None;
+    if !rest
+        .iter()
+        .all(|a| opt_flag(a, &mut opts, &mut limits, &mut profile))
+    {
         return usage();
     }
     let p = Path::new(path);
@@ -422,7 +471,7 @@ fn run(path: &str, rest: &[String]) -> ExitCode {
             }
         }
     } else {
-        match compile(path, &opts, &limits) {
+        match compile(path, &opts, &limits, profile.as_deref()) {
             Some(Built { rom, .. }) => rom.bytes,
             None => return ExitCode::FAILURE,
         }
@@ -536,10 +585,14 @@ fn disasm(path: &str, rest: &[String]) -> ExitCode {
         ..Options::default()
     };
     let mut limits = Limits::default();
-    if !rest.iter().all(|a| opt_flag(a, &mut opts, &mut limits)) {
+    let mut profile = None;
+    if !rest
+        .iter()
+        .all(|a| opt_flag(a, &mut opts, &mut limits, &mut profile))
+    {
         return usage();
     }
-    let Some(Built { rom, files, .. }) = compile(path, &opts, &limits) else {
+    let Some(Built { rom, files, .. }) = compile(path, &opts, &limits, profile.as_deref()) else {
         return ExitCode::FAILURE;
     };
     let lines: Vec<sprk::debug::Lines> = files
@@ -603,10 +656,16 @@ impl window::Hooks for Profiling<'_> {
 fn profile(path: &str, rest: &[String]) -> ExitCode {
     let mut opts = Options::default();
     let mut limits = Limits::default();
+    let mut profile = None;
     let mut frames = None;
+    let mut save = None;
     let mut i = 0;
     while i < rest.len() {
         match rest[i].as_str() {
+            "--save" if i + 1 < rest.len() => {
+                save = Some(PathBuf::from(&rest[i + 1]));
+                i += 1;
+            }
             "--frames" if i + 1 < rest.len() => {
                 match rest[i + 1].parse::<u32>() {
                     Ok(n) => frames = Some(n),
@@ -614,12 +673,12 @@ fn profile(path: &str, rest: &[String]) -> ExitCode {
                 }
                 i += 1;
             }
-            arg if opt_flag(arg, &mut opts, &mut limits) => {}
+            arg if opt_flag(arg, &mut opts, &mut limits, &mut profile) => {}
             _ => return usage(),
         }
         i += 1;
     }
-    let Some(built) = compile(path, &opts, &limits) else {
+    let Some(built) = compile(path, &opts, &limits, profile.as_deref()) else {
         return ExitCode::FAILURE;
     };
     let info = sprk::debug::Info::new(&built.files, &built.program, &built.module, &built.rom);
@@ -653,6 +712,13 @@ fn profile(path: &str, rest: &[String]) -> ExitCode {
         }
     }
     print!("{}", hooks.profile.report(&info));
+    if let Some(out) = save {
+        let counts = sprk::freq::Counts::from_runs(&info, &hooks.profile.runs);
+        if let Err(err) = std::fs::write(&out, counts.write(&built.files)) {
+            eprintln!("error: cannot write {}: {err}", out.display());
+            return ExitCode::FAILURE;
+        }
+    }
     ExitCode::SUCCESS
 }
 
@@ -660,15 +726,16 @@ fn profile(path: &str, rest: &[String]) -> ExitCode {
 fn debug(path: &str, rest: &[String]) -> ExitCode {
     let mut opts = Options::default();
     let mut limits = Limits::default();
+    let mut profile = None;
     let mut headless = false;
     for arg in rest {
         match arg.as_str() {
             "--headless" => headless = true,
-            a if opt_flag(a, &mut opts, &mut limits) => {}
+            a if opt_flag(a, &mut opts, &mut limits, &mut profile) => {}
             _ => return usage(),
         }
     }
-    let Some(built) = compile(path, &opts, &limits) else {
+    let Some(built) = compile(path, &opts, &limits, profile.as_deref()) else {
         return ExitCode::FAILURE;
     };
     let info = sprk::debug::Info::new(&built.files, &built.program, &built.module, &built.rom);

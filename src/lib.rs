@@ -13,6 +13,7 @@ pub mod diag;
 pub mod emu;
 pub mod escape;
 pub mod fmt;
+pub mod freq;
 pub mod ide;
 pub mod inline;
 pub mod inspect;

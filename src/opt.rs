@@ -132,16 +132,73 @@ impl std::fmt::Display for Report {
     }
 }
 
+/// `--opt-bisect=N`: numbers every optimization step (a pass on one function, one inlined
+/// call, the layout of one function's blocks, and so on) and lets only the first `N` run, so a
+/// wrong or surprising result can be traced to a single step. Without a limit every step runs.
+#[derive(Debug, Default)]
+pub struct Bisect {
+    limit: Option<u32>,
+    seen: std::cell::Cell<u32>,
+    log: std::cell::RefCell<Vec<String>>,
+}
+
+impl Bisect {
+    pub fn new(limit: Option<u32>) -> Bisect {
+        Bisect {
+            limit,
+            ..Bisect::default()
+        }
+    }
+
+    /// Whether the next step, described by `step`, may run.
+    pub fn allow(&self, step: impl FnOnce() -> String) -> bool {
+        let n = self.seen.get() + 1;
+        self.seen.set(n);
+        let Some(limit) = self.limit else {
+            return true;
+        };
+        let run = n <= limit;
+        let verb = if run { "ran" } else { "skipped" };
+        self.log
+            .borrow_mut()
+            .push(format!("{verb} step {n}: {}", step()));
+        run
+    }
+
+    /// Each step and whether it ran, when there is a limit.
+    pub fn log(&self) -> Vec<String> {
+        self.log.borrow().clone()
+    }
+}
+
 /// Optimizes the module for `level`, which must be above `-O0`.
 pub fn optimize(m: &mut Module, level: OptLevel) -> Report {
+    optimize_with(m, level, None, &Bisect::default())
+}
+
+/// Optimizes the module for `level`, guided by profile `counts` and limited by `bisect`.
+pub fn optimize_with(
+    m: &mut Module,
+    level: OptLevel,
+    counts: Option<&crate::freq::Counts>,
+    bisect: &Bisect,
+) -> Report {
     let mut report = Report::default();
     for f in &mut m.fns {
         f.vars.clear();
     }
-    local(m);
+    local(m, bisect);
     if level.full() {
-        crate::inline::run(m, level, &mut report);
+        if let Some(c) = counts {
+            for (f, text) in crate::freq::mark_heat(m, c) {
+                report.note(&f, text);
+            }
+        }
+        crate::inline::run(m, level, counts, bisect, &mut report);
         for f in &mut m.fns {
+            if !bisect.allow(|| format!("multiplications by constants in `{}`", f.name)) {
+                continue;
+            }
             let n = expand_multiplies(f, level.aim(f.hints));
             if n > 0 {
                 report.note(
@@ -150,18 +207,26 @@ pub fn optimize(m: &mut Module, level: OptLevel) -> Report {
                 );
             }
         }
-        local(m);
+        local(m, bisect);
         for f in &mut m.fns {
-            if crate::range::run(f, &mut report, false) {
+            if bisect.allow(|| format!("value ranges in `{}`", f.name))
+                && crate::range::run(f, &mut report, false)
+            {
                 while fold(f) | simplify_cfg(f) | remove_dead(f) {}
             }
-            if crate::narrow::run(f, &mut report) {
+            if bisect.allow(|| format!("narrowing in `{}`", f.name))
+                && crate::narrow::run(f, &mut report)
+            {
                 while fold(f) | simplify_cfg(f) | remove_dead(f) {}
             }
-            if crate::loops::run(f, level, &mut report) {
+            if bisect.allow(|| format!("loops in `{}`", f.name))
+                && crate::loops::run(f, level, &mut report)
+            {
                 local_one(f);
             }
-            if crate::range::run(f, &mut report, true) {
+            if bisect.allow(|| format!("value ranges after loops in `{}`", f.name))
+                && crate::range::run(f, &mut report, true)
+            {
                 while fold(f) | simplify_cfg(f) | remove_dead(f) {}
             }
         }
@@ -317,8 +382,11 @@ pub(crate) fn local_one(f: &mut Function) {
 }
 
 /// The `-O1` passes, on each function until nothing changes.
-fn local(m: &mut Module) {
+fn local(m: &mut Module, bisect: &Bisect) {
     for f in &mut m.fns {
+        if !bisect.allow(|| format!("folding and dead code in `{}`", f.name)) {
+            continue;
+        }
         constant_loads(&m.globals, f);
         while fold(f) | simplify_cfg(f) | remove_dead(f) {}
     }

@@ -125,8 +125,9 @@ pub(crate) fn loop_depth(f: &Function) -> Vec<u32> {
     depth
 }
 
-/// Allocates homes. `clobbers` tells which instructions may change `B` to `E`.
-pub fn allocate(f: &Function, clobbers: impl Fn(&Inst) -> bool) -> Alloc {
+/// Allocates homes, the registers used most in the heaviest blocks first (`weights`, from
+/// [`crate::freq::weights`]). `clobbers` tells which instructions may change `B` to `E`.
+pub fn allocate(f: &Function, weights: &[u64], clobbers: impl Fn(&Inst) -> bool) -> Alloc {
     let n = f.vregs.len();
     // `hard`: both values are needed at once. `soft`: a result and an operand of one
     // instruction, which may write its result before it finishes reading its operands. That is
@@ -141,9 +142,7 @@ pub fn allocate(f: &Function, clobbers: impl Fn(&Inst) -> bool) -> Alloc {
     };
     let mut memory = vec![false; n];
     let mut weight = vec![0u64; n];
-    let depth = loop_depth(f);
-    for (block, (out, d)) in f.blocks.iter().zip(f.live_out().into_iter().zip(depth)) {
-        let w = 10u64.pow(d.min(5));
+    for (block, (out, &w)) in f.blocks.iter().zip(f.live_out().into_iter().zip(weights)) {
         let mut live = out;
         for r in block.term.uses() {
             weight[r.0 as usize] += w;

@@ -245,6 +245,66 @@ fn profile_headless() {
 }
 
 #[test]
+fn profile_guided_builds() {
+    let path = program("pgo");
+    let src = path.to_str().unwrap();
+    let prof = path.with_extension("prof");
+    let prof = prof.to_str().unwrap();
+    let (ok, _, err) = sprk(&["profile", src, "--frames", "5", "--save", prof]);
+    assert!(ok, "{err}");
+    let text = std::fs::read_to_string(prof).unwrap();
+    assert!(
+        text.starts_with("sprocket profile 1\ngame.spk 2:"),
+        "{text}"
+    );
+    for args in [["--profile", prof], ["-O2", &format!("--profile={prof}")]] {
+        let (ok, out, err) = sprk(&["build", src, "-O2", "--report", args[0], args[1]]);
+        assert!(ok, "{err}");
+        assert!(
+            out.contains("among the hottest code in the profile"),
+            "{out}"
+        );
+    }
+    let (ok, _, err) = sprk(&["build", src, "--profile", "missing.prof"]);
+    assert!(!ok && err.contains("missing.prof"), "{err}");
+    std::fs::write(path.with_extension("bad"), "nonsense").unwrap();
+    let bad = path.with_extension("bad");
+    let (ok, _, err) = sprk(&["size", src, "--profile", bad.to_str().unwrap()]);
+    assert!(!ok && err.contains("not a profile"), "{err}");
+    let (ok, _, _) = sprk(&["build", src, "--profile"]);
+    assert!(!ok);
+    let _ = std::fs::remove_dir_all(path.parent().unwrap());
+}
+
+#[test]
+fn opt_bisect_numbers_steps() {
+    let path = program("bisect");
+    let src = path.to_str().unwrap();
+    let (ok, _, err) = sprk(&["build", src, "-O2", "--opt-bisect=3"]);
+    assert!(ok, "{err}");
+    let lines: Vec<&str> = err.lines().collect();
+    assert!(
+        lines[0].starts_with("ran step 1: folding and dead code in `"),
+        "{err}"
+    );
+    assert!(lines[2].starts_with("ran step 3: "), "{err}");
+    assert!(lines[3].starts_with("skipped step 4: "), "{err}");
+    assert!(
+        err.contains("skipped step") && err.contains("inline `bump` into `main`"),
+        "{err}"
+    );
+    assert!(
+        err.contains("block layout in `main`") && err.contains("peephole rewrites"),
+        "{err}"
+    );
+    let (ok, _, err) = sprk(&["build", src, "-O2"]);
+    assert!(ok && err.is_empty(), "{err}");
+    let (ok, _, _) = sprk(&["build", src, "--opt-bisect=x"]);
+    assert!(!ok);
+    let _ = std::fs::remove_dir_all(path.parent().unwrap());
+}
+
+#[test]
 fn debug_headless() {
     use std::io::Write;
     let dir = std::env::temp_dir().join(format!("sprk-debug-{}", std::process::id()));

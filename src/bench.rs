@@ -1,6 +1,6 @@
 //! The benchmark suite: each program in `bench/` is compiled at every optimization level and run
 //! to the end in the built-in emulator, which is deterministic, so ROM, RAM, and cycle counts
-//! are exact. `sprk bench --check` compares them with the saved baseline and fails on any that
+//! are exact. The `-O0` run is also profiled, and `-O2` and `-Os` built again with that profile. `sprk bench --check` compares them with the saved baseline and fails on any that
 //! grew, so CI catches optimizer regressions; `sprk bench --save` records new numbers.
 
 use std::fmt::Write;
@@ -8,6 +8,7 @@ use std::path::Path;
 
 use crate::codegen::{self, OptLevel, Options};
 use crate::emu::Gameboy;
+use crate::freq::Counts;
 use crate::interp::{Interp, Trace};
 use crate::json;
 
@@ -30,11 +31,45 @@ impl Measure {
     }
 }
 
-/// One program's measures at each level, in [`OptLevel::ALL`] order.
+/// How a program is built: a level, with or without the profile of its `-O0` run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Setting {
+    pub level: OptLevel,
+    pub profiled: bool,
+}
+
+impl Setting {
+    /// Every level, then `-O2` and `-Os` with a profile.
+    pub fn all() -> Vec<Setting> {
+        let plain = OptLevel::ALL.map(|level| Setting {
+            level,
+            profiled: false,
+        });
+        let profiled = [OptLevel::O2, OptLevel::Os].map(|level| Setting {
+            level,
+            profiled: true,
+        });
+        plain.into_iter().chain(profiled).collect()
+    }
+
+    /// Its flags, such as `-O2 --profile`.
+    pub fn name(self) -> String {
+        match self.profiled {
+            true => format!("{} --profile", self.level.flag()),
+            false => self.level.flag().to_string(),
+        }
+    }
+
+    fn parse(name: &str) -> Option<Setting> {
+        Setting::all().into_iter().find(|s| s.name() == name)
+    }
+}
+
+/// One program's measures with each setting, in [`Setting::all`] order.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Results {
     pub program: String,
-    pub levels: Vec<(OptLevel, Measure)>,
+    pub levels: Vec<(Setting, Measure)>,
 }
 
 /// A program is cut off after this many machine cycles.
@@ -56,33 +91,45 @@ pub fn measure(name: &str, src: &str) -> Result<Results, String> {
         .map_err(|e| format!("the interpreter stopped: {e:?}"))?
         .unwrap_or(0);
     let mut levels = Vec::new();
-    for level in OptLevel::ALL {
+    let mut counts: Option<std::sync::Arc<Counts>> = None;
+    for setting in Setting::all() {
+        let level = setting.level;
         let opts = Options {
             opt: level,
+            profile: counts.clone().filter(|_| setting.profiled),
             ..Options::default()
         };
         let rom = codegen::compile(&module, &opts)?;
-        let mut gb = Gameboy::new(rom.bytes)?;
+        let info = (level == OptLevel::O0)
+            .then(|| crate::debug::Info::new(&files, &program, &module, &rom));
+        let mut profile = crate::profile::Profile::default();
+        let mut gb = Gameboy::new(rom.bytes.clone())?;
         while !gb.idle() {
-            gb.step();
+            match &info {
+                Some(info) => profile.step(&mut gb, info),
+                None => gb.step(),
+            }
             if gb.bus.cycles / 4 > LIMIT {
                 return Err(format!(
                     "{name} {}: still running after {LIMIT} cycles",
-                    level.flag()
+                    setting.name()
                 ));
             }
+        }
+        if let Some(info) = &info {
+            counts = Some(std::sync::Arc::new(Counts::from_runs(info, &profile.runs)));
         }
         let result = u16::from_be_bytes([gb.cpu.h, gb.cpu.l]);
         if gb.cpu.b != 0 || result != expected {
             return Err(format!(
                 "{name} {}: returned {result} (status {}), but the interpreter says {expected}",
-                level.flag(),
+                setting.name(),
                 gb.cpu.b
             ));
         }
         let u = &rom.usage;
         levels.push((
-            level,
+            setting,
             Measure {
                 rom: u.rom,
                 ram: u.ram_globals + u.ram_frames + u.stack + u.hram,
@@ -131,7 +178,7 @@ pub fn to_json(all: &[Results]) -> String {
             let _ = writeln!(
                 out,
                 "    \"{}\": {{ {} }}{comma}",
-                level.flag(),
+                level.name(),
                 fields.join(", ")
             );
         }
@@ -156,8 +203,8 @@ pub fn from_json(src: &str) -> Result<Vec<Results>, String> {
             let levels = levels
                 .into_iter()
                 .map(|(flag, m)| {
-                    let level = OptLevel::from_flag(&flag)
-                        .ok_or_else(|| format!("unknown level `{flag}`"))?;
+                    let level =
+                        Setting::parse(&flag).ok_or_else(|| format!("unknown level `{flag}`"))?;
                     let get = |k: &str| {
                         m.get(k)
                             .and_then(json::Value::as_f64)
@@ -188,7 +235,7 @@ pub fn regressions(now: &[Results], baseline: &[Results]) -> Vec<String> {
         };
         for (level, m) in &r.levels {
             let Some((_, old)) = base.levels.iter().find(|(l, _)| l == level) else {
-                out.push(format!("{} {} has no baseline", r.program, level.flag()));
+                out.push(format!("{} {} has no baseline", r.program, level.name()));
                 continue;
             };
             for ((name, new), was) in Measure::NAMES.iter().zip(m.values()).zip(old.values()) {
@@ -196,7 +243,7 @@ pub fn regressions(now: &[Results], baseline: &[Results]) -> Vec<String> {
                     out.push(format!(
                         "{} {}: {name} went from {was} to {new}",
                         r.program,
-                        level.flag()
+                        level.name()
                     ));
                 }
             }
@@ -208,7 +255,7 @@ pub fn regressions(now: &[Results], baseline: &[Results]) -> Vec<String> {
 /// A table of the results, with each measure's change from the baseline when there is one.
 pub fn table(now: &[Results], baseline: &[Results]) -> String {
     let mut out = format!(
-        "{:<14} {:<9} {:>14} {:>12} {:>20}\n",
+        "{:<14} {:<15} {:>14} {:>12} {:>20}\n",
         "Program", "Level", "ROM", "RAM", "Cycles"
     );
     for r in now {
@@ -228,9 +275,9 @@ pub fn table(now: &[Results], baseline: &[Results]) -> String {
             let v = m.values();
             let _ = writeln!(
                 out,
-                "{:<14} {:<9} {:>14} {:>12} {:>20}",
+                "{:<14} {:<15} {:>14} {:>12} {:>20}",
                 r.program,
-                level.flag(),
+                level.name(),
                 cell(0, v[0]),
                 cell(1, v[1]),
                 cell(2, v[2])
@@ -249,7 +296,7 @@ mod tests {
         let src = "u8 t[20];
             u16 main() { u16 s = 0; for (u8 i = 0; i < 20; i++) { t[i] = i * 3; s += t[i]; } return s; }";
         let r = measure("t.spk", src).unwrap();
-        assert_eq!(r.levels.len(), OptLevel::ALL.len());
+        assert_eq!(r.levels.len(), Setting::all().len());
         let o0 = r.levels[0].1;
         let o2 = r.levels[2].1;
         assert!(o2.cycles < o0.cycles && o2.rom < o0.rom, "{o0:?} {o2:?}");

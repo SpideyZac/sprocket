@@ -231,6 +231,10 @@ struct Setup {
     /// Bank the ROM with each function in a bank of its own, on this controller, from this bank
     /// up.
     spread: Option<(Mbc, u16)>,
+    /// Profile counts to guide the optimizer.
+    profile: Option<std::sync::Arc<sprk::freq::Counts>>,
+    /// Run only this many optimization steps.
+    bisect: Option<u32>,
 }
 
 /// Compiles at each optimization level and runs the ROM in the built-in emulator, and at `-O0`
@@ -258,6 +262,8 @@ fn run_everywhere_with(module: &Module, setup: &Setup) -> Vec<Run> {
                             opt,
                             spread: setup.spread.map(|s| s.1),
                             mbc: setup.spread.map(|s| s.0),
+                            profile: setup.profile.clone(),
+                            opt_bisect: setup.bisect,
                             ..Options::default()
                         },
                     )
@@ -1748,6 +1754,42 @@ fn random_programs_match_interpreter_banked() {
             ..Setup::default()
         };
         let result = std::panic::catch_unwind(|| check_module_with(&compile(&src), &setup));
+        assert!(result.is_ok(), "seed {seed}:\n{src}");
+    }
+}
+
+/// Random programs again, guided by made-up profiles (some statements never run, some run
+/// very often) and stopped after a random number of optimization steps: neither may change
+/// what a program does.
+#[test]
+fn random_programs_match_interpreter_guided() {
+    let count = std::env::var("SPRK_EMU_FUZZ").map_or(15u64, |s| s.parse().expect("a count"));
+    for seed in 1..=count {
+        let src = Gen::program(seed);
+        let module = compile(&src);
+        let mut state = seed.wrapping_mul(0x2545_F491_4F6C_DD1D) | 1;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let counts: sprk::freq::Counts = module
+            .fns
+            .iter()
+            .flat_map(|f| f.blocks.iter().flat_map(|b| &b.insts))
+            .filter_map(|i| match i {
+                sprk::ir::Inst::Pos(p) => Some(*p),
+                _ => None,
+            })
+            .map(|p| (p, [0, 1, 10, 1000][next() as usize % 4]))
+            .collect();
+        let setup = Setup {
+            profile: Some(std::sync::Arc::new(counts)),
+            bisect: (seed % 3 != 0).then(|| (next() % 120) as u32),
+            ..Setup::default()
+        };
+        let result = std::panic::catch_unwind(|| check_module_with(&module, &setup));
         assert!(result.is_ok(), "seed {seed}:\n{src}");
     }
 }

@@ -33,6 +33,8 @@ pub struct Profile {
     /// Machine cycles spent on the instruction at each address, interrupt dispatch counted with
     /// the handler's entry.
     pub cycles: BTreeMap<Far, u64>,
+    /// How many times the instruction at each address ran.
+    pub runs: BTreeMap<Far, u64>,
     /// Machine cycles the CPU spent halted or stopped.
     pub idle: u64,
     /// Busy machine cycles of each finished frame.
@@ -80,6 +82,7 @@ impl Profile {
             return;
         }
         *self.cycles.entry(at).or_default() += spent;
+        *self.runs.entry(at).or_default() += 1;
         if opcode == 0xD9
             && let Some(a) = &self.active
             && gb.cpu.sp == a.sp.wrapping_add(2)

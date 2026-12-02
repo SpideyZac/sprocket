@@ -3,7 +3,9 @@
 //! Functions are visited callees first, so a callee's own calls are settled before it is copied.
 //! Each call is weighed with the cost model: a callee with a single call left always goes in
 //! (its body leaves the ROM), for size only when the call costs more than the body, and for speed
-//! when the body is small. `inline` and `noinline` decide by themselves.
+//! when the body is small. `inline` and `noinline` decide by themselves. Calls that never ran
+//! in the profile, or that only lead to a trap, are weighed for size; calls among the hottest
+//! code in the profile get twice the room, as in `hot` functions.
 //!
 //! The copy keeps the call's meaning exactly. Arguments become copies into the callee's registers
 //! and its parameter slots, evaluated where the call was; each `return` becomes a jump past the
@@ -12,8 +14,9 @@
 //! nothing of the caller's either way.
 
 use crate::cost;
+use crate::freq::{self, Counts};
 use crate::ir::*;
-use crate::opt::{Aim, OptLevel, Report};
+use crate::opt::{Aim, Bisect, OptLevel, Report};
 
 /// How many more bytes than a call costs a callee may have, when inlining for speed.
 fn speed_limit(level: OptLevel) -> u32 {
@@ -26,7 +29,13 @@ fn speed_limit(level: OptLevel) -> u32 {
 /// A caller stops taking optional inlining past this many bytes.
 const CALLER_LIMIT: u32 = 3000;
 
-pub fn run(m: &mut Module, level: OptLevel, report: &mut Report) {
+pub fn run(
+    m: &mut Module,
+    level: OptLevel,
+    counts: Option<&Counts>,
+    bisect: &Bisect,
+    report: &mut Report,
+) {
     let live = live(m);
     let mut sites = vec![0u32; m.fns.len()];
     for (f, func) in m.fns.iter().enumerate() {
@@ -37,7 +46,7 @@ pub fn run(m: &mut Module, level: OptLevel, report: &mut Report) {
     let before = sites.clone();
     for f in bottom_up(m) {
         if live[f] {
-            inline_into(m, f, level, &mut sites, report);
+            inline_into(m, f, level, counts, bisect, &mut sites, report);
         }
     }
     for (g, func) in m.fns.iter().enumerate() {
@@ -110,7 +119,15 @@ fn callees(f: &Function) -> Vec<usize> {
     out
 }
 
-fn inline_into(m: &mut Module, f: usize, level: OptLevel, sites: &mut [u32], report: &mut Report) {
+fn inline_into(
+    m: &mut Module,
+    f: usize,
+    level: OptLevel,
+    counts: Option<&Counts>,
+    bisect: &Bisect,
+    sites: &mut [u32],
+    report: &mut Report,
+) {
     let mut b = 0;
     while b < m.fns[f].blocks.len() {
         let call = m.fns[f].blocks[b]
@@ -123,14 +140,19 @@ fn inline_into(m: &mut Module, f: usize, level: OptLevel, sites: &mut [u32], rep
             })
             .filter(|&(i, g)| {
                 let caller = &m.fns[f];
+                let site = Site {
+                    calls: sites[g],
+                    weight: freq::weights(caller, counts)[b],
+                    counts,
+                };
                 decide(
                     caller,
                     &caller.blocks[b].insts[i],
                     &m.fns[g],
                     level,
-                    sites[g],
+                    site,
                     report,
-                )
+                ) && bisect.allow(|| format!("inline `{}` into `{}`", m.fns[g].name, caller.name))
             });
         // Calls left in place are skipped by splitting the block after them.
         let Some((i, g)) = call else {
@@ -168,13 +190,20 @@ fn split(f: &mut Function, b: usize, at: usize) {
     f.blocks.push(Block { insts: rest, term });
 }
 
+/// A call being weighed: how many calls its callee has left, and how often it runs.
+struct Site<'a> {
+    calls: u32,
+    weight: u64,
+    counts: Option<&'a Counts>,
+}
+
 /// Whether to inline this call, noting the reason in the report either way.
 fn decide(
     caller: &Function,
     call: &Inst,
     callee: &Function,
     level: OptLevel,
-    sites: u32,
+    site: Site,
     report: &mut Report,
 ) -> bool {
     let name = &callee.name;
@@ -206,7 +235,7 @@ fn decide(
     }
     let body = cost::function(callee).bytes;
     let overhead = cost::call_overhead(caller, call).bytes;
-    if sites == 1 {
+    if site.calls == 1 {
         report.note(
             &caller.name,
             format!("inlined `{name}`: this is its only call"),
@@ -214,11 +243,26 @@ fn decide(
         return true;
     }
     let grows = cost::function(caller).bytes + body > CALLER_LIMIT;
-    let hot = caller.hints.heat == Heat::Hot || callee.hints.heat == Heat::Hot;
-    let (yes, why) = match level.aim(caller.hints) {
+    let hot = caller.hints.heat == Heat::Hot
+        || callee.hints.heat == Heat::Hot
+        || freq::is_hot(site.weight, site.counts);
+    let cold = site.weight == 0;
+    let aim = if cold {
+        Aim::Size
+    } else {
+        level.aim(caller.hints)
+    };
+    let (yes, why) = match aim {
         _ if body <= overhead => (
             true,
             format!("its {body} bytes take no more room than the call's {overhead}"),
+        ),
+        Aim::Size if cold => (
+            false,
+            format!(
+                "its {body} bytes are more than the call's {overhead}, and the call never ran \
+                 or leads only to a trap"
+            ),
         ),
         Aim::Size => (
             false,
@@ -371,6 +415,55 @@ mod tests {
         let mut out = Vec::new();
         for_calls(f, |g| out.push(m.fns[g].name.clone()));
         out
+    }
+
+    /// A call the profile says never ran is weighed for size; one among the hottest gets twice
+    /// the room.
+    #[test]
+    fn profiles_weigh_calls() {
+        let body = "g = g ^ 5; g = g + 9; g = g - 2; g = g ^ 3; g = g + 4; g = g ^ 6; g = g + 1;";
+        let src = format!(
+            "u8 g;
+            void work() {{ {body} }}
+            void main(u8 x) {{
+                if (x == 1) {{
+                    work();
+                }}
+                work();
+                work();
+            }}"
+        );
+        let m = compile(&src);
+        let rare = SrcPos {
+            file: 0,
+            at: src.find("work();").unwrap() as u32,
+        };
+        for (rare_count, inlined) in [(0, 2), (100, 3)] {
+            let counts: Counts = m
+                .fns
+                .iter()
+                .flat_map(|f| f.blocks.iter().flat_map(|b| &b.insts))
+                .filter_map(|i| match i {
+                    Inst::Pos(p) => Some((*p, if *p == rare { rare_count } else { 100 })),
+                    _ => None,
+                })
+                .collect();
+            let mut o = m.clone();
+            let report =
+                crate::opt::optimize_with(&mut o, OptLevel::O2, Some(&counts), &Bisect::default())
+                    .to_string();
+            assert_eq!(calls(&o, "main").len(), 3 - inlined, "{report}");
+            if rare_count == 0 {
+                assert!(report.contains("the call never ran"), "{report}");
+            }
+            let main = o.fn_named("main").unwrap();
+            for x in [0, 1] {
+                let mut before = Interp::new(&m, Trace::default()).unwrap();
+                let mut after = Interp::new(&o, Trace::default()).unwrap();
+                assert_eq!(before.call(main, &[x]), after.call(main, &[x]));
+                assert_eq!(before.global(GlobalId(0)), after.global(GlobalId(0)));
+            }
+        }
     }
 
     #[test]
