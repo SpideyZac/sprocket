@@ -280,7 +280,8 @@ fn corpus_is_valid() {
 fn mutated_programs_never_panic() {
     let seeds =
         std::env::var("SPRK_FUZZ_SEEDS").map_or(4000u64, |s| s.parse().expect("a seed count"));
-    for seed in 1..=seeds {
+    let start: u64 = std::env::var("SPRK_FUZZ_START").map_or(1, |s| s.parse().expect("a seed"));
+    for seed in start..start + seeds {
         let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
         let base = CORPUS[rng.below(CORPUS.len())];
         let src = mutate(base, &mut rng);

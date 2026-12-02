@@ -1741,10 +1741,17 @@ S make(u8 k) { S r = {k, (i16)k * -3, {(u16)k << 4, 9}}; return r; }
     }
 }
 
+/// The seeds a random test tries: as many as `var` says (`default` without it), from
+/// `SPRK_FUZZ_START` (1 without it), so scheduled runs can try new programs each time.
+fn seeds(var: &str, default: u64) -> std::ops::Range<u64> {
+    let count = std::env::var(var).map_or(default, |s| s.parse().expect("a count"));
+    let start = std::env::var("SPRK_FUZZ_START").map_or(1, |s| s.parse().expect("a seed"));
+    start..start + count
+}
+
 #[test]
 fn random_programs_match_interpreter() {
-    let count = std::env::var("SPRK_EMU_FUZZ").map_or(40u64, |s| s.parse().expect("a count"));
-    for seed in 1..=count {
+    for seed in seeds("SPRK_EMU_FUZZ", 40) {
         let src = Gen::program(seed);
         let result = std::panic::catch_unwind(|| check(&src));
         assert!(result.is_ok(), "seed {seed}:\n{src}");
@@ -1755,9 +1762,8 @@ fn random_programs_match_interpreter() {
 /// functions goes through a trampoline, on each controller.
 #[test]
 fn random_programs_match_interpreter_banked() {
-    let count = std::env::var("SPRK_EMU_FUZZ").map_or(15u64, |s| s.parse().expect("a count"));
     let mbcs = [Mbc::Mbc1, Mbc::Mbc3, Mbc::Mbc5];
-    for seed in 1..=count {
+    for seed in seeds("SPRK_EMU_FUZZ", 15) {
         let src = Gen::program(seed);
         let setup = Setup {
             spread: Some((mbcs[seed as usize % 3], 1)),
@@ -1773,8 +1779,7 @@ fn random_programs_match_interpreter_banked() {
 /// what a program does.
 #[test]
 fn random_programs_match_interpreter_guided() {
-    let count = std::env::var("SPRK_EMU_FUZZ").map_or(15u64, |s| s.parse().expect("a count"));
-    for seed in 1..=count {
+    for seed in seeds("SPRK_EMU_FUZZ", 15) {
         let src = Gen::program(seed);
         let module = compile(&src);
         let mut state = seed.wrapping_mul(0x2545_F491_4F6C_DD1D) | 1;
@@ -1824,8 +1829,7 @@ fn interpret(module: &Module) -> Outcome {
 /// Optimized IR must behave like the original. No emulator, so it covers many more programs.
 #[test]
 fn random_programs_optimize_like_unoptimized() {
-    let count = std::env::var("SPRK_OPT_FUZZ").map_or(1000u64, |s| s.parse().expect("a count"));
-    for seed in 1..=count {
+    for seed in seeds("SPRK_OPT_FUZZ", 1000) {
         let src = Gen::program(seed);
         let result = std::panic::catch_unwind(|| {
             let module = compile(&src);
