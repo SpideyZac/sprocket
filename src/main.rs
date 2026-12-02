@@ -23,7 +23,7 @@ const USAGE: &str = "usage: sprk check <file.spk>
        sprk debug <file.spk> [-O<level>] [--headless]
        sprk dap  (the debugger for editors, over the Debug Adapter Protocol)
        sprk lsp  (the language server for editors)
-       sprk bench [dir] [--check | --save]
+       sprk bench [dir] [--check | --save]  (bench/ and the games in examples/ by default)
        sprk superopt <file.spk | dir>...  (searches for peephole rules; prints src/rules.rs)
        sprk fmt [--check] <file.spk | dir>...
 levels: -O0 (default), -O1, -O2, -Os, -Oz, -Ocycles; pack builds at -O2 unless told
@@ -564,19 +564,29 @@ fn size(path: &str, rest: &[String]) -> ExitCode {
 /// `baseline.json` there. `--check` fails if any measure grew; `--save` records the results.
 fn bench(rest: &[String]) -> ExitCode {
     let mut dir = PathBuf::from("bench");
+    let mut games = Some(PathBuf::from("examples"));
     let (mut check, mut save) = (false, false);
     for arg in rest {
         match arg.as_str() {
             "--check" => check = true,
             "--save" => save = true,
-            a if !a.starts_with('-') => dir = PathBuf::from(a),
+            a if !a.starts_with('-') => {
+                dir = PathBuf::from(a);
+                games = None;
+            }
             _ => return usage(),
         }
     }
     if check && save {
         return usage();
     }
-    let results = match sprk::bench::measure_dir(&dir) {
+    let measured = sprk::bench::measure_dir(&dir).and_then(|mut all| {
+        if let Some(games) = &games {
+            all.extend(sprk::bench::measure_games(games)?);
+        }
+        Ok(all)
+    });
+    let results = match measured {
         Ok(r) => r,
         Err(err) => {
             eprintln!("error: {err}");

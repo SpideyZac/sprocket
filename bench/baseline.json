@@ -68,5 +68,35 @@
     "-Ocycles": { "rom": 1936, "ram": 370, "cycles": 1261973 },
     "-O2 --profile": { "rom": 1936, "ram": 370, "cycles": 1261973 },
     "-Os --profile": { "rom": 1936, "ram": 370, "cycles": 1261973 }
+  },
+  "adventure/": {
+    "-O0": { "rom": 33158, "ram": 1189, "cycles": 7633336 },
+    "-O1": { "rom": 9498, "ram": 518, "cycles": 2563351 },
+    "-O2": { "rom": 8117, "ram": 533, "cycles": 2039984 },
+    "-Os": { "rom": 8180, "ram": 536, "cycles": 2135948 },
+    "-Oz": { "rom": 7731, "ram": 536, "cycles": 2765162 },
+    "-Ocycles": { "rom": 8494, "ram": 531, "cycles": 2042830 },
+    "-O2 --profile": { "rom": 8291, "ram": 533, "cycles": 2039802 },
+    "-Os --profile": { "rom": 8291, "ram": 533, "cycles": 2039802 }
+  },
+  "platformer/": {
+    "-O0": { "rom": 33161, "ram": 1621, "cycles": 6283705 },
+    "-O1": { "rom": 9086, "ram": 910, "cycles": 1657674 },
+    "-O2": { "rom": 7632, "ram": 909, "cycles": 1268187 },
+    "-Os": { "rom": 7632, "ram": 909, "cycles": 1268187 },
+    "-Oz": { "rom": 6989, "ram": 909, "cycles": 1646567 },
+    "-Ocycles": { "rom": 8183, "ram": 917, "cycles": 1252862 },
+    "-O2 --profile": { "rom": 7634, "ram": 909, "cycles": 1260612 },
+    "-Os --profile": { "rom": 7634, "ram": 909, "cycles": 1260612 }
+  },
+  "puzzle/": {
+    "-O0": { "rom": 27599, "ram": 1145, "cycles": 5275488 },
+    "-O1": { "rom": 5969, "ram": 468, "cycles": 689017 },
+    "-O2": { "rom": 5099, "ram": 483, "cycles": 480026 },
+    "-Os": { "rom": 5087, "ram": 483, "cycles": 480026 },
+    "-Oz": { "rom": 4919, "ram": 483, "cycles": 614891 },
+    "-Ocycles": { "rom": 5984, "ram": 491, "cycles": 474851 },
+    "-O2 --profile": { "rom": 5111, "ram": 483, "cycles": 480283 },
+    "-Os --profile": { "rom": 5095, "ram": 483, "cycles": 480283 }
   }
 }

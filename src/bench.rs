@@ -1,7 +1,10 @@
 //! The benchmark suite: each program in `bench/` is compiled at every optimization level and run
 //! to the end in the built-in emulator, which is deterministic, so ROM, RAM, and cycle counts
-//! are exact. The `-O0` run is also profiled, and `-O2` and `-Os` built again with that profile. `sprk bench --check` compares them with the saved baseline and fails on any that
-//! grew, so CI catches optimizer regressions; `sprk bench --save` records new numbers.
+//! are exact. Games (folders with a `game.spk`, such as those in `examples/`) never end, so they
+//! play their screenshot scripts instead, and their cycles are the ones the CPU was not halted.
+//! The `-O0` run is also profiled, and `-O2` and `-Os` built again with that profile.
+//! `sprk bench --check` compares them with the saved baseline and fails on any that grew, so CI
+//! catches optimizer regressions; `sprk bench --save` records new numbers.
 
 use std::fmt::Write;
 use std::path::Path;
@@ -19,7 +22,7 @@ pub struct Measure {
     pub rom: u32,
     /// Bytes of work RAM and high RAM: globals, frames, and stack.
     pub ram: u32,
-    /// Machine cycles from power on until `main` returns.
+    /// Machine cycles from power on until `main` returns; for a game, the cycles it was busy.
     pub cycles: u64,
 }
 
@@ -143,8 +146,113 @@ pub fn measure(name: &str, src: &str) -> Result<Results, String> {
     })
 }
 
-/// Measures every `.spk` file in `dir`, in name order.
+/// Compiles a game at every level and plays its screenshot scripts, from `shots/` beside `root`,
+/// counting the cycles the CPU was not halted. Its name is its folder's, with a `/`.
+pub fn measure_game(root: &Path) -> Result<Results, String> {
+    let dir = root.parent().unwrap_or(Path::new("."));
+    let name = format!(
+        "{}/",
+        dir.file_name()
+            .map_or("game".into(), |n| n.to_string_lossy())
+    );
+    let (files, diags) = crate::load::load(root, |p| std::fs::read(p))
+        .map_err(|e| format!("cannot read {}: {e}", root.display()))?;
+    let (program, sema) = crate::sema::check(&files);
+    if let Some((file, d)) = diags.iter().chain(&sema).next() {
+        return Err(d.render(&files[*file].path.display().to_string(), &files[*file].src));
+    }
+    let module = crate::build::build(&files, &program);
+    let mut scripts = Vec::new();
+    for path in crate::testing::scripts(root) {
+        let text = std::fs::read_to_string(&path)
+            .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        scripts.push(crate::testing::parse(&text).map_err(|e| format!("{}: {e}", path.display()))?);
+    }
+    if scripts.is_empty() {
+        return Err(format!("{name} has no scripts in shots/ to play"));
+    }
+    let mut levels = Vec::new();
+    let mut counts: Option<std::sync::Arc<Counts>> = None;
+    for setting in Setting::all() {
+        let opts = Options {
+            opt: setting.level,
+            profile: counts.clone().filter(|_| setting.profiled),
+            ..Options::default()
+        };
+        let rom = codegen::compile(&module, &opts)?;
+        let info = (setting.level == OptLevel::O0)
+            .then(|| crate::debug::Info::new(&files, &program, &module, &rom));
+        let mut profile = crate::profile::Profile::default();
+        let mut busy = 0;
+        for steps in &scripts {
+            let mut gb = Gameboy::new(rom.bytes.clone())?;
+            for (_, step) in steps {
+                match step {
+                    crate::testing::Step::Wait(n) => {
+                        for _ in 0..*n {
+                            gb.bus.ppu.frame_done = false;
+                            let end = gb.bus.cycles + crate::emu::FRAME_CYCLES;
+                            while !gb.bus.ppu.frame_done && gb.bus.cycles < end {
+                                match &info {
+                                    Some(info) => profile.step(&mut gb, info),
+                                    None => {
+                                        let (pc, waiting) =
+                                            (gb.cpu.pc, gb.cpu.halted || gb.cpu.stopped);
+                                        let before = gb.bus.cycles;
+                                        gb.step();
+                                        if !(waiting && gb.cpu.pc == pc) {
+                                            busy += (gb.bus.cycles - before) / 4;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    crate::testing::Step::Hold(b) => gb.set_buttons(*b),
+                    crate::testing::Step::Shot(_) => {}
+                }
+            }
+        }
+        if let Some(info) = &info {
+            busy = profile.cycles.values().sum();
+            counts = Some(std::sync::Arc::new(Counts::from_runs(info, &profile.runs)));
+        }
+        let u = &rom.usage;
+        levels.push((
+            setting,
+            Measure {
+                rom: u.rom,
+                ram: u.ram_globals + u.ram_frames + u.stack + u.hram,
+                cycles: busy,
+            },
+        ));
+    }
+    Ok(Results {
+        program: name,
+        levels,
+    })
+}
+
+/// Measures every `.spk` file in `dir`, then every game folder in it, in name order.
 pub fn measure_dir(dir: &Path) -> Result<Vec<Results>, String> {
+    let mut all = measure_programs(dir)?;
+    all.extend(measure_games(dir)?);
+    Ok(all)
+}
+
+/// Measures every game folder (one with a `game.spk`) in `dir`, in name order.
+pub fn measure_games(dir: &Path) -> Result<Vec<Results>, String> {
+    let mut roots: Vec<_> = std::fs::read_dir(dir)
+        .map_err(|e| format!("cannot read {}: {e}", dir.display()))?
+        .flatten()
+        .map(|e| e.path().join("game.spk"))
+        .filter(|p| p.is_file())
+        .collect();
+    roots.sort();
+    roots.iter().map(|r| measure_game(r)).collect()
+}
+
+fn measure_programs(dir: &Path) -> Result<Vec<Results>, String> {
     let mut paths: Vec<_> = std::fs::read_dir(dir)
         .map_err(|e| format!("cannot read {}: {e}", dir.display()))?
         .flatten()
@@ -314,6 +422,53 @@ mod tests {
         );
         assert_eq!(regressions(&all, &[]), ["t.spk has no baseline"]);
         assert!(table(&worse, &all).contains("(+0.0%)") || table(&worse, &all).contains("(+"));
+    }
+
+    #[test]
+    fn games_count_busy_cycles_over_their_scripts() {
+        let dir = std::env::temp_dir().join(format!("sprk-bench-{}", std::process::id()));
+        let game = dir.join("spin");
+        std::fs::create_dir_all(game.join("shots")).unwrap();
+        // Busy only while A is held: a game that waits in `halt` otherwise.
+        std::fs::write(
+            game.join("game.spk"),
+            "import \"std/gb.spk\";
+            u8 frames; u16 work;
+            interrupt(vblank) void tick() { frames++; }
+            void main() {
+                IE = { .vblank = true }; enable_interrupts();
+                while (true) {
+                    halt();
+                    P1 = 0x10;
+                    if ((P1 & 1) == 0) { for (u8 i = 0; i < 200; i++) { work++; } }
+                }
+            }",
+        )
+        .unwrap();
+        std::fs::write(
+            game.join("shots/idle.txt"),
+            "wait 5
+",
+        )
+        .unwrap();
+        let idle = measure_dir(&dir).unwrap();
+        std::fs::write(
+            game.join("shots/idle.txt"),
+            "hold a
+wait 5
+",
+        )
+        .unwrap();
+        let busy = measure_games(&dir).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(idle[0].program, "spin/");
+        assert_eq!(idle[0].levels.len(), Setting::all().len());
+        for ((_, quiet), (_, working)) in idle[0].levels.iter().zip(&busy[0].levels) {
+            assert!(
+                quiet.cycles < 2_000 && working.cycles > 5 * 2_000,
+                "{quiet:?} {working:?}"
+            );
+        }
     }
 
     #[test]
