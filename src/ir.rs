@@ -742,6 +742,16 @@ impl Module {
         self.fns.iter().position(|f| f.name == name).map(FnId)
     }
 
+    /// The program with `f` as its entry point in place of `main`, to run a test.
+    pub fn with_entry(&self, f: FnId) -> Module {
+        let mut m = self.clone();
+        if let Some(main) = m.fn_named("main") {
+            m.fns[main.0].name = "main (replaced by a test)".into();
+        }
+        m.fns[f.0].name = "main".into();
+        m
+    }
+
     pub fn global_named(&self, name: &str) -> Option<GlobalId> {
         self.globals
             .iter()

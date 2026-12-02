@@ -16,6 +16,7 @@ const USAGE: &str = "usage: sprk check <file.spk>
        sprk build <file.spk> [-o <out.gb>] [-O<level>] [--report] [--test-dump]
        sprk pack <file.spk | dir> [-o <out.gb>] [-O<level>] [--verify] [--label <out.svg>]
        sprk run <file.spk | file.gb> [-O<level>]
+       sprk test <file.spk | dir> [-O<level>] [--update]  (test functions and shots/*.txt)
        sprk size <file.spk> [-O<level>]
        sprk disasm <file.spk> [-O<level>]
        sprk profile <file.spk> [-O<level>] [--frames <n>] [--save <run.prof>]
@@ -48,6 +49,7 @@ fn main() -> ExitCode {
         },
         [cmd, path, rest @ ..] if cmd == "build" => build(path, rest),
         [cmd, path, rest @ ..] if cmd == "pack" => pack(path, rest),
+        [cmd, path, rest @ ..] if cmd == "test" => test(path, rest),
         [cmd, path, rest @ ..] if cmd == "run" => run(path, rest),
         [cmd, path, rest @ ..] if cmd == "size" => size(path, rest),
         [cmd, path, rest @ ..] if cmd == "disasm" => disasm(path, rest),
@@ -124,16 +126,7 @@ fn compile(path: &str, opts: &Options, limits: &Limits, profile: Option<&Path>) 
     }
     let (files, program) = check(path)?;
     if let Some(p) = profile {
-        let counts = std::fs::read_to_string(p)
-            .map_err(|e| format!("cannot read {}: {e}", p.display()))
-            .and_then(|text| sprk::freq::Counts::parse(&text, &files));
-        match counts {
-            Ok(c) => opts.profile = Some(std::sync::Arc::new(c)),
-            Err(msg) => {
-                eprintln!("error: {}: {msg}", p.display());
-                return None;
-            }
-        }
+        opts.profile = Some(load_profile(p, &files)?);
     }
     let module = sprk::build::build(&files, &program);
     let rom = match sprk::codegen::compile(&module, &opts) {
@@ -162,6 +155,176 @@ fn compile(path: &str, opts: &Options, limits: &Limits, profile: Option<&Path>) 
         files,
         program,
     })
+}
+
+/// Reads the profile at `p`, printing what is wrong with it.
+fn load_profile(p: &Path, files: &[SourceFile]) -> Option<std::sync::Arc<sprk::freq::Counts>> {
+    let counts = std::fs::read_to_string(p)
+        .map_err(|e| format!("cannot read {}: {e}", p.display()))
+        .and_then(|text| sprk::freq::Counts::parse(&text, files));
+    match counts {
+        Ok(c) => Some(std::sync::Arc::new(c)),
+        Err(msg) => {
+            eprintln!("error: {}: {msg}", p.display());
+            None
+        }
+    }
+}
+
+/// The root file `path` means: the file itself, or the `main` file of the folder's manifest.
+fn root_of(path: &str) -> Option<PathBuf> {
+    let dir = Path::new(path);
+    if !dir.is_dir() {
+        return Some(dir.to_path_buf());
+    }
+    let manifest = match sprk::manifest::beside(&dir.join("x.spk"), |p| std::fs::read(p)) {
+        Ok(m) => m,
+        Err(msg) => {
+            eprintln!("error: {msg}");
+            return None;
+        }
+    };
+    match &manifest.main {
+        Some(main) => Some(dir.join(main)),
+        None => {
+            eprintln!(
+                "error: {} names no `main` file",
+                dir.join(sprk::manifest::FILE).display()
+            );
+            None
+        }
+    }
+}
+
+/// Runs the program's `test` functions and its screenshot scripts in the emulator.
+fn test(path: &str, rest: &[String]) -> ExitCode {
+    let Some(root) = root_of(path) else {
+        return ExitCode::FAILURE;
+    };
+    let mut opts = Options::default();
+    let mut limits = Limits::default();
+    let mut profile = None;
+    let mut update = false;
+    for arg in rest {
+        if arg == "--update" {
+            update = true;
+        } else if !opt_flag(arg, &mut opts, &mut limits, &mut profile) {
+            return usage();
+        }
+    }
+    if let Err(msg) = sprk::manifest::beside(&root, |p| std::fs::read(p)).map(|m| {
+        m.apply(&root, &mut opts);
+    }) {
+        eprintln!("error: {msg}");
+        return ExitCode::FAILURE;
+    }
+    let root_str = root.to_string_lossy().into_owned();
+    let Some((files, program)) = check(&root_str) else {
+        return ExitCode::FAILURE;
+    };
+    if let Some(p) = &profile {
+        match load_profile(p, &files) {
+            Some(c) => opts.profile = Some(c),
+            None => return ExitCode::FAILURE,
+        }
+    }
+    let module = sprk::build::build(&files, &program);
+    let (mut passed, mut failed) = (0, 0);
+    let mut report = |ok: bool, line: String| {
+        println!("{line}");
+        if ok {
+            passed += 1;
+        } else {
+            failed += 1;
+        }
+    };
+    for f in sprk::testing::tests(&program) {
+        let name = &program.fns[f].name;
+        match sprk::testing::run_test(&files, &program, &module, f, &opts) {
+            Ok(None) => report(true, format!("test {name} ... ok")),
+            Ok(Some(why)) => report(false, format!("test {name} ... FAILED: {why}")),
+            Err(msg) => report(false, format!("test {name} ... FAILED: {msg}")),
+        }
+    }
+    let scripts = sprk::testing::scripts(&root);
+    let slashes = |p: &Path| p.display().to_string().replace('\\', "/");
+    if !scripts.is_empty() {
+        let rom = match sprk::codegen::compile(&module, &opts) {
+            Ok(rom) => rom,
+            Err(msg) => {
+                eprintln!("error: {msg}");
+                return ExitCode::FAILURE;
+            }
+        };
+        let dir = sprk::testing::shots_dir(&root);
+        let mut names: Vec<String> = Vec::new();
+        for script in &scripts {
+            let shown = slashes(script);
+            let steps = std::fs::read_to_string(script)
+                .map_err(|e| format!("cannot read it: {e}"))
+                .and_then(|text| sprk::testing::parse(&text));
+            let steps = match steps {
+                Ok(steps) => steps,
+                Err(msg) => {
+                    report(false, format!("{shown} ... FAILED: {msg}"));
+                    continue;
+                }
+            };
+            let mut clash = None;
+            for (n, step) in &steps {
+                if let sprk::testing::Step::Shot(name) = step {
+                    if names.contains(name) {
+                        clash = Some(format!("line {n}: shot `{name}` is taken already"));
+                    }
+                    names.push(name.clone());
+                }
+            }
+            if let Some(msg) = clash {
+                report(false, format!("{shown} ... FAILED: {msg}"));
+                continue;
+            }
+            match sprk::testing::run_script(&rom, &steps, &dir, update) {
+                Ok(shots) => {
+                    for (name, shot) in shots {
+                        let pic = slashes(&dir.join(format!("{name}.png")));
+                        match shot {
+                            sprk::testing::Shot::Matched => {
+                                report(true, format!("{shown}: {name} ... ok"))
+                            }
+                            sprk::testing::Shot::Written => report(
+                                true,
+                                format!(
+                                    "{shown}: {name} ... wrote {pic}; look at it, then commit it"
+                                ),
+                            ),
+                            sprk::testing::Shot::Differs(n) => report(
+                                false,
+                                format!(
+                                    "{shown}: {name} ... FAILED: {n} pixels differ from {pic}; \
+                                     the screen is in {name}.actual.png beside it (--update \
+                                     accepts it)"
+                                ),
+                            ),
+                        }
+                    }
+                }
+                Err(msg) => report(false, format!("{shown} ... FAILED: {msg}")),
+            }
+        }
+    }
+    if passed + failed == 0 {
+        println!(
+            "no tests: mark functions `test`, or put scripts in {}",
+            slashes(&sprk::testing::shots_dir(&root))
+        );
+    } else {
+        println!("{passed} passed, {failed} failed");
+    }
+    if failed == 0 {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
 }
 
 /// Reads an optimization level, a `--max-*` limit, `--mbc=`, `--opt-bisect=`, or

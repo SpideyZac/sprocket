@@ -47,6 +47,8 @@ pub enum AttrKind {
     /// `cycles(n)` or `bytes(n)`: the most a function may take. `None` when the limit is not a
     /// plain number.
     Budget(BudgetKind, Option<u64>),
+    /// `test`: `sprk test` runs the function on its own.
+    Test,
 }
 
 impl AttrKind {
@@ -63,6 +65,7 @@ impl AttrKind {
             AttrKind::Bank(_) => "bank",
             AttrKind::Budget(BudgetKind::Cycles, _) => "cycles",
             AttrKind::Budget(BudgetKind::Bytes, _) => "bytes",
+            AttrKind::Test => "test",
         }
     }
 }

@@ -128,6 +128,8 @@ pub struct FnInfo {
     pub budget: Budget,
     /// The ROM bank from `bank(n)`.
     pub bank: Option<u16>,
+    /// A `test` function, which `sprk test` runs in place of `main`.
+    pub test: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -543,6 +545,7 @@ struct Checker<'a> {
     sram_globals: Vec<Option<Span>>,
     /// Per function and per global: the ROM bank from `bank(n)`.
     fn_banks: Vec<Option<u16>>,
+    fn_tests: Vec<bool>,
     global_banks: Vec<Option<u16>>,
     /// Converted assets by file and call position, so each converts once.
     assets: HashMap<(usize, usize), Val>,
@@ -590,6 +593,7 @@ impl<'a> Checker<'a> {
             fast_globals: Vec::new(),
             sram_globals: Vec::new(),
             fn_banks: Vec::new(),
+            fn_tests: Vec::new(),
             global_banks: Vec::new(),
             assets: HashMap::new(),
             diags: Vec::new(),
@@ -741,6 +745,7 @@ impl<'a> Checker<'a> {
         let mut fast = None;
         let mut sram = None;
         let mut bank = None;
+        let mut test = false;
         let mut seen: Vec<&'static str> = Vec::new();
         for attr in &item.attrs {
             let word = attr.kind.keyword();
@@ -820,6 +825,13 @@ impl<'a> Checker<'a> {
                     }
                 }
                 (_, ItemKind::Fn(f)) => match &attr.kind {
+                    AttrKind::Test if f.interrupt.is_some() => {
+                        self.error("an interrupt handler cannot be a test", span)
+                    }
+                    AttrKind::Test if f.name.name == "main" => {
+                        self.error("`main` cannot be a test", span)
+                    }
+                    AttrKind::Test => test = true,
                     AttrKind::Inline if f.interrupt.is_some() => self.error(
                         "an interrupt handler is never called, so it cannot be `inline`",
                         span,
@@ -865,6 +877,7 @@ impl<'a> Checker<'a> {
                 self.fn_hints.push(hints);
                 self.fn_budgets.push(budget);
                 self.fn_banks.push(bank);
+                self.fn_tests.push(test);
             }
             ItemKind::Global(_) => {
                 self.fast_globals.push(fast);
@@ -931,6 +944,7 @@ impl<'a> Checker<'a> {
         self.handles = vec![None; self.fns.len()];
         for i in 0..self.fn_decls.len() {
             self.handler(i);
+            self.test_sig(i);
         }
         for i in 0..self.fn_decls.len() {
             self.check_fn(i);
@@ -990,13 +1004,42 @@ impl<'a> Checker<'a> {
         });
     }
 
+    /// Checks a `test` function's declaration: it runs in place of `main`, and passes when it
+    /// returns `true` or returns nothing.
+    fn test_sig(&mut self, id: usize) {
+        if !self.fn_tests[id] {
+            return;
+        }
+        let decl = self.fn_decls[id];
+        self.in_file_of(Def::Fn(id), |cx| {
+            let sig = cx.sig(id);
+            if !sig.params.is_empty() {
+                cx.error("a test cannot take parameters", decl.name.span.clone());
+            }
+            if !matches!(sig.ret, Ty::Void | Ty::Bool | Ty::Error) {
+                cx.error_help(
+                    "a test must return `void` or `bool`",
+                    decl.ret.span.clone(),
+                    "a test passes when it returns `true` or nothing, and fails when it returns \
+                     `false` or traps",
+                );
+            }
+        });
+    }
+
     /// Functions keep their locals at fixed addresses, so a function a handler runs must never
     /// be running outside it, and handlers cannot let other interrupts in while they run.
     fn check_handler_calls(&mut self) {
-        let main = match self.peek_root_main() {
+        // Tests run in place of `main`, so what they run counts as running outside handlers.
+        let mut main = match self.peek_root_main() {
             Some(m) => self.reach(m),
             None => vec![false; self.fns.len()],
         };
+        for t in (0..self.fns.len()).filter(|&t| self.fn_tests[t]) {
+            for (m, r) in main.iter_mut().zip(self.reach(t)) {
+                *m |= r;
+            }
+        }
         let mut reported = vec![false; self.fns.len()];
         let mut checked = vec![false; self.fns.len()];
         for h in 0..self.fns.len() {
@@ -1153,6 +1196,7 @@ impl<'a> Checker<'a> {
                     hints: self.fn_hints[id],
                     budget: self.fn_budgets[id].clone(),
                     bank: self.fn_banks[id],
+                    test: self.fn_tests[id],
                 }
             })
             .collect();
@@ -4659,6 +4703,37 @@ void main() {
         assert_eq!(program.fns[1].hints, FnHints::default());
         assert!(program.globals[0].fast);
         assert!(!program.globals[1].fast);
+    }
+
+    #[test]
+    fn tests_are_checked() {
+        let (files, _) = load_mem(&[(
+            "main.spk",
+            "test bool t() { return true; }
+             test void u() {}
+             struct test { u8 a; }
+             test x;
+             u8 f(test t) { return t.a; }
+             void main() {}",
+        )]);
+        let (program, diags) = check(&files);
+        assert!(diags.is_empty(), "{diags:?}");
+        assert!(program.fns[0].test && program.fns[1].test && !program.fns[2].test);
+        fails(
+            "test u8 t() { return 1; }",
+            "a test must return `void` or `bool`",
+        );
+        fails("test void t(u8 a) {}", "a test cannot take parameters");
+        fails(
+            "interrupt(vblank) test void t() {}",
+            "an interrupt handler cannot be a test",
+        );
+        fails("test void main() {}", "`main` cannot be a test");
+        fails("test void x;", "only functions can be `test`");
+        fails(
+            "u8 n; void f() { n++; } interrupt(vblank) void v() { f(); } test void t() { f(); }",
+            "`f` runs both in interrupt handler `v` and outside it",
+        );
     }
 
     #[test]

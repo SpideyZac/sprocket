@@ -44,6 +44,7 @@ pub mod song;
 pub mod stdlib;
 pub mod superopt;
 pub mod syntax;
+pub mod testing;
 pub mod timing;
 pub mod xml;
 pub mod zlib;

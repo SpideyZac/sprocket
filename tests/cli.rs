@@ -305,6 +305,92 @@ fn opt_bisect_numbers_steps() {
 }
 
 #[test]
+fn test_runs_tests_and_shots() {
+    let path = program("test");
+    let dir = path.parent().unwrap().to_path_buf();
+    std::fs::write(
+        &path,
+        "import \"std/gb.spk\";
+        u8 twice(u8 v) { return v * 2; }
+        test bool doubles() { return twice(4) == 8; }
+        test bool wrong() { return twice(1) == 3; }
+        test void out_of_bounds() { u8 a[2] = {1, 2}; a[twice(1)] = 0; }
+        void main() {
+            BGP = { .c0 = Shade.Black, .c1 = Shade.Black, .c2 = Shade.Black, .c3 = Shade.Black };
+            if (pad_buttons()) { BGP = {}; }
+            while (true) {}
+        }
+        bool pad_buttons() { return false; }",
+    )
+    .unwrap();
+    std::fs::create_dir_all(dir.join("shots")).unwrap();
+    std::fs::write(
+        dir.join("shots/start.txt"),
+        "wait 5
+shot dark
+",
+    )
+    .unwrap();
+    let p = path.to_str().unwrap();
+    let (ok, out, err) = sprk(&["test", p]);
+    assert!(!ok, "{out}{err}");
+    assert!(out.contains("test doubles ... ok"), "{out}");
+    assert!(
+        out.contains("test wrong ... FAILED: returned false"),
+        "{out}"
+    );
+    assert!(
+        out.contains("test out_of_bounds ... FAILED: trapped at") && out.contains("game.spk:5"),
+        "{out}"
+    );
+    assert!(out.contains("dark ... wrote"), "{out}");
+    assert!(out.contains("2 passed, 2 failed"), "{out}");
+    let picture = std::fs::read(dir.join("shots/dark.png")).unwrap();
+    let image = sprk::png::decode(&picture).unwrap();
+    assert!(
+        image.pixels.iter().all(|p| *p == [0, 0, 0, 255]),
+        "a black screen"
+    );
+    // The picture now matches, at another level too.
+    let (_, out, _) = sprk(&["test", p, "-O2"]);
+    assert!(out.contains("dark ... ok"), "{out}");
+    // A different screen fails and is kept beside the picture; --update takes it.
+    std::fs::write(
+        dir.join("shots/start.txt"),
+        "shot dark
+",
+    )
+    .unwrap();
+    let (_, out, _) = sprk(&["test", p]);
+    assert!(
+        out.contains("dark ... FAILED: 23040 pixels differ"),
+        "{out}"
+    );
+    assert!(dir.join("shots/dark.actual.png").exists());
+    let (_, out, _) = sprk(&["test", p, "--update"]);
+    assert!(out.contains("dark ... wrote"), "{out}");
+    assert!(!dir.join("shots/dark.actual.png").exists());
+    let (_, out, _) = sprk(&["test", p]);
+    assert!(out.contains("dark ... ok"), "{out}");
+    std::fs::write(
+        dir.join("shots/start.txt"),
+        "press a
+",
+    )
+    .unwrap();
+    let (ok, out, _) = sprk(&["test", p]);
+    assert!(
+        !ok && out.contains("line 1: unknown command `press a`"),
+        "{out}"
+    );
+    std::fs::remove_dir_all(dir.join("shots")).unwrap();
+    std::fs::write(&path, "void main() {}").unwrap();
+    let (ok, out, _) = sprk(&["test", p]);
+    assert!(ok && out.contains("no tests"), "{out}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
 fn superopt_prints_a_rule_table() {
     let path = program("superopt");
     let (ok, out, err) = sprk(&["superopt", path.to_str().unwrap()]);

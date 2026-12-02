@@ -245,6 +245,15 @@ impl Parser<'_> {
         self.last_error_at = Some(self.cur);
     }
 
+    /// Whether `test` here starts a function: `test void f(` or `test T f(`.
+    fn test_attr(&self) -> bool {
+        match self.nth(1) {
+            Some(T::KwVoid) => true,
+            Some(T::Ident) => self.nth(2) == Some(T::Ident) && self.nth(3) == Some(T::LParen),
+            _ => false,
+        }
+    }
+
     fn item(&mut self) {
         let cp = self.checkpoint();
         let public = self.cur;
@@ -287,6 +296,12 @@ impl Parser<'_> {
                     self.bump();
                     self.expr();
                     self.expect(T::RParen, "`)`");
+                    self.finish();
+                }
+                // `test` is a name elsewhere; before a function's return type it is an attribute.
+                Some(T::Ident) if self.text(0) == "test" && self.test_attr() => {
+                    self.start(N::Attr);
+                    self.bump();
                     self.finish();
                 }
                 _ => break,

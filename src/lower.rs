@@ -134,6 +134,7 @@ impl Cx<'_> {
                             .and_then(|l| l.token(T::Int))
                             .and_then(|t| parse_int(self.text(t)));
                         match self.text(a.tokens().next()?) {
+                            "test" => AttrKind::Test,
                             "cycles" => AttrKind::Budget(BudgetKind::Cycles, n),
                             "bytes" => AttrKind::Budget(BudgetKind::Bytes, n),
                             _ => AttrKind::Bank(n),
