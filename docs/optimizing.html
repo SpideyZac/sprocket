@@ -1,0 +1,145 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Optimizing - Sprocket</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header><div class="bar">
+  <a class="name" href="index.html">Sprocket</a>
+  <nav>
+    <a href="index.html">Start</a>
+    <a href="tutorial.html">Tutorial</a>
+    <a href="language.html">Language</a>
+    <a href="c.html">From C</a>
+    <a href="hardware.html">Hardware</a>
+    <a href="optimizing.html" aria-current="page">Optimizing</a>
+    <a href="library.html">Library</a>
+    <a href="tools.html">Tools</a>
+  </nav>
+</div></header>
+<main>
+
+<h1>Optimizing</h1>
+<p class="lead">How to make a program smaller or faster, and how to see what the compiler did. Optimizations never change what a program does: the test suite runs random programs at every level in two emulators and compares each with a reference interpreter.</p>
+
+<h2 id="levels">Levels</h2>
+<p>Every command that builds takes a level; <code>sprk pack</code> builds at <code>-O2</code> unless told otherwise, and the manifest's <code>opt</code> sets it for a game.</p>
+<ul>
+  <li><code>-O0</code> (the default) gives every value its own RAM bytes and calls runtime routines for multiplication by variables, division, and variable shifts. It is simple and slow, and what the debugger shows best.</li>
+  <li><code>-O1</code> folds constants, removes dead code and unused constant data, keeps values in CPU registers, overlays the RAM of functions that never run together, lays blocks out for fallthrough, and runs a peephole pass.</li>
+  <li><code>-O2</code> adds the full pipeline, for speed: inlining weighed by a cost model, value ranges (array bounds checks proven unneeded go, 16-bit values that never pass 255 become bytes), loop unrolling, moving invariant work out of loops, counters that count down to <code>dec</code> and <code>jr nz</code>, multiplications by constants as shifts and adds, and the busiest globals and frames in high RAM.</li>
+  <li><code>-Os</code> runs the same pipeline but inlines only where code does not grow, does not unroll loops, and multiplies by constants with shifts and adds only where that is no bigger than a call.</li>
+  <li><code>-Oz</code> is <code>-Os</code> that also takes slower code for smaller: instruction sequences repeated across the program become shared subroutines, each copy a call.</li>
+  <li><code>-Ocycles</code> spends more ROM than <code>-O2</code> to save cycles: larger inlining and unrolling limits.</li>
+</ul>
+<p>From <code>-O1</code> up, the last step rewrites instruction sequences with rules a superoptimizer found and proved equivalent over every input.</p>
+<p>One function can differ from the rest with attributes (at <code>-O2</code> and above): <code>optimize(size)</code> or <code>optimize(speed)</code>, <code>hot</code> or <code>cold</code>, and <code>inline</code> or <code>noinline</code>. See <a href="language.html#optimization-attributes">the language guide</a>.</p>
+
+<h2 id="report">What the optimizer did</h2>
+<p><code>sprk build --report</code> lists, function by function, what each pass did and, where it held back, why:</p>
+<pre><code>$ sprk build examples/snake.spk -O2 --report
+place_food:
+  kept the call to `random`: 178 more bytes than the call, over the limit of 40 (4 times)
+reset:
+  inlined `clear_screen`: this is its only call
+  removed 7 array bounds checks: indexes proven in range
+  narrowed 9 16-bit values to 8 bits: they never pass 255
+  moved the test of 4 loops to their bottom
+  placed its 2 bytes of registers in high RAM</code></pre>
+<p><code>sprk disasm</code> shows the code itself, each run of instructions under the source line it came from; in the editor, hovering on a line shows the same.</p>
+
+<h2 id="size">Where the bytes go</h2>
+<p><code>sprk size</code> shows where the ROM and RAM go: totals, then each module, function, and global, then each function's budgets.</p>
+<pre><code>$ sprk size examples/snake.spk -O2
+ROM        3079 of 32768 bytes: 336 header, 51 startup, 589 runtime, 1952 code, 0 shared, 151 data
+RAM         150 of 8192 bytes: 128 globals, 12 frames (42 if none overlapped), 10 stack
+High RAM     23 of 99 bytes for variables
+
+Function                 Module                 Code  Frame
+main                     examples/snake.spk      843   4+5h
+put_glyph                std/gb.spk              284  8+11h
+...</code></pre>
+<p>A frame of <code>4+5h</code> is 4 bytes of work RAM and 5 of high RAM. Frames of functions that are never active at the same time share their bytes, which is why 42 bytes of frames take 12.</p>
+<p>Whole programs can have limits: <code>--max-rom=N</code>, <code>--max-ram=N</code> (work RAM: globals, frames, and the stack), and <code>--max-hram=N</code>, in bytes, fail the build when it uses more.</p>
+
+<h2 id="budgets">Budgets</h2>
+<p>A function can carry budgets: <code>cycles(n)</code>, the most machine cycles (four clock ticks each) one call may take, and <code>bytes(n)</code>, the most ROM its code may take. For an interrupt handler, <code>cycles(n)</code> covers the whole interrupt: the dispatch, saving and restoring registers, and the handler. Vertical blanking lasts 1,140 machine cycles.</p>
+<pre><code class="program">import "std/gb.spk";
+
+u8 frames;
+
+// The vblank handler must fit in vertical blanking, and stay small.
+cycles(1140) bytes(64)
+interrupt(vblank) void tick() {
+    frames++;
+}
+
+void main() {
+    IE = { .vblank = true };
+    enable_interrupts();
+    while (frames &lt; 60) {
+        halt();
+    }
+}</code></pre>
+<p>Budgets are checked against the compiled code, at the level it is built at, by every command that builds and by the editor:</p>
+<ul>
+  <li>Code bigger than <code>bytes(n)</code> is an error, and so is code whose fastest path from entry to return is slower than <code>cycles(n)</code>.</li>
+  <li>Code whose slowest path may be slower than <code>cycles(n)</code> gets a warning, and so does code with no telling how slow it can be: a loop with no bound the compiler can see, or a <code>halt</code>, which waits as long as the next interrupt takes. A loop has a bound when a counter steps by a constant each time round and is compared with something the loop leaves alone, as in <code>for (u8 i = 0; i &lt; n; i++)</code>; array bounds checks count too.</li>
+</ul>
+<p>A budget is also a quick way to ask what something costs: give a function <code>cycles(1)</code>, and the error says how many cycles a call takes at least. In the editor, hovering on a function shows its bytes and cycles.</p>
+
+<h2 id="profiling">Profiling</h2>
+<p><code>sprk profile</code> plays the program in the window, showing in its title how busy the CPU was each second, and when the window closes prints where the machine cycles went. <code>--frames N</code> runs N frames with no window.</p>
+<pre><code>$ sprk profile examples/snake.spk -O2 --frames 300
+300 frames; machine cycles, 17556 to a frame, 1140 of them vertical blanking
+busy 17441 cycles a frame on average (99.3%), at most 17558 (100.0%, frame 294)
+halted 0 cycles, busy 5232513
+
+code                               cycles   share
+main                              4940019   94.4%  examples/snake.spk:116
+reset                              190546    3.6%  examples/snake.spk:79
+...
+
+hottest lines
+  93.8%  std/gb.spk:97           ###################  while (LY != 144) {}
+  ...</code></pre>
+<p>It shows how busy each frame was (on average and at worst), the cycles of each function and runtime routine, each interrupt handler's runs (average and longest, from dispatch to <code>reti</code>), and the hottest source lines. Cycles spent halted count apart. Here, snake waits for vblank by watching <code>LY</code>, so it is never idle; a game that <code>halt</code>s between frames shows its true load as "busy".</p>
+<p>A frame busier than 17,556 cycles means the game has dropped a frame. Check the worst frame at <code>-O0</code> as well as the level you ship at, since tests and debugging use it.</p>
+
+<h3 id="pgo">Guiding the optimizer with a profile</h3>
+<p>Without a profile, the optimizer guesses how often code runs from loop depth and the <code>hot</code> and <code>cold</code> attributes. A recorded run is better:</p>
+<pre><code>sprk profile mygame -O2 --save run.prof    # play the game the way players will
+sprk build mygame -O2 --profile run.prof    # build with what was measured</code></pre>
+<p>Counts steer inlining, which values get CPU registers and high RAM, block layout (the likelier way falls through, and code that never ran moves out of the way), and which functions share a bank. Functions the run never reached count as cold. Counts are kept by line and column, so after an edit, statements that moved are left to the guesses: record again after big changes.</p>
+
+<h2 id="bisect">Finding an optimizer bug</h2>
+<p>If a program behaves differently at <code>-O2</code> than at <code>-O0</code>, that is a compiler bug. <code>--opt-bisect=N</code> runs only the optimizer's first N steps and lists them:</p>
+<pre><code>$ sprk build game.spk -O2 --opt-bisect=3
+ran step 1: folding and dead code in `random`
+ran step 2: folding and dead code in `set`
+ran step 3: folding and dead code in `occupied`
+skipped step 4: folding and dead code in `place_food`
+...</code></pre>
+<p>Halve N until the program works, and the step after the largest N that works is the one at fault. Please <a href="https://github.com/SpideyZac/sprocket/issues/new?template=miscompilation.yml">report it</a> with that step and the program.</p>
+
+<h2 id="cheap">Writing fast code</h2>
+<ul>
+  <li>Prefer <code>u8</code>. The CPU is 8-bit; every 16-bit operation is two or more.</li>
+  <li>Avoid <code>/</code> and <code>%</code> in per-frame code, except by powers of two, which are shifts. Keep a second counter instead, or subtract in a loop (see the <a href="hardware.html#cycles">cost table</a>).</li>
+  <li>Make array element sizes powers of two, or sums of few of them, so indexing is shifts and adds.</li>
+  <li>Put the few globals that every frame touches in <code>fast_ram</code>, or let <code>-O2</code> choose.</li>
+  <li>Keep interrupt handlers to copying prepared data, with a <code>cycles</code> budget.</li>
+  <li>Measure before and after: <code>sprk profile --frames N</code> and <code>sprk size</code>.</li>
+</ul>
+
+<h2 id="bench">Benchmarks</h2>
+<p><code>sprk bench</code> runs the programs in <code>bench/</code> and the games in <code>examples/</code> at every level in the built-in emulator, and shows ROM, RAM, and cycles against <code>bench/baseline.json</code>; games are measured by the cycles they are busy over their screenshot scripts. <code>--check</code> fails if any number grew, and CI runs it, so an optimizer change that makes code bigger or slower fails unless the new baseline (<code>--save</code>) is committed with it.</p>
+<p><code>sprk superopt</code> regenerates the superoptimizer's rules from the benchmarks and examples: it finds instruction sequences that compiled code uses, searches for shorter or faster equivalents, and proves each over every input with a model of the CPU checked against the emulator.</p>
+
+<footer>Sprocket is licensed under Apache-2.0. <a href="https://github.com/SpideyZac/sprocket">Source on GitHub</a>.</footer>
+</main>
+</body>
+</html>

@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Sprocket language guide</title>
+<title>Language guide - Sprocket</title>
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
@@ -11,14 +11,19 @@
   <a class="name" href="index.html">Sprocket</a>
   <nav>
     <a href="index.html">Start</a>
+    <a href="tutorial.html">Tutorial</a>
     <a href="language.html" aria-current="page">Language</a>
+    <a href="c.html">From C</a>
+    <a href="hardware.html">Hardware</a>
+    <a href="optimizing.html">Optimizing</a>
+    <a href="library.html">Library</a>
     <a href="tools.html">Tools</a>
   </nav>
 </div></header>
 <main>
 
 <h1>Language guide</h1>
-<p class="lead">Sprocket reads like C. This page covers what it has, and where it deliberately differs.</p>
+<p class="lead">Everything the language has, with an example of each. Coming from C? <a href="c.html">Sprocket for C programmers</a> lists every difference.</p>
 
 <h2>Types</h2>
 <table>
@@ -155,7 +160,7 @@ void main() {
   <li>Taking <code>&amp;x</code> of a possibly unassigned local zeroes it at its declaration.</li>
 </ul>
 
-<h2>Hardware</h2>
+<h2 id="hardware">Hardware</h2>
 <p>Memory-mapped hardware is ordinary typed data placed at an address with <code>at</code>. Every access to it happens exactly as written: one access per source access, in order, never removed.</p>
 <pre><code class="program">enum Shade { White, Light, Dark, Black }
 
@@ -192,7 +197,7 @@ void main() {
   <li><code>oam_dma(&amp;shadow)</code> copies 160 bytes from a global into OAM with the DMA unit, in about 160 machine cycles, as sprites need each frame. The global starts at a multiple of 256. Outside interrupt handlers, interrupts wait until the copy is done.</li>
 </ul>
 
-<h2>Assets</h2>
+<h2 id="assets">Assets</h2>
 <pre><code>const u8 HERO[][16] = tiles("hero.png");         // every 8x8 tile, in reading order
 const u8 TALL[][16] = tiles("hero.png", 16);     // 8x16 blocks: top tile, then bottom
 const u8 BG_TILES[][16] = tileset("title.png");  // the image's distinct tiles
@@ -209,7 +214,7 @@ const u8 WALK[][2] = animation("hero.json", "walk"); // frame, frames shown; per
   <li>Tiled maps must be orthogonal with 8x8 tiles. A tile's index is its number within its tileset, and empty cells are 0. With several tile layers, name one: <code>tilemap("level1.tmx", "Ground")</code>. Layers saved as CSV, XML, or Base64 (plain, zlib, or gzip) all work, and infinite maps cover all their chunks.</li>
 </ul>
 
-<h2>Interrupts</h2>
+<h2 id="interrupts">Interrupts</h2>
 <pre><code class="program">bits Ints: u8 { bool vblank; bool stat; bool timer; bool serial; bool joypad; u8 _ : 3; }
 Ints IE at(0xFFFF);
 Ints IF at(0xFF0F);
@@ -237,7 +242,7 @@ void main() {
   <li>Interrupts turn off when <code>main</code> returns.</li>
 </ul>
 
-<h2>Optimization attributes</h2>
+<h2 id="optimization-attributes">Optimization attributes</h2>
 <pre><code class="program">fast_ram u8 frames; // in high RAM, reached with the shorter ldh
 
 inline u8 clamp8(u8 v) { if (v &gt; 100) { return 100; } return v; }
@@ -250,10 +255,10 @@ void main() { load_level(); move_objects(); show_menu(); frames = clamp8(frames)
   <li>Attributes go before a function or global, in any order, after <code>public</code>.</li>
   <li><code>fast_ram</code> places a global in high RAM, where reading and writing it is faster and smaller. It works at every optimization level. High RAM has 99 bytes for variables; <code>const</code> and <code>at</code> globals cannot be <code>fast_ram</code>, and <code>oam_dma</code> cannot copy from one.</li>
   <li><code>inline</code> and <code>noinline</code> make the optimizer always or never copy a function into its callers. <code>hot</code> and <code>cold</code> say a function runs often or rarely, and <code>optimize(speed)</code> or <code>optimize(size)</code> overrides the optimization goal for one function. These guide <code>-O2</code>, <code>-Os</code>, <code>-Oz</code>, and <code>-Ocycles</code>; lower levels ignore them.</li>
-  <li><code>cycles(n)</code> and <code>bytes(n)</code> are budgets: the most machine cycles a call of the function (or, for an interrupt handler, the whole interrupt) may take, and the most bytes of ROM its code may take. They hold at every level; the compiler checks them against the code it produced (see <a href="tools.html#budgets">Budgets</a>). Elsewhere, <code>cycles</code> and <code>bytes</code> are ordinary names.</li>
+  <li><code>cycles(n)</code> and <code>bytes(n)</code> are budgets: the most machine cycles a call of the function (or, for an interrupt handler, the whole interrupt) may take, and the most bytes of ROM its code may take. They hold at every level; the compiler checks them against the code it produced (see <a href="optimizing.html#budgets">budgets</a>). Elsewhere, <code>cycles</code> and <code>bytes</code> are ordinary names.</li>
 </ul>
 
-<h2>Saves</h2>
+<h2 id="saves">Saves</h2>
 <pre><code class="program">sram u16 best;
 sram u8 unlocked[8];
 u16 score;
@@ -271,7 +276,7 @@ void main() {
   <li><code>save()</code> takes thousands of cycles, so it cannot run in an interrupt handler. Globals placed <code>at</code> cartridge RAM (from <code>0xA000</code>) must stay clear of the two copies, at <code>0xA000</code> and <code>0xB000</code>.</li>
 </ul>
 
-<h2>Banks</h2>
+<h2 id="banks">Banks</h2>
 <pre><code class="program">bank(2) const u8 LEVEL[4] = {1, 2, 3, 4};
 bank(2) u8 level_at(u8 i) { return LEVEL[i]; }
 u8 first;
@@ -285,7 +290,7 @@ void main() { first = level_at(1); }</code></pre>
   <li>One function sees at most bank 0 and one other bank, about 32 KiB, so read big tables from separate functions.</li>
 </ul>
 
-<h2>Modules</h2>
+<h2 id="modules">Modules</h2>
 <pre><code>// player.spk
 public struct Player { u8 x; u8 y; }
 public Player player_new() { Player p = {80, 72}; return p; }
@@ -296,34 +301,48 @@ import "player.spk";
 void main() { Player p = player_new(); }</code></pre>
 <p>Each file is a module. <code>import</code> paths are relative to the importing file, and bring in only the <code>public</code> items of that file. Paths starting <code>std/</code> name the standard library built into <code>sprk</code>, such as <code>import "std/gb.spk";</code> for the hardware registers. A file's own items shadow imported ones; a name defined by two imported files is an error only where it is used.</p>
 
-<h2>Standard library</h2>
-<p>Built into <code>sprk</code> and written in Sprocket; import what you use, and functions you never call cost nothing.</p>
-<table>
-  <tr><th>Module</th><th>Has</th></tr>
-  <tr><td><code>std/gb.spk</code></td><td>Every hardware register as typed data (<code>LCDC</code>, <code>STAT</code>, palettes, scrolling, the window, the timer, sound, <code>IE</code>/<code>IF</code>), <code>TILES</code>, <code>MAP</code>, <code>OAM</code>, and <code>wait_vblank</code>, <code>lcd_off</code>, <code>read_pad</code>, <code>put_glyph</code>, <code>clear_screen</code>, <code>vram_put</code>.</td></tr>
-  <tr><td><code>std/sprite.spk</code></td><td><code>shadow_oam</code>, <code>sprite_put</code>, <code>sprite_move</code>, <code>sprite_hide</code>, <code>sprites_hide_all</code>, and <code>sprites_flush</code> (OAM DMA, once per vblank).</td></tr>
-  <tr><td><code>std/input.spk</code></td><td><code>pad_update</code> and the buttons <code>pad_held</code>, <code>pad_pressed</code>, <code>pad_released</code>.</td></tr>
-  <tr><td><code>std/text.spk</code></td><td>An 8x8 ASCII font: <code>font_load</code>, <code>print(x, y, "TEXT")</code>, <code>print_u16</code>.</td></tr>
-  <tr><td><code>std/math.spk</code></td><td><code>rand</code>, <code>rand_below</code>, <code>rand_seed</code>, <code>sin</code>/<code>cos</code> (256 steps per turn), min, max, clamp, and abs.</td></tr>
-  <tr><td><code>std/sound.spk</code></td><td>Music from <code>song("x.uge")</code>: <code>sound_on</code>, <code>music_start</code>, <code>music_tick</code> (once per frame), <code>music_stop</code>, <code>music_mute</code> to free a channel, and the effects <code>sfx_tone</code> and <code>sfx_noise</code>.</td></tr>
-  <tr><td><code>std/collide.spk</code></td><td><code>Rect</code>, <code>overlaps</code>, <code>contains</code>.</td></tr>
-</table>
+<h2 id="tests">Tests</h2>
+<pre><code class="program">u8 clamp(u8 v, u8 hi) {
+    if (v &gt; hi) {
+        return hi;
+    }
+    return v;
+}
 
-<h2>For C programmers</h2>
-<table>
-  <tr><th>C</th><th>Sprocket</th></tr>
-  <tr><td>Undefined overflow, uninitialized reads</td><td>Overflow wraps; reading an unassigned local is a compile error.</td></tr>
-  <tr><td>Implicit narrowing</td><td>Needs a cast.</td></tr>
-  <tr><td><code>if (x)</code> on integers</td><td>Conditions must be <code>bool</code>: <code>if (x != 0)</code>.</td></tr>
-  <tr><td><code>x = y = 0</code>, <code>a[i++]</code></td><td>Assignments and <code>++</code> are statements.</td></tr>
-  <tr><td><code>p-&gt;x</code>, <code>p + 1</code></td><td><code>p.x</code>; no pointer arithmetic.</td></tr>
-  <tr><td>Switch fallthrough</td><td>None; list values with <code>case A, B:</code>.</td></tr>
-  <tr><td><code>#include</code>, headers</td><td><code>import "file.spk";</code> and <code>public</code>.</td></tr>
-  <tr><td>Octal <code>010</code></td><td>An error.</td></tr>
-  <tr><td>Operator precedence</td><td>As in C, so <code>a &amp; MASK != 0</code> still needs parentheses.</td></tr>
-</table>
+test bool clamp_stops_at_the_limit() {
+    return clamp(200, 100) == 100 &amp;&amp; clamp(5, 100) == 5;
+}
 
-<p><code>union</code> and <code>asm</code> are reserved for later milestones.</p>
+test void clamp_of_the_limit_is_the_limit() {
+    u8 hi = clamp(100, 100);
+}
+
+void main() {}</code></pre>
+<ul>
+  <li><code>test</code> before a function makes it a test, which <code>sprk test</code> runs in the emulator in place of <code>main</code>, from power-on. A test takes no parameters and returns <code>bool</code> or <code>void</code>.</li>
+  <li>A test passes when it returns <code>true</code> or returns nothing. It fails when it returns <code>false</code>, traps (an index out of bounds, say), or runs longer than ten seconds of Game Boy time.</li>
+  <li>Only the root file's tests run. From <code>-O1</code> up, a build leaves them out, like every function <code>main</code> never reaches.</li>
+  <li>Screenshot scripts play the whole program; see <a href="tools.html#testing">testing</a>.</li>
+</ul>
+
+<h2 id="library">Standard library</h2>
+<p>Built into <code>sprk</code> and written in Sprocket: <code>std/gb.spk</code> (the hardware), <code>std/sprite.spk</code>, <code>std/input.spk</code>, <code>std/text.spk</code>, <code>std/math.spk</code>, <code>std/sound.spk</code>, and <code>std/collide.spk</code>. Import what you use; functions you never call cost nothing. The <a href="library.html">library reference</a> lists everything in them.</p>
+
+<h2>Reserved words</h2>
+<p><code>union</code> and <code>asm</code> are reserved: neither is in the language, and neither can name anything, so a future version could add them without breaking programs.</p>
+
+<h2 id="stability">Stability</h2>
+<p>From 1.0, Sprocket follows <a href="https://semver.org">semantic versioning</a>. Within a major version:</p>
+<ul>
+  <li>A program that compiles keeps compiling, and keeps doing the same thing: the same results, the same hardware accesses in the same order. A program that is rejected may become accepted.</li>
+  <li>The standard library's public items keep their names and meanings; new ones may be added, so a name of your own may come to shadow one, which is allowed.</li>
+  <li>The command line keeps its commands and options, and the manifest its keys. The formats of saves, profiles, and screenshot scripts stay readable.</li>
+  <li>What is not promised: the exact code, size, and cycles a program compiles to, which improve between releases (budgets may need adjusting); the text of messages and reports; and anything only reached through Rust, since the compiler's library interface is internal.</li>
+  <li>The one exception is a bug fix: if the compiler accepted a program the language rules forbid, or compiled one to code that does something other than what the rules say, the fix ships in a minor release and the <a href="https://github.com/SpideyZac/sprocket/blob/master/CHANGELOG.md">changelog</a> says so.</li>
+</ul>
+<p>Changes to the language go through a written proposal first; <a href="https://github.com/SpideyZac/sprocket/blob/master/CONTRIBUTING.md">the contribution guide</a> describes how.</p>
+
+<footer>Sprocket is licensed under Apache-2.0. <a href="https://github.com/SpideyZac/sprocket">Source on GitHub</a>.</footer>
 </main>
 </body>
 </html>

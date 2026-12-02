@@ -1,0 +1,93 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Hardware primer - Sprocket</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header><div class="bar">
+  <a class="name" href="index.html">Sprocket</a>
+  <nav>
+    <a href="index.html">Start</a>
+    <a href="tutorial.html">Tutorial</a>
+    <a href="language.html">Language</a>
+    <a href="c.html">From C</a>
+    <a href="hardware.html" aria-current="page">Hardware</a>
+    <a href="optimizing.html">Optimizing</a>
+    <a href="library.html">Library</a>
+    <a href="tools.html">Tools</a>
+  </nav>
+</div></header>
+<main>
+
+<h1>Hardware primer</h1>
+<p class="lead">What the original Game Boy is, in the terms a Sprocket program sees it. Everything here is reached through <code>std/gb.spk</code>, which declares each register as a typed global.</p>
+
+<h2>The machine</h2>
+<table>
+  <tr><th>Part</th><th>What it has</th></tr>
+  <tr><td>CPU</td><td>The SM83, a relative of the Z80, running 1,048,576 machine cycles a second. Its registers are 8 bits wide, with some 16-bit pairs; it has no multiply or divide instruction.</td></tr>
+  <tr><td>Work RAM</td><td>8 KiB at <code>0xC000</code>: globals, function frames, and the stack.</td></tr>
+  <tr><td>High RAM</td><td>127 bytes at <code>0xFF80</code>, reached by shorter, faster instructions. <code>fast_ram</code> globals and the optimizer's busiest values go here.</td></tr>
+  <tr><td>Video RAM</td><td>8 KiB at <code>0x8000</code>: tiles and two background maps.</td></tr>
+  <tr><td>OAM</td><td>160 bytes at <code>0xFE00</code>: the 40 sprites.</td></tr>
+  <tr><td>Cartridge</td><td>ROM, 32 KiB visible at once, more through bank switching; optionally RAM, kept by a battery.</td></tr>
+  <tr><td>Screen</td><td>160 by 144 pixels, four shades of grey (green, on the original), redrawn 59.7 times a second.</td></tr>
+</table>
+
+<h2>Pictures are tiles</h2>
+<p>Nothing is drawn pixel by pixel. The screen is built from <em>tiles</em>, 8 by 8 pixels with 2 bits each (16 bytes), stored in <code>TILES</code>. Colors 0 to 3 go through a <em>palette</em> to shades: <code>BGP</code> for the background, <code>OBP0</code> and <code>OBP1</code> for sprites.</p>
+<ul>
+  <li>The <strong>background</strong> is a 32 by 32 map of tile numbers, <code>MAP</code> (or <code>MAP_HI</code>, chosen by <code>LCDC.bg_map_hi</code>). The screen shows a 20 by 18 tile part of it, from pixel (<code>SCX</code>, <code>SCY</code>), wrapping around the edges: change those two registers to scroll.</li>
+  <li>The <strong>window</strong> is a second layer from the other map, covering the screen right and down from (<code>WX - 7</code>, <code>WY</code>). It does not scroll, so it suits a status bar or a message box. <code>LCDC.win_on</code> shows it.</li>
+  <li><strong>Sprites</strong> (objects) are 40 entries in <code>OAM</code>, each a position, a tile, and flags for flipping, palette, and priority. Color 0 is transparent. At most 10 show on one line. Their coordinates are offset: the screen's top left is <code>x = 8, y = 16</code>, and <code>y = 0</code> hides a sprite. <code>std/sprite.spk</code> hides the offset.</li>
+</ul>
+<p>Tiles 0 to 255 at <code>0x8000</code> serve sprites; the background uses them too when <code>LCDC.tiles_lo</code> is set, which is the simple choice. Asset functions such as <code>tiles("hero.png")</code> make tile data from images at compile time.</p>
+
+<h2>A frame, and when you may draw</h2>
+<p>The picture processor draws 154 lines a frame, each 114 machine cycles, 17,556 in all. <code>LY</code> says which line it is on.</p>
+<table>
+  <tr><th>Lines</th><th>What happens</th><th>VRAM</th><th>OAM</th></tr>
+  <tr><td>0 to 143</td><td>Each line: search OAM for its sprites (20 cycles), draw (43 or more), then rest (hblank).</td><td>Closed while drawing</td><td>Closed while searching and drawing</td></tr>
+  <tr><td>144 to 153</td><td><strong>Vblank</strong>: nothing is drawn, for 1,140 cycles.</td><td>Open</td><td>Open</td></tr>
+</table>
+<p>While VRAM is closed, writes to it are lost and reads give <code>0xFF</code>. So:</p>
+<ul>
+  <li>Change the screen in vblank. An <code>interrupt(vblank)</code> handler starts as it begins; its work must be done 1,140 cycles later, including the interrupt's own entry. Give it a budget, <code>cycles(1140)</code>, and the compiler checks the fastest path, and warns about a slower one that may not fit.</li>
+  <li>Do the thinking outside the handler, and leave it only copying: prepared sprites through <code>sprites_flush()</code> (OAM DMA, about 160 cycles), and a few changed map entries.</li>
+  <li>Fill VRAM in bulk with the LCD off. It may only be turned off during vblank, which <code>lcd_off()</code> waits for, and the screen is blank meanwhile, so do it while loading.</li>
+  <li>For one write at any time, <code>vram_put()</code> repeats it until it sticks.</li>
+</ul>
+
+<h2 id="cycles">Cycles, and what costs them</h2>
+<p>A frame is 17,556 machine cycles. A game that takes longer for a frame's work drops a frame: it slows down, and its timing is no longer the same at every optimization level. Rough costs:</p>
+<table>
+  <tr><th>Operation</th><th>Machine cycles</th></tr>
+  <tr><td>An 8-bit add or compare in registers</td><td>1 or 2</td></tr>
+  <tr><td>Reading or writing a global</td><td>3 to 4 (high RAM), 4 to 5 (work RAM)</td></tr>
+  <tr><td>A call and return</td><td>10 or more, plus the arguments</td></tr>
+  <tr><td>Multiplying by a power of two</td><td>A shift: 2 per bit</td></tr>
+  <tr><td>Multiplying by a variable</td><td>A runtime routine: about 300, and 90 more for each bit of the multiplier (up to its highest set bit)</td></tr>
+  <tr><td>Dividing, or <code>%</code>, by anything but a power of two</td><td>A runtime routine: about 3,700</td></tr>
+  <tr><td>Shifting by a variable amount</td><td>A runtime routine: about 100, and 40 more for each bit shifted</td></tr>
+</table>
+<p>So avoid <code>/</code> and <code>%</code> in code that runs every frame: count with a second variable, or subtract in a loop. Unoptimized code, <code>-O0</code>, is often two to four times slower than <code>-O2</code>; <code>sprk profile</code> shows how busy each frame is (see <a href="optimizing.html#profiling">profiling</a>).</p>
+
+<h2>Interrupts</h2>
+<p>Five events can interrupt the CPU: <code>vblank</code>, <code>stat</code> (a chosen line, or a drawing mode), <code>timer</code>, <code>serial</code>, and <code>joypad</code>. A function marked <code>interrupt(vblank)</code> handles one; <code>IE</code> picks which are enabled, <code>enable_interrupts()</code> turns them on, and <code>halt()</code> sleeps until the next one, which saves battery and keeps a game in step with the screen. See <a href="language.html#interrupts">the language guide</a>.</p>
+
+<h2>Buttons</h2>
+<p>Eight buttons, read through <code>P1</code> in two groups of four. <code>read_pad()</code> reads both into one byte, one bit per button: <code>RIGHT LEFT UP DOWN A B SELECT START</code>. <code>std/input.spk</code> keeps the buttons held, newly pressed, and newly released; call <code>pad_update()</code> once a frame.</p>
+
+<h2>Sound</h2>
+<p>Four channels: two square waves (the first with a frequency sweep), a programmable wave, and noise, mixed to two outputs. <code>std/sound.spk</code> plays hUGETracker songs and sound effects; a song needs <code>music_tick</code> once a frame.</p>
+
+<h2>Cartridges</h2>
+<p>The CPU sees 32 KiB of ROM: bank 0 at <code>0x0000</code>, and one other 16 KiB bank at <code>0x4000</code>. A memory bank controller on the cartridge maps banks in on request, and can add battery-backed RAM at <code>0xA000</code>. Sprocket picks the controller and places code and data in banks itself (see <a href="language.html#banks">banks</a>); <code>sram</code> globals and <code>save()</code> use the battery RAM (see <a href="language.html#saves">saves</a>).</p>
+
+<footer>Sprocket is licensed under Apache-2.0. <a href="https://github.com/SpideyZac/sprocket">Source on GitHub</a>.</footer>
+</main>
+</body>
+</html>

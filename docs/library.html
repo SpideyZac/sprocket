@@ -1,0 +1,162 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Standard library - Sprocket</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header><div class="bar">
+  <a class="name" href="index.html">Sprocket</a>
+  <nav>
+    <a href="index.html">Start</a>
+    <a href="tutorial.html">Tutorial</a>
+    <a href="language.html">Language</a>
+    <a href="c.html">From C</a>
+    <a href="hardware.html">Hardware</a>
+    <a href="optimizing.html">Optimizing</a>
+    <a href="library.html" aria-current="page">Library</a>
+    <a href="tools.html">Tools</a>
+  </nav>
+</div></header>
+<main>
+
+<h1>Standard library</h1>
+<p class="lead">Seven modules, built into <code>sprk</code> and written in Sprocket. Import a module by its path, <code>import "std/gb.spk";</code>. Functions you never call, and data nothing reads, take no ROM from <code>-O1</code> up.</p>
+
+<h2 id="gb"><code>std/gb.spk</code>: the hardware</h2>
+<p>Every hardware register as a typed global placed <code>at</code> its address, so reading and writing one is a hardware access, in order, never removed. The <a href="hardware.html">hardware primer</a> explains what they do.</p>
+<h3>Video</h3>
+<table>
+  <tr><th>Item</th><th>What it is</th></tr>
+  <tr><td><code>Lcdc LCDC</code></td><td>LCD control, <code>0xFF40</code>: <code>bits Lcdc</code> with <code>bg_on</code>, <code>obj_on</code>, <code>tall_objs</code> (8×16 sprites), <code>bg_map_hi</code>, <code>tiles_lo</code> (background tiles from <code>0x8000</code>), <code>win_on</code>, <code>win_map_hi</code>, <code>lcd_on</code>.</td></tr>
+  <tr><td><code>Stat STAT</code></td><td>LCD status, <code>0xFF41</code>: <code>bits Stat</code> with the read-only <code>mode</code> (<code>enum Mode { HBlank, VBlank, Search, Transfer }</code>) and <code>lyc</code> (<code>LY == LYC</code>), and <code>ints</code>, the four sources of the <code>stat</code> interrupt.</td></tr>
+  <tr><td><code>u8 LY</code>, <code>u8 LYC</code></td><td>The line being drawn, and the line to compare it with.</td></tr>
+  <tr><td><code>u8 SCX</code>, <code>u8 SCY</code></td><td>The background's scroll position.</td></tr>
+  <tr><td><code>u8 WX</code>, <code>u8 WY</code></td><td>The window's position: its left edge is at <code>WX - 7</code>.</td></tr>
+  <tr><td><code>Palette BGP</code>, <code>Palette OBP0</code>, <code>Palette OBP1</code></td><td>Palettes: <code>bits Palette</code> with a <code>Shade</code> for each color, <code>c0</code> to <code>c3</code>. <code>enum Shade { White, Light, Dark, Black }</code>.</td></tr>
+  <tr><td><code>u8 TILES[384][16]</code></td><td>Tile data in VRAM, <code>0x8000</code>.</td></tr>
+  <tr><td><code>u8 MAP[32][32]</code>, <code>u8 MAP_HI[32][32]</code></td><td>The two background maps, <code>0x9800</code> and <code>0x9C00</code>, rows then columns.</td></tr>
+  <tr><td><code>Obj OAM[40]</code></td><td>The sprites: <code>struct Obj { u8 y; u8 x; u8 tile; u8 flags; }</code>, with the screen's top left at <code>y = 16, x = 8</code>.</td></tr>
+  <tr><td><code>OBP1_PALETTE</code>, <code>FLIP_X</code>, <code>FLIP_Y</code>, <code>BEHIND_BG</code></td><td>Bits of <code>Obj.flags</code>.</td></tr>
+</table>
+<h3>Timer, interrupts, serial, joypad</h3>
+<table>
+  <tr><th>Item</th><th>What it is</th></tr>
+  <tr><td><code>Ints IE</code>, <code>Ints IF</code></td><td>Interrupts enabled, and requested: <code>bits Ints</code> with <code>vblank</code>, <code>stat</code>, <code>timer</code>, <code>serial</code>, <code>joypad</code>.</td></tr>
+  <tr><td><code>u8 DIV</code>, <code>u8 TIMA</code>, <code>u8 TMA</code>, <code>Tac TAC</code></td><td>The divider, the timer's counter and reload value, and its control: <code>bits Tac</code> with <code>clock</code> (4096, 262144, 65536, or 16384 Hz for 0 to 3) and <code>on</code>.</td></tr>
+  <tr><td><code>u8 SB</code>, <code>u8 SC</code></td><td>The serial port's data and control.</td></tr>
+  <tr><td><code>u8 P1</code></td><td>The joypad register; <code>read_pad</code> reads it for you.</td></tr>
+  <tr><td><code>RIGHT</code>, <code>LEFT</code>, <code>UP</code>, <code>DOWN</code>, <code>A</code>, <code>B</code>, <code>SELECT</code>, <code>START</code></td><td>Button bits, 1 to 128 in that order.</td></tr>
+</table>
+<h3>Sound registers</h3>
+<p>All <code>u8</code>: <code>NR10</code>, <code>NR11</code>, <code>NR12</code>, <code>NR13</code>, <code>NR14</code> (channel 1, square with sweep); <code>NR21</code>, <code>NR22</code>, <code>NR23</code>, <code>NR24</code> (channel 2, square); <code>NR30</code>, <code>NR31</code>, <code>NR32</code>, <code>NR33</code>, <code>NR34</code> and <code>WAVE[16]</code> (channel 3, wave); <code>NR41</code>, <code>NR42</code>, <code>NR43</code>, <code>NR44</code> (channel 4, noise); and <code>NR50</code>, <code>NR51</code>, <code>NR52</code> (volume, panning, and power). <a href="#sound"><code>std/sound.spk</code></a> drives them for you.</p>
+<h3>Functions</h3>
+<table>
+  <tr><th>Function</th><th>What it does</th></tr>
+  <tr><td><code>void wait_vblank()</code></td><td>Waits for the start of the next vblank, by watching <code>LY</code>.</td></tr>
+  <tr><td><code>void lcd_off()</code></td><td>Waits for vblank and turns the LCD off, leaving VRAM and OAM free. Turn it on again by setting <code>LCDC.lcd_on</code>.</td></tr>
+  <tr><td><code>u8 read_pad()</code></td><td>The buttons held now, one bit each.</td></tr>
+  <tr><td><code>void put_glyph(u16 tile, u8 rows[8], Shade s)</code></td><td>Makes tile <code>tile</code> from a one-bit picture, one byte a row with the leftmost pixel in bit 7, in shade <code>s</code> on color 0. LCD off.</td></tr>
+  <tr><td><code>void clear_screen(u8 t)</code></td><td>Fills both maps with tile <code>t</code> and hides every sprite. LCD off.</td></tr>
+  <tr><td><code>void vram_put(io u8* p, u8 t)</code></td><td>Writes one VRAM byte at any time, repeating the write until it reads back. <code>t</code> must not be <code>0xFF</code>.</td></tr>
+</table>
+
+<h2 id="sprite"><code>std/sprite.spk</code>: sprites</h2>
+<p>Sprites are prepared in <code>shadow_oam</code>, in work RAM, whenever you like, and copied to <code>OAM</code> all at once during vblank.</p>
+<table>
+  <tr><th>Item</th><th>What it does</th></tr>
+  <tr><td><code>Obj shadow_oam[40]</code></td><td>The copy of OAM that the functions below change.</td></tr>
+  <tr><td><code>void sprite_put(u8 i, i16 x, i16 y, u8 tile, u8 flags)</code></td><td>Puts sprite <code>i</code> with its top left at screen pixel (<code>x</code>, <code>y</code>), which may be partly off screen.</td></tr>
+  <tr><td><code>void sprite_move(u8 i, i16 x, i16 y)</code></td><td>Moves sprite <code>i</code>, keeping its tile and flags.</td></tr>
+  <tr><td><code>void sprite_hide(u8 i)</code>, <code>void sprites_hide_all()</code></td><td>Hides one sprite, or all of them.</td></tr>
+  <tr><td><code>void sprites_flush()</code></td><td>Copies <code>shadow_oam</code> to <code>OAM</code> by DMA, in about 160 machine cycles. Call it during vblank, usually first thing in the handler.</td></tr>
+</table>
+
+<h2 id="input"><code>std/input.spk</code>: buttons</h2>
+<table>
+  <tr><th>Item</th><th>What it does</th></tr>
+  <tr><td><code>void pad_update()</code></td><td>Reads the joypad. Call it once a frame.</td></tr>
+  <tr><td><code>u8 pad_held</code>, <code>u8 pad_pressed</code>, <code>u8 pad_released</code></td><td>The buttons held, newly pressed, and newly released as of the last <code>pad_update</code>, as button bits: <code>(pad_pressed &amp; A) != 0</code>.</td></tr>
+</table>
+
+<h2 id="text"><code>std/text.spk</code>: text</h2>
+<table>
+  <tr><th>Item</th><th>What it does</th></tr>
+  <tr><td><code>const u8 FONT[95][8]</code></td><td>An 8×8 font for the characters 32 (space) to 126 (<code>~</code>), one bit a pixel.</td></tr>
+  <tr><td><code>void font_load(u16 first, Shade s)</code></td><td>Loads the font into tiles <code>first</code> to <code>first + 94</code> in shade <code>s</code>, and sets <code>font_base</code>. LCD off.</td></tr>
+  <tr><td><code>u8 font_base</code></td><td>The font's first tile: character <code>c</code> is tile <code>c - 32 + font_base</code>. For a font of your own, load <code>tiles("font.png")</code> and set this.</td></tr>
+  <tr><td><code>void print(u8 x, u8 y, const u8 text[])</code></td><td>Writes <code>text</code> to <code>MAP</code> from column <code>x</code> of row <code>y</code>, wrapping at column 32. Characters outside 32 to 126 show as spaces. LCD off or in vblank.</td></tr>
+  <tr><td><code>u8 print_u16(u8 x, u8 y, u16 n)</code></td><td>Writes <code>n</code> in decimal, and returns how many digits it took. About 500 machine cycles optimized and 1,200 at <code>-O0</code>, so a vblank handler should copy digits worked out beforehand instead (as the <a href="tutorial.html">tutorial</a> does).</td></tr>
+</table>
+
+<h2 id="math"><code>std/math.spk</code>: numbers</h2>
+<table>
+  <tr><th>Item</th><th>What it does</th></tr>
+  <tr><td><code>u8 rand()</code></td><td>The next pseudo-random byte, from a 16-bit xorshift generator.</td></tr>
+  <tr><td><code>u8 rand_below(u8 n)</code></td><td>A pseudo-random number from 0 to <code>n - 1</code>; 0 when <code>n</code> is 0.</td></tr>
+  <tr><td><code>void rand_seed(u16 seed)</code></td><td>Starts the sequence over from <code>seed</code> (0 counts as 1). Seeding from the frame a player first presses a button makes each game different.</td></tr>
+  <tr><td><code>i8 sin(u8 angle)</code>, <code>i8 cos(u8 angle)</code>, <code>const i8 SINE[256]</code></td><td>127 times the sine or cosine, with 256 steps to a full turn.</td></tr>
+  <tr><td><code>min_u8</code>, <code>max_u8</code>, <code>clamp_u8(v, lo, hi)</code></td><td>Smaller, larger, and <code>v</code> kept from <code>lo</code> to <code>hi</code>, for <code>u8</code>.</td></tr>
+  <tr><td><code>min_i16</code>, <code>max_i16</code>, <code>clamp_i16(v, lo, hi)</code>, <code>abs_i16</code></td><td>The same for <code>i16</code>, and the absolute value (-32768 stays -32768).</td></tr>
+</table>
+
+<h2 id="sound"><code>std/sound.spk</code>: music and effects</h2>
+<p>Plays songs written in <a href="https://github.com/SuperDisk/hUGETracker">hUGETracker</a>, turned into data at compile time by <code>song("theme.uge")</code>.</p>
+<table>
+  <tr><th>Function</th><th>What it does</th></tr>
+  <tr><td><code>void sound_on()</code></td><td>Turns the sound hardware on at full volume, every channel on both sides. Call it once.</td></tr>
+  <tr><td><code>void music_start(const u8 song[])</code></td><td>Starts a song from its beginning.</td></tr>
+  <tr><td><code>void music_tick(const u8 song[])</code></td><td>Plays one tick of the song. Call it once a frame with the same song, in the vblank handler or in <code>main</code>.</td></tr>
+  <tr><td><code>void music_stop()</code></td><td>Stops the music.</td></tr>
+  <tr><td><code>void music_mute(u8 ch, bool mute)</code></td><td>Keeps the music off channel <code>ch</code> (1 to 4) while <code>mute</code>, so a sound effect can use it.</td></tr>
+  <tr><td><code>void sfx_tone(u8 ch, u8 note, u8 duty, u8 volume, u8 fade)</code></td><td>Plays <code>note</code> (0 is C3, 12 notes to an octave) on square channel <code>ch</code> (1 or 2) at <code>volume</code> (0 to 15) with <code>duty</code> (0 to 3), fading one step every <code>fade</code> 64ths of a second (0 holds the volume).</td></tr>
+  <tr><td><code>void sfx_noise(u8 poly, u8 volume, u8 fade)</code></td><td>Plays noise on channel 4 from <code>poly</code> (the <code>NR43</code> value: higher is lower and rougher), fading the same way.</td></tr>
+</table>
+
+<h2 id="collide"><code>std/collide.spk</code>: collisions</h2>
+<table>
+  <tr><th>Item</th><th>What it does</th></tr>
+  <tr><td><code>struct Rect { i16 x; i16 y; u8 w; u8 h; }</code></td><td>A rectangle in pixels: top left, width, and height.</td></tr>
+  <tr><td><code>bool overlaps(Rect* a, Rect* b)</code></td><td>Whether two rectangles share any pixel.</td></tr>
+  <tr><td><code>bool contains(Rect* r, i16 x, i16 y)</code></td><td>Whether pixel (<code>x</code>, <code>y</code>) is inside <code>r</code>.</td></tr>
+</table>
+
+<h2>Together</h2>
+<pre><code class="program">import "std/gb.spk";
+import "std/sprite.spk";
+import "std/input.spk";
+import "std/text.spk";
+import "std/math.spk";
+
+u8 frames;
+
+interrupt(vblank) void on_vblank() {
+    sprites_flush();
+    frames++;
+}
+
+void main() {
+    lcd_off();
+    font_load(32, Shade.Black);
+    clear_screen(font_base);
+    print(4, 8, "PRESS A");
+    BGP = { .c0 = Shade.White, .c1 = Shade.Light, .c2 = Shade.Dark, .c3 = Shade.Black };
+    OBP0 = BGP;
+    LCDC = { .lcd_on = true, .bg_on = true, .obj_on = true, .tiles_lo = true };
+    IE = { .vblank = true };
+    enable_interrupts();
+    while (frames &lt; 120) {
+        halt();
+        pad_update();
+        if ((pad_pressed &amp; A) != 0) {
+            sprite_put(0, (i16)rand_below(152), (i16)rand_below(136), 33, 0);
+        }
+    }
+}</code></pre>
+
+<footer>Sprocket is licensed under Apache-2.0. <a href="https://github.com/SpideyZac/sprocket">Source on GitHub</a>.</footer>
+</main>
+</body>
+</html>

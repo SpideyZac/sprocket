@@ -11,7 +11,12 @@
   <a class="name" href="index.html">Sprocket</a>
   <nav>
     <a href="index.html" aria-current="page">Start</a>
+    <a href="tutorial.html">Tutorial</a>
     <a href="language.html">Language</a>
+    <a href="c.html">From C</a>
+    <a href="hardware.html">Hardware</a>
+    <a href="optimizing.html">Optimizing</a>
+    <a href="library.html">Library</a>
     <a href="tools.html">Tools</a>
   </nav>
 </div></header>
@@ -25,16 +30,21 @@
   <li>No undefined behavior: integers wrap, uninitialized variables are errors, narrowing needs a cast, out-of-bounds indexes trap.</li>
   <li>Hardware as language features: registers and VRAM are typed globals placed with <code>at(addr)</code>, and <code>bits</code> types describe packed registers.</li>
   <li>The compiler emits SM83 machine code itself. No assembler, no C compiler, no LLVM.</li>
-  <li>A built-in, deterministic emulator that passes Blargg's CPU and timing tests and dmg-acid2.</li>
+  <li>Six optimization levels, each tested against a reference interpreter, with cycle and size budgets checked at compile time.</li>
+  <li>Tools in one binary: an emulator that passes Blargg's tests and dmg-acid2, a debugger, a profiler, a formatter, a language server, tests with screenshots, and cartridge packaging.</li>
 </ul>
 
-<h2>Install</h2>
-<p>You need a Rust toolchain. Then build from the repository:</p>
-<pre><code>git clone https://github.com/SpideyZac/sprocket.git
-cd sprocket
-cargo build --release
-# the binary is target/release/sprk</code></pre>
-<p>Windows, macOS, and Linux are supported. On Linux, <code>sprk run</code> needs an X11 display (XWayland works).</p>
+<h2 id="install">Install</h2>
+<p>Download <code>sprk</code> for Windows, macOS, or Linux from the <a href="https://github.com/SpideyZac/sprocket/releases">releases page</a>. Each one comes with a build attestation: <code>gh attestation verify &lt;file&gt; --repo SpideyZac/sprocket</code> checks that it was built by the project's release workflow from the tagged source.</p>
+<p>Or build it with a Rust toolchain:</p>
+<pre><code>cargo install --git https://github.com/SpideyZac/sprocket sprk</code></pre>
+<p>On Linux, <code>sprk run</code> needs an X11 display (XWayland works).</p>
+
+<h2>Your first game</h2>
+<pre><code>sprk new mygame     # a game to start from: a ball you move with the d-pad
+sprk run mygame     # play it: arrow keys, X for A, Z for B, Enter for Start
+sprk test mygame    # run its tests and screenshot checks</code></pre>
+<p>Then follow the <a href="tutorial.html">tutorial</a>, which builds a complete game from there.</p>
 
 <h2>Hello, world</h2>
 <p>A program is one or more <code>.spk</code> files. This one writes "HI" to the background map using the standard library's hardware module <code>std/gb.spk</code>; <a href="https://github.com/SpideyZac/sprocket/blob/master/examples/hello.spk"><code>examples/hello.spk</code></a> does the same from scratch.</p>
@@ -55,24 +65,31 @@ void main() {
 }</code></pre>
 <p>Save it as <code>hi.spk</code> and run it:</p>
 <pre><code>sprk run hi.spk          # compile and play in a window
-sprk build hi.spk -O1    # write hi.gb for any emulator or a flash cartridge</code></pre>
+sprk build hi.spk -O2    # write hi.gb for any emulator</code></pre>
 
 <h2>Examples</h2>
+<p>In <a href="https://github.com/SpideyZac/sprocket/tree/master/examples"><code>examples/</code></a>. A folder is a game with a manifest: <code>sprk run examples/platformer</code>.</p>
 <table>
-  <tr><th>File</th><th>Shows</th></tr>
-  <tr><td><code>hello.spk</code></td><td>Tiles, the background map, palettes, <code>bits</code> registers.</td></tr>
+  <tr><th>Example</th><th>Shows</th></tr>
+  <tr><td><code>hello.spk</code></td><td>Tiles, the background map, palettes, <code>bits</code> registers, with no library.</td></tr>
   <tr><td><code>bounce.spk</code></td><td>A sprite with fixed-point physics; press A to kick the ball.</td></tr>
-  <tr><td><code>life.spk</code></td><td>Conway's Game of Life with double-buffered background maps and a decimal counter.</td></tr>
-  <tr><td><code>snake.spk</code></td><td>A complete game: enums, <code>switch</code>, structs, a ring buffer, and a random number generator.</td></tr>
-  <tr><td><code>catch.spk</code></td><td>A game built from assets: PNG sprites and tiles, a Tiled map, an Aseprite animation, and a hUGETracker song, with a vblank interrupt handler, OAM DMA, text, and the standard library.</td></tr>
+  <tr><td><code>life.spk</code></td><td>Conway's Game of Life with double-buffered background maps.</td></tr>
+  <tr><td><code>snake.spk</code></td><td>Enums, <code>switch</code>, structs, a ring buffer, and random numbers.</td></tr>
+  <tr><td><code>catch.spk</code></td><td>Assets: PNG sprites and tiles, a Tiled map, an Aseprite animation, and a hUGETracker song.</td></tr>
+  <tr><td><code>dodge/</code></td><td>The <a href="tutorial.html">tutorial</a>'s game: sprites, collisions, the window layer, sound, and a saved best score.</td></tr>
+  <tr><td><code>platformer/</code></td><td>Run and jump through a scrolling Tiled level; coins, pits, and a flag.</td></tr>
+  <tr><td><code>puzzle/</code></td><td>The fifteen puzzle, with map changes queued for vblank.</td></tr>
+  <tr><td><code>adventure/</code></td><td>A top-down world that scrolls both ways: a key, a door, a slime, and a treasure.</td></tr>
 </table>
-<p>Every example is compiled and played in the built-in emulator by the test suite, so they stay working.</p>
+<p>The test suite plays every example in the built-in emulator at every optimization level, and the games' screenshots must match pixel for pixel at all of them.</p>
 
-<h2>Status</h2>
-<p>Done: the compiler core, control flow, structs, enums, register allocation, static frame allocation, the built-in emulator with <code>sprk run</code>, interrupts, sprites, sound, the asset pipeline, the standard library, and the optimizer: inlining by a cost model, value ranges, loop optimizations, high-RAM placement, the levels <code>-O1</code> to <code>-Ocycles</code>, optimization reports, <code>sprk size</code>, and a benchmark suite checked in CI.</p>
-<p>Next: tooling (formatter, language server, debugger, profiler, cycle budgets), then bank switching and saves. See <code>PROJECT.md</code> for the full plan.</p>
+<h2 id="real-hardware">Real hardware</h2>
+<p>Sprocket has not yet been tried on a physical Game Boy or flash cartridge, because the project has no hardware to test with. Its ROMs have correct headers and checksums (checked against RGBDS's <code>rgbfix</code>), run in mGBA as well as the built-in emulator, and <code>sprk pack --verify</code> checks each one, but emulators forgive things hardware may not. For the same reason there is no <code>sprk flash</code> for writing cartridges directly: copy the <code>.gb</code> file to a flash cartridge with its own tools. If you run a Sprocket ROM on hardware, please <a href="https://github.com/SpideyZac/sprocket/issues">report how it went</a>.</p>
 
-<footer>Sprocket is licensed under Apache-2.0.</footer>
+<h2>Stability</h2>
+<p>Sprocket follows semantic versioning from 1.0: programs that compile with 1.x keep compiling, and keep doing the same thing, with every later 1.x. The <a href="language.html#stability">stability policy</a> says exactly what is covered, and the <a href="https://github.com/SpideyZac/sprocket/blob/master/CHANGELOG.md">changelog</a> lists every release.</p>
+
+<footer>Sprocket is licensed under Apache-2.0. <a href="https://github.com/SpideyZac/sprocket">Source on GitHub</a>.</footer>
 </main>
 </body>
 </html>

@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Sprocket tools</title>
+<title>Tools - Sprocket</title>
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
@@ -11,38 +11,53 @@
   <a class="name" href="index.html">Sprocket</a>
   <nav>
     <a href="index.html">Start</a>
+    <a href="tutorial.html">Tutorial</a>
     <a href="language.html">Language</a>
+    <a href="c.html">From C</a>
+    <a href="hardware.html">Hardware</a>
+    <a href="optimizing.html">Optimizing</a>
+    <a href="library.html">Library</a>
     <a href="tools.html" aria-current="page">Tools</a>
   </nav>
 </div></header>
 <main>
 
 <h1>Tools</h1>
-<p class="lead">Everything ships in one binary, <code>sprk</code>.</p>
+<p class="lead">Everything ships in one binary, <code>sprk</code>. Run it with no arguments for a summary of its commands.</p>
 
 <h2>Commands</h2>
+<p>Where a command takes <code>file.spk</code>, it also takes a game's folder, and builds the root file its <code>sprocket.toml</code> names.</p>
 <table>
   <tr><th>Command</th><th>What it does</th></tr>
-  <tr><td><code>sprk check file.spk</code></td><td>Type-checks a program and its imports, with no code generation.</td></tr>
-  <tr><td><code>sprk build file.spk [-o out.gb] [-O<i>level</i>] [--report]</code></td><td>Compiles to a ROM, by default next to the source as <code>file.gb</code>, with a symbol file (<code>file.sym</code>) beside it that BGB, SameBoy, mGBA, and Emulicious read. <code>--report</code> prints what the optimizer did and, where it held back, why.</td></tr>
-  <tr><td><code>sprk pack file.spk | dir [-o out.gb] [-O<i>level</i>] [--verify] [--label out.svg]</code></td><td>Builds the ROM for a cartridge, at <code>-O2</code> unless the manifest or a flag says otherwise, and prints the cartridge, warnings for nearly full banks, and an info card with the checksums and a build hash. <code>--verify</code> reads the file back, checks its header and both checksums, and runs it ten seconds in the emulator, which must not lock up or trap. <code>--label</code> draws a 44 by 37 mm label. A directory's manifest names the root file.</td></tr>
-  <tr><td><code>sprk size file.spk [-O<i>level</i>]</code></td><td>Shows where the ROM and RAM go: totals, then each module, function, and global, then each function's budgets.</td></tr>
-  <tr><td><code>sprk disasm file.spk [-O<i>level</i>]</code></td><td>Prints the compiled code as assembly, each run of instructions under the source line it comes from.</td></tr>
-  <tr><td><code>sprk fmt [--check] file.spk | dir ...</code></td><td>Formats source files in place: spacing, indentation, blank lines, and where braces and <code>else</code> go. Line breaks and comments stay as written. <code>--check</code> only lists the files that are not formatted, and fails if there are any.</td></tr>
-  <tr><td><code>sprk profile file.spk [-O<i>level</i>] [--frames N]</code></td><td>Plays the program and then reports where its cycles went (see <a href="#profiling">Profiling</a>). With <code>--frames N</code> it runs N frames with no window.</td></tr>
-  <tr><td><code>sprk debug file.spk [-O<i>level</i>] [--headless]</code></td><td>Debugs the program at a prompt, with the game in a window (see <a href="#debugging">Debugging</a>).</td></tr>
-  <tr><td><code>sprk lsp</code>, <code>sprk dap</code></td><td>The language server and the debug adapter, for editors (see <a href="#editors">Editors</a>).</td></tr>
-  <tr><td><code>sprk bench [dir] [--check | --save]</code></td><td>Runs the benchmark programs in <code>bench/</code> at every level in the built-in emulator and shows ROM, RAM, and cycles against <code>bench/baseline.json</code>. <code>--check</code> fails if any grew; <code>--save</code> records the new numbers.</td></tr>
+  <tr><td><code>sprk new dir</code></td><td>Starts a game in a new folder: a manifest, a program to change, a screenshot script, and a <code>.gitignore</code>.</td></tr>
   <tr><td><code>sprk run file.spk [-O<i>level</i>]</code></td><td>Compiles and plays the program in the built-in emulator.</td></tr>
   <tr><td><code>sprk run game.gb</code></td><td>Plays any DMG ROM that uses no memory bank controller, MBC1, MBC3 (without the clock), or MBC5.</td></tr>
+  <tr><td><code>sprk test file.spk [-O<i>level</i>] [--update]</code></td><td>Runs the program's tests and screenshot scripts (see <a href="#testing">Testing</a>).</td></tr>
+  <tr><td><code>sprk check file.spk</code></td><td>Type-checks a program and its imports, with no code generation.</td></tr>
+  <tr><td><code>sprk build file.spk [-o out.gb] [-O<i>level</i>] [--report]</code></td><td>Compiles to a ROM, by default next to the source as <code>file.gb</code>, with a symbol file (<code>file.sym</code>) beside it that BGB, SameBoy, mGBA, and Emulicious read. <code>--report</code> prints what the optimizer did and, where it held back, why.</td></tr>
+  <tr><td><code>sprk pack file.spk [-o out.gb] [-O<i>level</i>] [--verify] [--label out.svg]</code></td><td>Builds the ROM for a cartridge, at <code>-O2</code> unless the manifest or a flag says otherwise, and prints the cartridge, warnings for nearly full banks, and an info card with the checksums and a build hash. <code>--verify</code> reads the file back, checks its header and both checksums, and runs it ten seconds in the emulator, which must not lock up or trap. <code>--label</code> draws a 44 by 37 mm label.</td></tr>
+  <tr><td><code>sprk size file.spk [-O<i>level</i>]</code></td><td>Shows where the ROM and RAM go (see <a href="optimizing.html#size">Optimizing</a>).</td></tr>
+  <tr><td><code>sprk disasm file.spk [-O<i>level</i>]</code></td><td>Prints the compiled code as assembly, each run of instructions under the source line it comes from.</td></tr>
+  <tr><td><code>sprk profile file.spk [-O<i>level</i>] [--frames N] [--save run.prof]</code></td><td>Plays the program, then reports where its cycles went; <code>--save</code> records counts for <code>--profile</code> (see <a href="optimizing.html#profiling">Profiling</a>).</td></tr>
+  <tr><td><code>sprk debug file.spk [-O<i>level</i>] [--headless]</code></td><td>Debugs the program at a prompt, with the game in a window (see <a href="#debugging">Debugging</a>).</td></tr>
+  <tr><td><code>sprk fmt [--check] file.spk | dir ...</code></td><td>Formats source files in place: spacing, indentation, blank lines, and where braces and <code>else</code> go. Line breaks and comments stay as written. <code>--check</code> only lists the files that are not formatted, and fails if there are any.</td></tr>
+  <tr><td><code>sprk lsp</code>, <code>sprk dap</code></td><td>The language server and the debug adapter, for editors (see <a href="#editors">Editors</a>).</td></tr>
+  <tr><td><code>sprk bench [dir] [--check | --save]</code></td><td>Measures the benchmarks against their baseline (see <a href="optimizing.html#bench">Benchmarks</a>).</td></tr>
+  <tr><td><code>sprk superopt file.spk | dir ...</code></td><td>Searches the given programs' code for peephole rules, and prints them as Rust for the compiler's <code>src/rules.rs</code>.</td></tr>
 </table>
-
-<p><code>build</code>, <code>pack</code>, and <code>run</code> take <code>--mbc=none|mbc1|mbc3|mbc5</code> to choose the memory bank controller. The same source and <code>sprk</code> always build the same ROM.</p>
+<p>Options for commands that build:</p>
+<ul>
+  <li><code>-O0</code> (the default), <code>-O1</code>, <code>-O2</code>, <code>-Os</code>, <code>-Oz</code>, <code>-Ocycles</code>: the <a href="optimizing.html#levels">optimization level</a>.</li>
+  <li><code>--profile run.prof</code> guides the optimizer with a recorded run; <code>--opt-bisect=N</code> runs only its first N steps (see <a href="optimizing.html">Optimizing</a>).</li>
+  <li><code>--max-rom=N</code>, <code>--max-ram=N</code>, <code>--max-hram=N</code> fail the build when it uses more bytes.</li>
+  <li><code>--mbc=none|mbc1|mbc3|mbc5</code> chooses the memory bank controller (<code>build</code>, <code>pack</code>, <code>run</code>).</li>
+</ul>
+<p>The same source and <code>sprk</code> always build the same ROM, on every operating system; CI checks that.</p>
 
 <h2>Cartridges</h2>
 <p>A ROM that fits in 32 KiB with no cartridge RAM has no controller. Otherwise the smallest cartridge that holds it gets MBC1 (up to 512 KiB of ROM and 32 KiB of RAM), or MBC5 past that (up to 8 MiB); MBC3 (without the clock) only when asked for. <code>sram</code> globals give the cartridge 8 KiB of battery-backed RAM; globals placed in cartridge RAM give it RAM, kept on while the program runs. <code>sprk run</code> keeps a battery's RAM in <code>file.sav</code> beside the program.</p>
 <p>A manifest, <code>sprocket.toml</code> beside the root file, describes the cartridge for every command that builds:</p>
-<pre><code>main = "game.spk"   # the root file, for `sprk pack dir`
+<pre><code>main = "game.spk"   # the root file, beside this one (default game.spk)
 title = "My Game"   # the header title: at most 15 characters (else the file's name)
 mbc = "mbc5"        # the controller; else the smallest that fits
 battery = true      # battery-backed RAM even without sram globals
@@ -51,17 +66,22 @@ version = 1         # the mask ROM version
 opt = "-O2"         # the level sprk pack builds at
 label = "art.png"   # the picture on the label</code></pre>
 
-<h2>Optimization levels</h2>
+<h2 id="hardware">Real hardware</h2>
+<p>Sprocket has not been tried on a physical Game Boy or flash cartridge yet: the project has no hardware to test with. Its ROMs pass <code>sprk pack --verify</code>, match RGBDS's <code>rgbfix</code> header checks, and run in mGBA and the built-in emulator, but emulators forgive things real hardware may not. There is no <code>sprk flash</code>: copy the <code>.gb</code> file to a flash cartridge with that cartridge's own tools, and please <a href="https://github.com/SpideyZac/sprocket/issues">report how it went</a>.</p>
+
+<h2 id="testing">Testing</h2>
+<p><code>sprk test</code> runs two kinds of test, each in the built-in emulator from power-on with empty cartridge RAM, and fails if any fails.</p>
 <ul>
-  <li><code>-O0</code> (the default) gives every value its own RAM bytes and calls runtime routines for multiplication, division, and variable shifts. It is simple and slow.</li>
-  <li><code>-O1</code> folds constants, turns multiplication and division by powers of two into shifts, removes dead code and unused constant data, keeps values in CPU registers, overlays the RAM of functions that never run together, lays blocks out for fallthrough, and runs a peephole pass.</li>
-  <li><code>-O2</code> adds the full pipeline, for speed: inlining weighed by a cost model, value ranges (array bounds checks proven unneeded go, 16-bit values that never pass 255 become bytes), loop unrolling, moving invariant work out of loops, counters that count down to <code>dec</code> and <code>jr nz</code>, multiplications by constants as shifts and adds, and the busiest globals and frames in high RAM.</li>
-  <li><code>-Os</code> runs the same pipeline but inlines only where code does not grow, does not unroll loops, and multiplies by constants with shifts and adds only where that is no bigger than a call.</li>
-  <li><code>-Oz</code> is <code>-Os</code> that also takes slower code for smaller: instruction sequences repeated across the program become shared subroutines, each copy a call.</li>
-  <li><code>-Ocycles</code> spends more ROM than <code>-O2</code> to save cycles: larger inlining and unrolling limits.</li>
+  <li>Functions marked <code>test</code> in the root file, each in place of <code>main</code> (see <a href="language.html#tests">Tests</a>).</li>
+  <li>Screenshot scripts: every <code>.txt</code> file in <code>shots/</code> beside the root file plays the whole program, pressing buttons and comparing the screen with pictures you approved.</li>
 </ul>
-<p>The attributes <code>optimize(size)</code>, <code>optimize(speed)</code>, <code>hot</code>, <code>cold</code>, <code>inline</code>, and <code>noinline</code> adjust these choices for one function (see the language guide).</p>
-<p>Optimizations never change what a program does. The test suite runs random programs at every level in two emulators and compares them with a reference interpreter.</p>
+<pre><code># comments and blank lines are skipped
+wait 60           # run 60 frames
+hold right a      # hold these buttons (a b select start right left up down) from now on
+hold              # let go of every button
+shot title        # compare the screen with shots/title.png</code></pre>
+<p>A picture that does not exist yet is written, for you to look at and commit. One that differs fails the script, and the screen is written beside it as <code>title.actual.png</code>; <code>--update</code> replaces the pictures with what the screen shows now. Each test and script may run ten seconds of Game Boy time.</p>
+<p>Run the tests at the level you ship at as well as at <code>-O0</code>. A game that keeps to its frame budget at every level, and times play from when it starts rather than from power-on, does the same thing at all of them and matches the same pictures, so a picture that differs between levels points to a frame that overran (or to a compiler bug).</p>
 
 <h2>The built-in emulator</h2>
 <p><code>sprk run</code> opens a window at four times the Game Boy's 160&times;144 screen and runs at the hardware's 59.7 frames per second, with sound on the default audio output. With no audio device it runs silently.</p>
@@ -85,35 +105,6 @@ label = "art.png"   # the picture on the label</code></pre>
   <li><code>dmg-acid2</code>, pixel for pixel</li>
 </ul>
 
-<h2 id="budgets">Budgets</h2>
-<p>A function can carry budgets: <code>cycles(n)</code>, the most machine cycles (four clock ticks each) one call may take, and <code>bytes(n)</code>, the most ROM its code may take. For an interrupt handler, <code>cycles(n)</code> covers the whole interrupt: the dispatch, saving and restoring registers, and the handler. Vertical blanking lasts 1,140 machine cycles.</p>
-<pre><code class="program">import "std/gb.spk";
-
-u8 frames;
-
-// The vblank handler must fit in vertical blanking, and stay small.
-cycles(1140) bytes(64)
-interrupt(vblank) void tick() {
-    frames++;
-}
-
-void main() {
-    IE = { .vblank = true };
-    enable_interrupts();
-    while (frames &lt; 60) {
-        halt();
-    }
-}</code></pre>
-<p>Budgets are checked against the compiled code, at the level it is built at, by <code>build</code>, <code>run</code>, <code>size</code>, <code>disasm</code>, <code>profile</code>, <code>debug</code>, and the editor:</p>
-<ul>
-  <li>Code bigger than <code>bytes(n)</code> is an error, and so is code whose fastest path from entry to return is slower than <code>cycles(n)</code>.</li>
-  <li>Code whose slowest path may be slower than <code>cycles(n)</code> gets a warning, and so does code with no telling how slow it can be: a loop with no bound the compiler can see, or a <code>halt</code>, which waits as long as the next interrupt takes. A loop has a bound when a counter steps by a constant each time round and is compared with something the loop leaves alone, as in <code>for (u8 i = 0; i &lt; n; i++)</code>; array bounds checks count too.</li>
-</ul>
-<p>Whole programs can have limits as well: <code>--max-rom=N</code>, <code>--max-ram=N</code> (work RAM: globals, frames, and the stack), and <code>--max-hram=N</code>, in bytes, fail the build when it uses more.</p>
-
-<h2 id="profiling">Profiling</h2>
-<p><code>sprk profile</code> plays the program in the window, showing in its title how busy the CPU was each second, and when the window closes prints where the machine cycles went: how busy each frame was (on average and at worst, out of 17,556), the cycles of each function and runtime routine, each interrupt handler's runs (average and longest, from dispatch to <code>reti</code>), and the hottest source lines. Cycles spent halted, waiting for an interrupt, count apart.</p>
-
 <h2 id="debugging">Debugging</h2>
 <p><code>sprk debug</code> builds the program, opens the game's window, and stops before it starts, taking commands on the terminal. <code>--headless</code> leaves out the window, so commands can come from a script; there each command runs to its end, or pauses after a minute of game time.</p>
 <table>
@@ -129,20 +120,10 @@ void main() {
 <p><code>sprk lsp</code> is a language server: errors and budget warnings as you type, go to definition, find references, rename, completion (fields after a dot as well), hovers with types and, for functions, their bytes and cycles, hovers on a line with what it compiles to, inlay hints with parameter names and function costs, and formatting. <code>sprk dap</code> is a debug adapter with breakpoints, stepping, the call stack, variables, and watches, with the game in a window. Any editor that speaks the Language Server Protocol and the Debug Adapter Protocol can run them.</p>
 <p>For VS Code, the extension in <code>editors/vscode</code> sets both up: run <code>npm ci</code> in that folder, then use <b>Developer: Install Extension from Location</b> on it. Its settings are <code>sprocket.path</code> (the <code>sprk</code> command) and <code>sprocket.optimization</code> (the level costs and budgets in the editor assume). A launch configuration of type <code>sprk</code> takes <code>program</code>, <code>optimization</code>, <code>stopOnEntry</code>, and <code>noWindow</code>.</p>
 
-<h2>Hardware tips</h2>
-<ul>
-  <li>The LCD can only be turned off during vertical blanking, and VRAM is only fully free while it is off. <code>std/gb.spk</code> has <code>lcd_off()</code> and <code>wait_vblank()</code>.</li>
-  <li>While the LCD is on, the CPU cannot reach VRAM while a line is being drawn: reads give <code>0xFF</code> and writes are lost. <code>vram_put()</code> in <code>std/gb.spk</code> retries until the write sticks.</li>
-  <li>The screen's top left corner is at object coordinates <code>x = 8, y = 16</code>.</li>
-</ul>
-
 <h2>Developing Sprocket</h2>
-<pre><code>bash scripts/install-tools.sh   # RGBDS, mGBA, and the accuracy test ROMs, into tools/
-cargo test                      # everything, including both emulators
-cargo clippy -- -D warnings
-cargo fmt</code></pre>
-<p>CI also runs <code>cargo run --release -- bench --check</code>: an optimizer change that makes a benchmark bigger or slower fails the build unless the new baseline is committed with it (<code>sprk bench --save</code>).</p>
-<p>Longer campaigns: <code>SPRK_EMU_FUZZ=N cargo test --release --test emulator random</code> runs N random programs in mGBA and the built-in emulator, and <code>SPRK_SHOTS=dir cargo test --test examples</code> saves each example's final screen as a PNG.</p>
+<p>Building the compiler, running its tests, and proposing changes: see <a href="https://github.com/SpideyZac/sprocket/blob/master/CONTRIBUTING.md">CONTRIBUTING.md</a>.</p>
+
+<footer>Sprocket is licensed under Apache-2.0. <a href="https://github.com/SpideyZac/sprocket">Source on GitHub</a>.</footer>
 </main>
 </body>
 </html>

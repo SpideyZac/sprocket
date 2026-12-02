@@ -1,0 +1,453 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tutorial: a whole game - Sprocket</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header><div class="bar">
+  <a class="name" href="index.html">Sprocket</a>
+  <nav>
+    <a href="index.html">Start</a>
+    <a href="tutorial.html" aria-current="page">Tutorial</a>
+    <a href="language.html">Language</a>
+    <a href="c.html">From C</a>
+    <a href="hardware.html">Hardware</a>
+    <a href="optimizing.html">Optimizing</a>
+    <a href="library.html">Library</a>
+    <a href="tools.html">Tools</a>
+  </nav>
+</div></header>
+<main>
+
+<h1>Tutorial: a whole game</h1>
+<p class="lead">From an empty folder to Dodge, a finished game: rocks fall, you step out of their way, and your best score is saved on the cartridge. It assumes you know some C, and nothing about the Game Boy.</p>
+
+<h2>1. Start a game</h2>
+<p>With <code>sprk</code> <a href="index.html#install">installed</a>:</p>
+<pre><code>sprk new dodge
+sprk run dodge</code></pre>
+<p>A window opens with a ball you move with the arrow keys. <code>sprk new</code> made four files:</p>
+<table>
+  <tr><th>File</th><th>What it is</th></tr>
+  <tr><td><code>game.spk</code></td><td>The program.</td></tr>
+  <tr><td><code>sprocket.toml</code></td><td>The manifest: the root file and the cartridge's title. Every command given the folder reads it.</td></tr>
+  <tr><td><code>shots/start.txt</code></td><td>A screenshot script: buttons to press, and screens to compare with pictures you approved.</td></tr>
+  <tr><td><code>.gitignore</code></td><td>Keeps built ROMs and saves out of version control.</td></tr>
+</table>
+<p>Open <code>game.spk</code>. Everything below replaces it piece by piece; the <a href="#listing">whole program</a> is at the end, and in <a href="https://github.com/SpideyZac/sprocket/tree/master/examples/dodge"><code>examples/dodge</code></a>.</p>
+
+<h2>2. How a Game Boy game runs</h2>
+<p>The screen is redrawn 60 times a second, one line at a time, from data in video memory (VRAM): 8×8 pixel <em>tiles</em>, a 32×32 <em>map</em> of tile numbers for the background, and up to 40 <em>sprites</em> (objects) that move freely over it. While the screen is being drawn, the CPU mostly cannot touch VRAM; after the last line comes <em>vblank</em>, about a millisecond (1,140 machine cycles out of each frame's 17,556), when it can. The <a href="hardware.html">hardware primer</a> has the details.</p>
+<p>So a game has two halves. An <em>interrupt handler</em> runs at the start of every vblank and only copies prepared data to the screen. <code>main</code> does the thinking, once a frame, then sleeps:</p>
+<pre><code>u8 frames;
+
+interrupt(vblank) void on_vblank() {
+    sprites_flush();    // copy the sprites into place
+    frames++;
+}
+
+void main() {
+    // ... set up the screen ...
+    IE = { .vblank = true };
+    enable_interrupts();
+    u8 last = frames;
+    while (true) {
+        while (frames == last) {
+            halt();     // sleep until the next interrupt
+        }
+        last = frames;
+        pad_update();   // read the buttons
+        step();         // move everything
+        draw();         // prepare the sprites for the next vblank
+    }
+}</code></pre>
+
+<h2>3. Pictures</h2>
+<p>Dodge draws its three pictures with code: each is eight bytes, one per row, with the leftmost pixel in the high bit. <code>put_glyph</code> from <code>std/gb.spk</code> turns one into a tile in one shade:</p>
+<pre><code>const u8 ROCK_GLYPH[8] = {0x3C, 0x7E, 0xDF, 0xBF, 0xFF, 0xFB, 0x7E, 0x3C};
+const u8 ROCK = 1;
+
+void main() {
+    lcd_off();                                  // VRAM is free while the LCD is off
+    put_glyph(ROCK, ROCK_GLYPH, Shade.Dark);
+    font_load(32, Shade.Black);                 // letters and digits from tile 32
+    clear_screen(font_base);                    // the background: all spaces
+    // ...
+}</code></pre>
+<p>Bigger games draw in an image editor: <code>const u8 HERO[][16] = tiles("hero.png");</code> converts a PNG when the game is compiled (see <a href="language.html#assets">assets</a>).</p>
+
+<h2>4. The player</h2>
+<p>The player is sprite 0. <code>sprite_put</code> places a sprite's top left corner at a screen pixel; <code>pad_held</code> has a bit set for each button held, as of the last <code>pad_update</code>:</p>
+<pre><code>const i16 PLAYER_Y = 128;
+i16 player_x = 76;
+
+void step() {
+    if ((pad_held &amp; LEFT) != 0 &amp;&amp; player_x &gt; 0) {
+        player_x -= 2;
+    }
+    if ((pad_held &amp; RIGHT) != 0 &amp;&amp; player_x &lt; 152) {
+        player_x += 2;
+    }
+}
+
+void draw() {
+    sprite_put(0, player_x, PLAYER_Y, PLAYER, 0);
+}</code></pre>
+<p>Conditions must be <code>bool</code>, so a bit test is written <code>(pad_held &amp; LEFT) != 0</code>. The parentheses matter, as in C.</p>
+
+<h2>5. Rocks</h2>
+<p>Six rocks fall at different speeds. A struct holds each one; when a rock leaves the bottom of the screen, <code>drop</code> puts it back on top at a random place:</p>
+<pre><code>struct Rock { i16 x; i16 y; u8 speed; }
+
+const u8 ROCKS = 6;
+Rock rocks[ROCKS];
+u8 level = 1;
+
+void drop(u8 i, i16 height) {
+    rocks[i] = {(i16)rand_below(152), -8 - height, 1 + rand_below(level)};
+}</code></pre>
+<p>Narrowing and signedness changes need a cast: <code>rand_below</code> gives a <code>u8</code>, and <code>(i16)</code> makes it a position. Widening, as <code>u8</code> to <code>i16</code> in <code>-8 - height</code>, is automatic. In <code>step</code>, each rock falls:</p>
+<pre><code>for (u8 i = 0; i &lt; ROCKS; i++) {
+    rocks[i].y += rocks[i].speed;
+    if (rocks[i].y &gt; 144) {
+        drop(i, 0);
+    }
+}</code></pre>
+
+<h2>6. Collisions</h2>
+<p><code>std/collide.spk</code> has rectangles. Boxes a little smaller than the tiles keep near misses fair:</p>
+<pre><code>bool hit(Rock* r) {
+    Rect me = {player_x + 2, PLAYER_Y + 2, 4, 6};
+    Rect rock = {r.x + 1, r.y + 1, 6, 6};
+    return overlaps(&amp;me, &amp;rock);
+}</code></pre>
+<p><code>.</code> reaches through pointers, so it is <code>r.x</code>, never <code>r-&gt;x</code>. <code>&amp;me</code> points at a local, which is fine for passing down; the compiler refuses to let such a pointer outlive the function.</p>
+
+<h2>7. The score</h2>
+<p>A point a second: <code>step</code> counts frames in <code>timer</code>, and every 60th adds one to <code>score</code>. Showing it is where the two halves of the program matter. Turning a number into digits takes hundreds of cycles, too many for vblank when the program is not optimized. So <code>main</code> works the digits out into an array of tiles, and the handler only copies them, and only when they changed:</p>
+<pre><code>u8 score_tiles[5];
+bool changed = true;
+
+interrupt(vblank) void on_vblank() {
+    sprites_flush();
+    if (changed) {
+        for (u8 i = 0; i &lt; 5; i++) {
+            MAP[0][6 + i] = score_tiles[i];
+        }
+        changed = false;
+    }
+    frames++;
+}</code></pre>
+<p><code>MAP</code> is the background map, declared in <code>std/gb.spk</code> as <code>u8 MAP[32][32] at(0x9800);</code>: an ordinary array placed on the hardware. <code>digits</code>, in the listing, counts each decimal place by subtraction, because dividing calls a slow routine.</p>
+<p>You might want to call <code>print</code> from the handler for a message. The compiler refuses if <code>main</code> calls it too: a function's locals live at fixed addresses, so a handler must not interrupt a function it also runs. Dodge shows its messages with the window instead.</p>
+
+<h2>8. Game over</h2>
+<p>The <em>window</em> is a second background layer that covers the screen from line <code>WY</code> down, drawn from the other map, <code>MAP_HI</code>. Dodge writes "DODGE" and "PRESS START" there while the LCD is still off, then shows the window between games: one register write in the handler, <code>LCDC.win_on = over;</code>. After a game, row 1 changes to "GAME OVER":</p>
+<pre><code>void game_over() {
+    over = true;
+    sfx_noise(0x55, 15, 3);
+    for (u8 i = 0; i &lt; 9; i++) {
+        vram_put(&amp;MAP_HI[1][5 + i], GAME_OVER[i] - 32 + font_base);
+    }
+    // ... save the best score ...
+}</code></pre>
+<p>That runs in <code>main</code> while the screen is being drawn, when a VRAM write can be lost; <code>vram_put</code> repeats it until it sticks. Pressing Start calls <code>start()</code>, which resets the score, level, and rocks.</p>
+
+<h2>9. Sound</h2>
+<p><code>sound_on()</code> once at startup, then a beep for each point and a crash at the end:</p>
+<pre><code>sfx_tone(1, 36, 2, 8, 1);   // channel 1, note 36 (C6), duty 2, volume 8, fading
+sfx_noise(0x55, 15, 3);     // channel 4: noise</code></pre>
+<p>Music comes from hUGETracker songs: <code>song("theme.uge")</code> with <code>music_start</code> and <code>music_tick</code> (see <a href="library.html#sound">the library</a>).</p>
+
+<h2>10. Saving the best score</h2>
+<p>One word makes a global survive power-off:</p>
+<pre><code>sram u16 best;
+
+// when a game ends:
+if (score &gt; best) {
+    best = score;
+    save();
+}</code></pre>
+<p>At startup <code>best</code> takes the last saved value. <code>save()</code> writes every <code>sram</code> global to the cartridge's battery-backed RAM, and the compiler gives the cartridge that RAM. <code>sprk run</code> keeps it in <code>dodge/game.sav</code>; delete that file to start over.</p>
+
+<h2>11. Tests</h2>
+<p>A function marked <code>test</code> runs on its own, in place of <code>main</code>, in the emulator. One that returns <code>bool</code> passes by returning <code>true</code>:</p>
+<pre><code>test bool rocks_hit_the_player() {
+    player_x = 40;
+    Rock near = {42, PLAYER_Y - 4, 1};
+    Rock far = {60, PLAYER_Y, 1};
+    return hit(&amp;near) &amp;&amp; !hit(&amp;far);
+}</code></pre>
+<p>Screenshot scripts in <code>shots/</code> play the whole game. Replace <code>shots/start.txt</code> with <code>shots/play.txt</code>:</p>
+<pre><code># The title, then a game: step left, then stand still until a rock lands on you.
+wait 240
+shot title
+hold start
+wait 2
+hold left
+wait 10
+hold
+wait 120
+shot falling
+wait 900
+shot over</code></pre>
+<p><code>sprk test dodge</code> runs both. The first time, each <code>shot</code> writes a picture, <code>shots/title.png</code> and so on: look at them, and keep them. From then on a screen that differs fails, with the new screen beside the old as <code>title.actual.png</code>; <code>--update</code> accepts changes you meant.</p>
+<p>The script waits 240 frames before pressing Start because the unoptimized program takes longer to load. Once play starts, the game must do the same thing frame for frame at every level, so <code>sprk test dodge -O2</code> matches the same pictures. If a frame's work overran the frame at <code>-O0</code>, the game would lose a step there, and the pictures would differ: the test catches that.</p>
+
+<h2>12. Build it</h2>
+<pre><code>sprk build dodge -O2        # dodge/game.gb, for any emulator
+sprk size dodge -O2         # where the ROM and RAM go
+sprk pack dodge --verify    # a cartridge image, checked, with its info card</code></pre>
+<p><code>-O2</code> makes the code smaller and faster; the <a href="optimizing.html">optimizing guide</a> covers the levels, budgets, and the profiler. Sprocket's ROMs have not been tried on a real Game Boy yet (see <a href="index.html#real-hardware">real hardware</a>).</p>
+
+<h2 id="listing">The whole program</h2>
+<pre><code class="program" id="dodge">// Dodge: rocks fall, and you move with left and right to stay clear. The score counts the
+// seconds you last, and the best score is saved on the cartridge.
+
+import "std/gb.spk";
+import "std/sprite.spk";
+import "std/input.spk";
+import "std/text.spk";
+import "std/math.spk";
+import "std/collide.spk";
+import "std/sound.spk";
+
+const u8 PLAYER_GLYPH[8] = {0x18, 0x3C, 0x18, 0x7E, 0x99, 0x18, 0x24, 0x66};
+const u8 ROCK_GLYPH[8] = {0x3C, 0x7E, 0xDF, 0xBF, 0xFF, 0xFB, 0x7E, 0x3C};
+const u8 GROUND_GLYPH[8] = {0xFF, 0x00, 0xAA, 0x55, 0xAA, 0x55, 0xAA, 0x55};
+
+// Tiles: the player, a rock, and the ground, then the font from tile 32.
+const u8 PLAYER = 0;
+const u8 ROCK = 1;
+const u8 GROUND = 2;
+
+const u8 ROCKS = 6;
+const i16 PLAYER_Y = 128;
+
+struct Rock { i16 x; i16 y; u8 speed; }
+
+Rock rocks[ROCKS];
+i16 player_x = 76;
+u8 level = 1;
+u8 timer;
+u16 score;
+sram u16 best;
+// True before the first game and after each one, while the window says so.
+bool over = true;
+
+// The scores as tiles, worked out in `main`, for the handler to copy when `changed`.
+u8 score_tiles[5];
+u8 best_tiles[5];
+bool changed = true;
+u8 frames;
+
+// Vblank, a fourteenth of each frame, is when the screen can change, and the handler must be
+// done by its end. So it only copies: the sprites, the scores when they changed, and whether
+// the window is on.
+interrupt(vblank) void on_vblank() {
+    sprites_flush();
+    if (changed) {
+        for (u8 i = 0; i &lt; 5; i++) {
+            MAP[0][6 + i] = score_tiles[i];
+            MAP[0][16 + i] = best_tiles[i];
+        }
+        changed = false;
+    }
+    LCDC.win_on = over;
+    frames++;
+}
+
+const u16 TENS[4] = {10000, 1000, 100, 10};
+
+// Writes `n` into `out` as tiles of the font, left-aligned, padded with spaces.
+void digits(u16 n, u8 out[]) {
+    u8 zero = font_base + 16;
+    u8 count = 0;
+    for (u8 p = 0; p &lt; 4; p++) {
+        u8 d = 0;
+        while (n &gt;= TENS[p]) {
+            n -= TENS[p];
+            d++;
+        }
+        if (d != 0 || count != 0) {
+            out[count] = zero + d;
+            count++;
+        }
+    }
+    out[count] = zero + (u8)n;
+    for (u8 i = count + 1; i &lt; 5; i++) {
+        out[i] = font_base;
+    }
+}
+
+void show_score() {
+    digits(score, score_tiles);
+    changed = true;
+}
+
+void show_best() {
+    digits(best, best_tiles);
+    changed = true;
+}
+
+// Puts rock `i` back above the screen at a random place and speed.
+void drop(u8 i, i16 height) {
+    rocks[i] = {(i16)rand_below(152), -8 - height, 1 + rand_below(level)};
+}
+
+void start() {
+    score = 0;
+    level = 1;
+    timer = 0;
+    player_x = 76;
+    for (u8 i = 0; i &lt; ROCKS; i++) {
+        drop(i, (i16)i * 24);
+    }
+    show_score();
+    over = false;
+}
+
+// Whether the player touches rock `r`. The boxes are a little smaller than the tiles, to be
+// fair.
+bool hit(Rock* r) {
+    Rect me = {player_x + 2, PLAYER_Y + 2, 4, 6};
+    Rect rock = {r.x + 1, r.y + 1, 6, 6};
+    return overlaps(&amp;me, &amp;rock);
+}
+
+const u8 GAME_OVER[9] = "GAME OVER";
+
+void game_over() {
+    over = true;
+    sfx_noise(0x55, 15, 3);
+    // With the LCD on, a VRAM write can be lost; `vram_put` tries until it sticks.
+    for (u8 i = 0; i &lt; 9; i++) {
+        vram_put(&amp;MAP_HI[1][5 + i], GAME_OVER[i] - 32 + font_base);
+    }
+    if (score &gt; best) {
+        best = score;
+        save();
+        show_best();
+    }
+}
+
+void step() {
+    if ((pad_held &amp; LEFT) != 0 &amp;&amp; player_x &gt; 0) {
+        player_x -= 2;
+    }
+    if ((pad_held &amp; RIGHT) != 0 &amp;&amp; player_x &lt; 152) {
+        player_x += 2;
+    }
+    for (u8 i = 0; i &lt; ROCKS; i++) {
+        rocks[i].y += rocks[i].speed;
+        if (rocks[i].y &gt; 144) {
+            drop(i, 0);
+        }
+        if (hit(&amp;rocks[i])) {
+            game_over();
+            return;
+        }
+    }
+    // A point a second, and faster rocks every ten.
+    timer++;
+    if (timer == 60) {
+        timer = 0;
+        score++;
+        show_score();
+        sfx_tone(1, 36, 2, 8, 1);
+        if (level &lt; 4 &amp;&amp; score == (u16)level * 10) {
+            level++;
+        }
+    }
+}
+
+void draw() {
+    sprite_put(0, player_x, PLAYER_Y, PLAYER, 0);
+    for (u8 i = 0; i &lt; ROCKS; i++) {
+        sprite_put(1 + i, rocks[i].x, rocks[i].y, ROCK, 0);
+    }
+}
+
+const u8 TITLE[5] = "DODGE";
+const u8 PRESS[11] = "PRESS START";
+
+void main() {
+    lcd_off();
+    put_glyph(PLAYER, PLAYER_GLYPH, Shade.Black);
+    put_glyph(ROCK, ROCK_GLYPH, Shade.Dark);
+    put_glyph(GROUND, GROUND_GLYPH, Shade.Dark);
+    font_load(32, Shade.Black);
+    clear_screen(font_base);
+    for (u8 x = 0; x &lt; 20; x++) {
+        MAP[17][x] = GROUND;
+        // The window covers the screen from line 64 down, so it needs the ground too.
+        MAP_HI[9][x] = GROUND;
+    }
+    print(0, 0, "SCORE");
+    print(11, 0, "BEST");
+    // The window shows the other map, MAP_HI. Row 1 says "GAME OVER" after a game.
+    for (u8 i = 0; i &lt; TITLE.len; i++) {
+        MAP_HI[1][7 + i] = TITLE[i] - 32 + font_base;
+    }
+    for (u8 i = 0; i &lt; PRESS.len; i++) {
+        MAP_HI[3][4 + i] = PRESS[i] - 32 + font_base;
+    }
+    WY = 64;
+    WX = 7;
+    show_score();
+    show_best();
+    // Rocks wait above the screen until the first game.
+    for (u8 i = 0; i &lt; ROCKS; i++) {
+        rocks[i] = {0, -16, 0};
+    }
+    sprites_hide_all();
+    draw();
+    BGP = { .c0 = Shade.White, .c1 = Shade.Light, .c2 = Shade.Dark, .c3 = Shade.Black };
+    OBP0 = { .c0 = Shade.White, .c1 = Shade.Light, .c2 = Shade.Dark, .c3 = Shade.Black };
+    LCDC = {
+        .lcd_on = true, .bg_on = true, .obj_on = true, .tiles_lo = true, .win_on = true,
+        .win_map_hi = true
+    };
+    sound_on();
+    IF = {};
+    IE = { .vblank = true };
+    enable_interrupts();
+
+    u8 last = frames;
+    while (true) {
+        // Sleep until the handler has run, so each pass is one frame.
+        while (frames == last) {
+            halt();
+        }
+        last = frames;
+        pad_update();
+        if (!over) {
+            step();
+        } else if ((pad_pressed &amp; START) != 0) {
+            start();
+        }
+        draw();
+    }
+}
+
+test bool rocks_hit_the_player() {
+    player_x = 40;
+    Rock near = {42, PLAYER_Y - 4, 1};
+    Rock far = {60, PLAYER_Y, 1};
+    return hit(&amp;near) &amp;&amp; !hit(&amp;far);
+}
+
+test bool scores_show_as_tiles() {
+    font_base = 32;
+    u8 out[5] = {};
+    digits(1203, out);
+    return out[0] == 49 &amp;&amp; out[1] == 50 &amp;&amp; out[2] == 48 &amp;&amp; out[3] == 51 &amp;&amp; out[4] == 32;
+}</code></pre>
+
+<footer>Sprocket is licensed under Apache-2.0. <a href="https://github.com/SpideyZac/sprocket">Source on GitHub</a>.</footer>
+</main>
+</body>
+</html>

@@ -1,0 +1,105 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sprocket for C programmers - Sprocket</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header><div class="bar">
+  <a class="name" href="index.html">Sprocket</a>
+  <nav>
+    <a href="index.html">Start</a>
+    <a href="tutorial.html">Tutorial</a>
+    <a href="language.html">Language</a>
+    <a href="c.html" aria-current="page">From C</a>
+    <a href="hardware.html">Hardware</a>
+    <a href="optimizing.html">Optimizing</a>
+    <a href="library.html">Library</a>
+    <a href="tools.html">Tools</a>
+  </nav>
+</div></header>
+<main>
+
+<h1>Sprocket for C programmers</h1>
+<p class="lead">Sprocket looks like C on purpose, so most code reads as you expect. This page lists every place where it does not. Each difference removes undefined behavior or a common bug, or fits an 8-bit CPU with 8 KiB of RAM.</p>
+
+<h2>Nothing is undefined</h2>
+<table>
+  <tr><th>C</th><th>Sprocket</th></tr>
+  <tr><td>Signed overflow is undefined.</td><td>All integer arithmetic wraps, signed or not.</td></tr>
+  <tr><td>Reading an uninitialized local is undefined.</td><td>A compile error: the compiler proves every local is assigned before it is read. Globals without an initializer start at zero.</td></tr>
+  <tr><td>Out-of-bounds indexes are undefined.</td><td>Indexes are checked. Out of bounds traps: the program stops, and the debugger shows where. The optimizer removes checks it can prove unneeded.</td></tr>
+  <tr><td>Dividing by zero is undefined.</td><td><code>x / 0</code> is all ones and <code>x % 0</code> is <code>x</code>.</td></tr>
+  <tr><td>Shifting by the width or more is undefined.</td><td>Gives 0, or all sign bits for a signed <code>&gt;&gt;</code>. Shift amounts are read as unsigned.</td></tr>
+  <tr><td>Evaluation order is mostly unspecified.</td><td>Left to right: operands, then arguments, then an assignment's target before its value.</td></tr>
+  <tr><td>A dangling pointer to a local is undefined.</td><td>A compile error. A function cannot return a pointer that may point to its own locals, and only pointers to globals can be stored in globals or through other pointers.</td></tr>
+</table>
+
+<h2>Types and conversions</h2>
+<table>
+  <tr><th>C</th><th>Sprocket</th></tr>
+  <tr><td><code>int</code>, <code>long</code>, <code>char</code>, sizes that vary.</td><td><code>u8 i8 u16 i16</code>, always that size, and <code>bool</code>. There is nothing wider than 16 bits, and no floating point; <code>fix8_8</code> and friends are signed fixed point.</td></tr>
+  <tr><td>Integer promotion to <code>int</code>, implicit narrowing.</td><td>Implicit conversions only widen: <code>u8</code> to <code>u16</code> or <code>i16</code>, <code>i8</code> to <code>i16</code>. Anything else needs a cast, <code>(u8)x</code>.</td></tr>
+  <tr><td>Integers as conditions: <code>if (n)</code>.</td><td>Conditions must be <code>bool</code>: <code>if (n != 0)</code>. <code>!</code>, <code>&amp;&amp;</code>, and <code>||</code> take and give <code>bool</code>.</td></tr>
+  <tr><td>Literals typed by suffix: <code>1u</code>, <code>1L</code>.</td><td>Literals have no type; each must fit the type it meets. <code>u8 x = 300;</code> is an error.</td></tr>
+  <tr><td>Mixed signed and unsigned compare as unsigned.</td><td>Mixed <code>u8</code> and <code>i8</code> meet at <code>i16</code>, where both fit, so comparisons mean what they say.</td></tr>
+  <tr><td>Arithmetic in <code>int</code>.</td><td>Arithmetic happens in the operands' type, or in the type the result goes to when the operands widen to it: <code>u16 s = a * b;</code> with <code>u8</code> operands multiplies in 16 bits.</td></tr>
+  <tr><td><code>010</code> is octal.</td><td>An error, so nobody is surprised. <code>0x</code> and <code>0b</code> work.</td></tr>
+  <tr><td><code>union</code>, <code>float</code>, <code>long</code>.</td><td>Not in the language. <code>bits</code> types cover what unions are used for on hardware registers.</td></tr>
+  <tr><td>Enums are integers.</td><td>Enums are their own types, stored as <code>u8</code>; variants are written <code>Dir.Up</code>, and <code>(u8)Dir.Up</code> converts.</td></tr>
+</table>
+
+<h2>Statements and expressions</h2>
+<table>
+  <tr><th>C</th><th>Sprocket</th></tr>
+  <tr><td><code>x = y = 0</code>, <code>if ((c = next()))</code>, <code>a[i++]</code>.</td><td>Assignment, compound assignment, <code>x++</code>, and <code>x--</code> are statements, not expressions. There is no prefix <code>++</code>.</td></tr>
+  <tr><td><code>switch</code> falls through without <code>break</code>.</td><td>Cases never fall through. List several values as <code>case A, B:</code>. A switch over an enum must cover every variant or have <code>default:</code>.</td></tr>
+  <tr><td><code>p-&gt;x</code></td><td><code>p.x</code>: <code>.</code> reaches through pointers. <code>-&gt;</code> is an error that says so.</td></tr>
+  <tr><td>Pointer arithmetic, <code>p + 1</code>, <code>p[i]</code> on a pointer.</td><td>None. Index arrays, or pass a slice, <code>u8 v[]</code>, which carries its length.</td></tr>
+  <tr><td>Arrays decay to pointers; <code>sizeof a / sizeof a[0]</code>.</td><td>Arrays are values: <code>=</code> copies one. A <code>T v[]</code> parameter takes an array of any length, and <code>v.len</code> gives the length.</td></tr>
+  <tr><td>Recursion.</td><td>Not allowed. Locals live at fixed addresses, which is what makes them fast on this CPU, and functions that are never active together share them.</td></tr>
+  <tr><td>The comma operator, <code>goto</code>.</td><td>Neither.</td></tr>
+  <tr><td>Precedence of <code>&amp;</code> below <code>==</code>.</td><td>The same as C, so <code>(flags &amp; A) != 0</code> still needs its parentheses.</td></tr>
+</table>
+
+<h2>Programs and files</h2>
+<table>
+  <tr><th>C</th><th>Sprocket</th></tr>
+  <tr><td><code>#include</code>, headers, the preprocessor.</td><td><code>import "file.spk";</code> brings in that file's <code>public</code> items. There is no preprocessor: <code>const</code> globals are folded at compile time, and <code>inline</code> functions replace macros.</td></tr>
+  <tr><td><code>static</code> for file scope.</td><td>Items are private to their file unless marked <code>public</code>.</td></tr>
+  <tr><td><code>volatile</code>.</td><td>Hardware is declared with <code>at(addr)</code> (or reached through an <code>io</code> pointer), and every access to it happens exactly as written. Ordinary globals need nothing: a loop reads them afresh each time, so it sees an interrupt handler's changes.</td></tr>
+  <tr><td><code>malloc</code>.</td><td>No heap. Globals, locals at fixed addresses, and arrays sized at compile time.</td></tr>
+  <tr><td><code>int main(int argc, char **argv)</code>.</td><td><code>void main()</code>, or one returning a number. When it returns, the CPU idles.</td></tr>
+  <tr><td>Inline assembly.</td><td>None; <code>asm</code> is a reserved word. Hardware registers are typed globals, and built-ins such as <code>halt()</code> and <code>enable_interrupts()</code> are single instructions.</td></tr>
+</table>
+
+<h2>A function, side by side</h2>
+<pre><code>/* C */
+int count_set(const unsigned char *v, int n) {
+    int c = 0;
+    for (int i = 0; i &lt; n; i++)
+        if (v[i]) c++;
+    return c;
+}</code></pre>
+<pre><code class="program">// Sprocket
+u16 count_set(const u8 v[]) {
+    u16 c = 0;
+    for (u16 i = 0; i &lt; v.len; i++) {
+        if (v[i] != 0) {
+            c++;
+        }
+    }
+    return c;
+}
+
+u16 main() {
+    u8 grid[4] = {1, 0, 3, 0};
+    return count_set(grid);
+}</code></pre>
+
+<footer>Sprocket is licensed under Apache-2.0. <a href="https://github.com/SpideyZac/sprocket">Source on GitHub</a>.</footer>
+</main>
+</body>
+</html>
