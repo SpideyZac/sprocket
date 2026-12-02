@@ -23,6 +23,7 @@ const USAGE: &str = "usage: sprk check <file.spk>
        sprk dap  (the debugger for editors, over the Debug Adapter Protocol)
        sprk lsp  (the language server for editors)
        sprk bench [dir] [--check | --save]
+       sprk superopt <file.spk | dir>...  (searches for peephole rules; prints src/rules.rs)
        sprk fmt [--check] <file.spk | dir>...
 levels: -O0 (default), -O1, -O2, -Os, -Oz, -Ocycles; pack builds at -O2 unless told
 optimizer (build, pack, run, size, disasm, profile, debug): --profile <run.prof> guides it with
@@ -53,6 +54,7 @@ fn main() -> ExitCode {
         [cmd, path, rest @ ..] if cmd == "profile" => profile(path, rest),
         [cmd, path, rest @ ..] if cmd == "debug" => debug(path, rest),
         [cmd, rest @ ..] if cmd == "bench" => bench(rest),
+        [cmd, rest @ ..] if cmd == "superopt" && !rest.is_empty() => superopt(rest),
         [cmd, rest @ ..] if cmd == "fmt" => fmt(rest),
         [cmd] if cmd == "dap" => {
             dap::serve();
@@ -548,6 +550,61 @@ fn fmt(rest: &[String]) -> ExitCode {
     } else {
         ExitCode::SUCCESS
     }
+}
+
+/// Compiles each program (or each `.spk` file in each folder) at `-O1` and up, mines the runs
+/// of register instructions they use, searches each for a better sequence, and prints the rule
+/// table. Progress goes to standard error.
+fn superopt(paths: &[String]) -> ExitCode {
+    let mut files = Vec::new();
+    for p in paths {
+        let path = Path::new(p);
+        let found = if path.is_dir() {
+            std::fs::read_dir(path).map(|d| {
+                let mut v: Vec<PathBuf> = d
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|p| p.extension().is_some_and(|e| e == "spk"))
+                    .collect();
+                v.sort();
+                v
+            })
+        } else {
+            std::fs::metadata(path).map(|_| vec![path.to_path_buf()])
+        };
+        match found {
+            Ok(v) => files.extend(v),
+            Err(err) => {
+                eprintln!("error: cannot read {p}: {err}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+    let mut windows = std::collections::HashMap::new();
+    for file in &files {
+        for level in [OptLevel::O1, OptLevel::O2, OptLevel::Os, OptLevel::Oz] {
+            let opts = Options {
+                opt: level,
+                listing: true,
+                skip_rules: true,
+                ..Options::default()
+            };
+            let Some(built) = compile(&file.to_string_lossy(), &opts, &Limits::default(), None)
+            else {
+                return ExitCode::FAILURE;
+            };
+            let listing = built.rom.listing.unwrap_or_default();
+            sprk::superopt::mine(&listing, 1, 3, &mut windows);
+        }
+    }
+    let rules = sprk::superopt::rules(&windows, |i, n| {
+        if i % 50 == 0 {
+            eprintln!("searching {i} of {n} runs");
+        }
+    });
+    eprintln!("{} rules", rules.len());
+    print!("{}", sprk::superopt::table_source(&rules));
+    ExitCode::SUCCESS
 }
 
 /// Collects `path` if it is a file, or the `.spk` files under it, sorted.

@@ -41,6 +41,8 @@ pub struct Options {
     pub profile: Option<std::sync::Arc<crate::freq::Counts>>,
     /// `--opt-bisect=N`: run only the first `N` optimization steps.
     pub opt_bisect: Option<u32>,
+    /// For `sprk superopt`'s search: leave the superoptimizer's rules out of the peephole pass.
+    pub skip_rules: bool,
 }
 
 pub struct Rom {
@@ -1122,6 +1124,9 @@ fn compile_with(m: &ir::Module, opts: &Options, keep_data_calls: bool) -> Result
         }
         if peephole {
             g.items = crate::peephole::run(std::mem::take(&mut g.items));
+            if !opts.skip_rules && crate::superopt::apply(&mut g.items, crate::rules::RULES) {
+                g.items = crate::peephole::run(std::mem::take(&mut g.items));
+            }
         }
         // Banked code shares sequences bank by bank, once the banks are known.
         if !banked && outline {

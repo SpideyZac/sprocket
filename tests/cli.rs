@@ -305,6 +305,24 @@ fn opt_bisect_numbers_steps() {
 }
 
 #[test]
+fn superopt_prints_a_rule_table() {
+    let path = program("superopt");
+    let (ok, out, err) = sprk(&["superopt", path.to_str().unwrap()]);
+    assert!(ok, "{err}");
+    assert!(err.trim_end().ends_with(" rules"), "{err}");
+    assert!(out.starts_with("//! Peephole rules"), "{out}");
+    assert!(
+        out.contains("pub(crate) const RULES: &[Rule] = &["),
+        "{out}"
+    );
+    let (ok, _, _) = sprk(&["superopt"]);
+    assert!(!ok);
+    let (ok, _, err) = sprk(&["superopt", "missing.spk"]);
+    assert!(!ok && err.contains("missing.spk"), "{err}");
+    let _ = std::fs::remove_dir_all(path.parent().unwrap());
+}
+
+#[test]
 fn debug_headless() {
     use std::io::Write;
     let dir = std::env::temp_dir().join(format!("sprk-debug-{}", std::process::id()));

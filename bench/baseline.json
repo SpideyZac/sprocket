@@ -1,72 +1,72 @@
 {
   "collide.spk": {
     "-O0": { "rom": 2220, "ram": 168, "cycles": 1574100 },
-    "-O1": { "rom": 1651, "ram": 83, "cycles": 762848 },
-    "-O2": { "rom": 1491, "ram": 76, "cycles": 624933 },
-    "-Os": { "rom": 1491, "ram": 76, "cycles": 624933 },
-    "-Oz": { "rom": 1458, "ram": 76, "cycles": 779793 },
-    "-Ocycles": { "rom": 1491, "ram": 76, "cycles": 624933 },
-    "-O2 --profile": { "rom": 1491, "ram": 76, "cycles": 624933 },
-    "-Os --profile": { "rom": 1491, "ram": 76, "cycles": 624933 }
+    "-O1": { "rom": 1622, "ram": 83, "cycles": 756346 },
+    "-O2": { "rom": 1439, "ram": 76, "cycles": 611056 },
+    "-Os": { "rom": 1439, "ram": 76, "cycles": 611056 },
+    "-Oz": { "rom": 1408, "ram": 76, "cycles": 762556 },
+    "-Ocycles": { "rom": 1439, "ram": 76, "cycles": 611056 },
+    "-O2 --profile": { "rom": 1439, "ram": 76, "cycles": 611056 },
+    "-Os --profile": { "rom": 1439, "ram": 76, "cycles": 611056 }
   },
   "digits.spk": {
     "-O0": { "rom": 1552, "ram": 57, "cycles": 8768094 },
-    "-O1": { "rom": 1325, "ram": 24, "cycles": 8520078 },
-    "-O2": { "rom": 1240, "ram": 20, "cycles": 7919664 },
-    "-Os": { "rom": 1240, "ram": 20, "cycles": 7919664 },
-    "-Oz": { "rom": 1219, "ram": 20, "cycles": 7943664 },
-    "-Ocycles": { "rom": 1665, "ram": 19, "cycles": 7103264 },
-    "-O2 --profile": { "rom": 1316, "ram": 20, "cycles": 7895664 },
-    "-Os --profile": { "rom": 1316, "ram": 20, "cycles": 7895664 }
+    "-O1": { "rom": 1294, "ram": 24, "cycles": 7966276 },
+    "-O2": { "rom": 1209, "ram": 20, "cycles": 7404262 },
+    "-Os": { "rom": 1209, "ram": 20, "cycles": 7404262 },
+    "-Oz": { "rom": 1189, "ram": 20, "cycles": 7428262 },
+    "-Ocycles": { "rom": 1628, "ram": 19, "cycles": 6640262 },
+    "-O2 --profile": { "rom": 1286, "ram": 20, "cycles": 7381262 },
+    "-Os --profile": { "rom": 1286, "ram": 20, "cycles": 7381262 }
   },
   "life.spk": {
     "-O0": { "rom": 2951, "ram": 630, "cycles": 8190851 },
-    "-O1": { "rom": 2150, "ram": 525, "cycles": 3370379 },
-    "-O2": { "rom": 2007, "ram": 523, "cycles": 2994909 },
-    "-Os": { "rom": 2007, "ram": 523, "cycles": 2994909 },
-    "-Oz": { "rom": 1990, "ram": 523, "cycles": 3534459 },
-    "-Ocycles": { "rom": 2132, "ram": 523, "cycles": 2126557 },
-    "-O2 --profile": { "rom": 2007, "ram": 523, "cycles": 2542397 },
-    "-Os --profile": { "rom": 2007, "ram": 523, "cycles": 2542397 }
+    "-O1": { "rom": 2116, "ram": 525, "cycles": 3318777 },
+    "-O2": { "rom": 1957, "ram": 523, "cycles": 2819900 },
+    "-Os": { "rom": 1957, "ram": 523, "cycles": 2819900 },
+    "-Oz": { "rom": 1948, "ram": 523, "cycles": 2992400 },
+    "-Ocycles": { "rom": 2065, "ram": 523, "cycles": 1967932 },
+    "-O2 --profile": { "rom": 1958, "ram": 523, "cycles": 2381812 },
+    "-Os --profile": { "rom": 1958, "ram": 523, "cycles": 2381812 }
   },
   "physics.spk": {
     "-O0": { "rom": 2898, "ram": 233, "cycles": 13448801 },
-    "-O1": { "rom": 1919, "ram": 74, "cycles": 12364555 },
-    "-O2": { "rom": 1740, "ram": 76, "cycles": 12270041 },
-    "-Os": { "rom": 1740, "ram": 76, "cycles": 12270041 },
-    "-Oz": { "rom": 1619, "ram": 76, "cycles": 12573161 },
-    "-Ocycles": { "rom": 1740, "ram": 76, "cycles": 12270041 },
-    "-O2 --profile": { "rom": 1740, "ram": 76, "cycles": 12270041 },
-    "-Os --profile": { "rom": 1740, "ram": 76, "cycles": 12270041 }
+    "-O1": { "rom": 1888, "ram": 74, "cycles": 11556837 },
+    "-O2": { "rom": 1681, "ram": 76, "cycles": 11432604 },
+    "-Os": { "rom": 1681, "ram": 76, "cycles": 11432604 },
+    "-Oz": { "rom": 1574, "ram": 76, "cycles": 11679734 },
+    "-Ocycles": { "rom": 1681, "ram": 76, "cycles": 11432604 },
+    "-O2 --profile": { "rom": 1681, "ram": 76, "cycles": 11432604 },
+    "-Os --profile": { "rom": 1681, "ram": 76, "cycles": 11432604 }
   },
   "scroll.spk": {
     "-O0": { "rom": 5057, "ram": 3168, "cycles": 1607615 },
-    "-O1": { "rom": 4535, "ram": 3087, "cycles": 816059 },
-    "-O2": { "rom": 4387, "ram": 3084, "cycles": 649215 },
-    "-Os": { "rom": 4387, "ram": 3084, "cycles": 649215 },
-    "-Oz": { "rom": 4359, "ram": 3084, "cycles": 813567 },
-    "-Ocycles": { "rom": 4387, "ram": 3084, "cycles": 649215 },
-    "-O2 --profile": { "rom": 4387, "ram": 3084, "cycles": 649215 },
-    "-Os --profile": { "rom": 4387, "ram": 3084, "cycles": 649215 }
+    "-O1": { "rom": 4505, "ram": 3087, "cycles": 809849 },
+    "-O2": { "rom": 4355, "ram": 3084, "cycles": 640830 },
+    "-Os": { "rom": 4355, "ram": 3084, "cycles": 640830 },
+    "-Oz": { "rom": 4328, "ram": 3084, "cycles": 805182 },
+    "-Ocycles": { "rom": 4355, "ram": 3084, "cycles": 640830 },
+    "-O2 --profile": { "rom": 4355, "ram": 3084, "cycles": 640830 },
+    "-Os --profile": { "rom": 4355, "ram": 3084, "cycles": 640830 }
   },
   "sort.spk": {
     "-O0": { "rom": 2225, "ram": 216, "cycles": 6762616 },
-    "-O1": { "rom": 1631, "ram": 148, "cycles": 3473923 },
-    "-O2": { "rom": 1612, "ram": 143, "cycles": 2823963 },
-    "-Os": { "rom": 1612, "ram": 143, "cycles": 2823963 },
-    "-Oz": { "rom": 1517, "ram": 143, "cycles": 3156510 },
-    "-Ocycles": { "rom": 1612, "ram": 143, "cycles": 2823963 },
-    "-O2 --profile": { "rom": 1612, "ram": 143, "cycles": 2823963 },
-    "-Os --profile": { "rom": 1612, "ram": 143, "cycles": 2823963 }
+    "-O1": { "rom": 1593, "ram": 148, "cycles": 3375008 },
+    "-O2": { "rom": 1571, "ram": 143, "cycles": 2692089 },
+    "-Os": { "rom": 1571, "ram": 143, "cycles": 2692089 },
+    "-Oz": { "rom": 1482, "ram": 143, "cycles": 3057007 },
+    "-Ocycles": { "rom": 1571, "ram": 143, "cycles": 2692089 },
+    "-O2 --profile": { "rom": 1571, "ram": 143, "cycles": 2692089 },
+    "-Os --profile": { "rom": 1571, "ram": 143, "cycles": 2692089 }
   },
   "sprites.spk": {
     "-O0": { "rom": 2909, "ram": 462, "cycles": 9691800 },
-    "-O1": { "rom": 2221, "ram": 373, "cycles": 2125294 },
-    "-O2": { "rom": 1991, "ram": 370, "cycles": 1299445 },
-    "-Os": { "rom": 1991, "ram": 370, "cycles": 1299445 },
-    "-Oz": { "rom": 1899, "ram": 370, "cycles": 1689565 },
-    "-Ocycles": { "rom": 1991, "ram": 370, "cycles": 1299445 },
-    "-O2 --profile": { "rom": 1991, "ram": 370, "cycles": 1299445 },
-    "-Os --profile": { "rom": 1991, "ram": 370, "cycles": 1299445 }
+    "-O1": { "rom": 2176, "ram": 373, "cycles": 2059220 },
+    "-O2": { "rom": 1936, "ram": 370, "cycles": 1261973 },
+    "-Os": { "rom": 1936, "ram": 370, "cycles": 1261973 },
+    "-Oz": { "rom": 1851, "ram": 370, "cycles": 1651693 },
+    "-Ocycles": { "rom": 1936, "ram": 370, "cycles": 1261973 },
+    "-O2 --profile": { "rom": 1936, "ram": 370, "cycles": 1261973 },
+    "-Os --profile": { "rom": 1936, "ram": 370, "cycles": 1261973 }
   }
 }

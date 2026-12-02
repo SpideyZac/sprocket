@@ -343,6 +343,104 @@ impl Op {
     }
 }
 
+const R8S: [R8; 8] = [R8::B, R8::C, R8::D, R8::E, R8::H, R8::L, R8::HlInd, R8::A];
+const R16S: [R16; 4] = [R16::Bc, R16::De, R16::Hl, R16::Sp];
+const STKS: [Stk; 4] = [Stk::Bc, Stk::De, Stk::Hl, Stk::Af];
+const INDS: [Ind; 4] = [Ind::Bc, Ind::De, Ind::HlInc, Ind::HlDec];
+const CONDS: [Cond; 4] = [Cond::Nz, Cond::Z, Cond::Nc, Cond::C];
+const ALUS: [Alu; 8] = [
+    Alu::Add,
+    Alu::Adc,
+    Alu::Sub,
+    Alu::Sbc,
+    Alu::And,
+    Alu::Xor,
+    Alu::Or,
+    Alu::Cp,
+];
+const ROTS: [Rot; 8] = [
+    Rot::Rlc,
+    Rot::Rrc,
+    Rot::Rl,
+    Rot::Rr,
+    Rot::Sla,
+    Rot::Sra,
+    Rot::Swap,
+    Rot::Srl,
+];
+
+/// The instruction machine code `b` starts with, if it is one: [`Op::encode`] backwards, with
+/// addresses as numbers.
+pub fn decode(b: &[u8]) -> Option<Op> {
+    use Op::*;
+    let op = *b.first()?;
+    let r = |i: u8| R8S[usize::from(i & 7)];
+    let pair = |i: u8| R16S[usize::from(i >> 4 & 3)];
+    let cond = |i: u8| CONDS[usize::from(i >> 3 & 3)];
+    let n = || b.get(1).copied();
+    let w = || Some(Word::Abs(u16::from_le_bytes([*b.get(1)?, *b.get(2)?])));
+    Some(match op {
+        0x00 => Nop,
+        0x10 => Stop,
+        0x76 => Halt,
+        0xF3 => Di,
+        0xFB => Ei,
+        0x40..=0x7F => Ld(r(op >> 3), r(op)),
+        0x80..=0xBF => Arith(ALUS[usize::from(op >> 3 & 7)], r(op)),
+        0x0A | 0x1A | 0x2A | 0x3A => LdA(INDS[usize::from(op >> 4)]),
+        0x02 | 0x12 | 0x22 | 0x32 => StA(INDS[usize::from(op >> 4)]),
+        0xFA => LdAAbs(w()?),
+        0xEA => StAAbs(w()?),
+        0xF0 => LdhA(n()?),
+        0xE0 => SthA(n()?),
+        0xF2 => LdhAC,
+        0xE2 => SthCA,
+        0xF9 => LdSpHl,
+        0x08 => StSp(w()?),
+        0xF8 => LdHlSp(n()? as i8),
+        0xE8 => AddSp(n()? as i8),
+        0x07 => Rlca,
+        0x0F => Rrca,
+        0x17 => Rla,
+        0x1F => Rra,
+        0x27 => Daa,
+        0x2F => Cpl,
+        0x37 => Scf,
+        0x3F => Ccf,
+        0xC3 => Jp(None, w()?),
+        0xE9 => JpHl,
+        0x18 => Jr(None, n()? as i8),
+        0xCD => Call(None, w()?),
+        0xC9 => Ret(None),
+        0xD9 => Reti,
+        0xCB => {
+            let c = n()?;
+            match c >> 6 {
+                0 => Cb(ROTS[usize::from(c >> 3 & 7)], r(c)),
+                1 => Bit(c >> 3 & 7, r(c)),
+                2 => Res(c >> 3 & 7, r(c)),
+                _ => Set(c >> 3 & 7, r(c)),
+            }
+        }
+        _ if op & 0xC7 == 0x06 => LdI(r(op >> 3), n()?),
+        _ if op & 0xC7 == 0x04 => Inc(r(op >> 3)),
+        _ if op & 0xC7 == 0x05 => Dec(r(op >> 3)),
+        _ if op & 0xC7 == 0xC6 => ArithI(ALUS[usize::from(op >> 3 & 7)], n()?),
+        _ if op & 0xC7 == 0xC7 => Rst(op & 0x38),
+        _ if op & 0xCF == 0x01 => Ld16(pair(op), w()?),
+        _ if op & 0xCF == 0x03 => Inc16(pair(op)),
+        _ if op & 0xCF == 0x0B => Dec16(pair(op)),
+        _ if op & 0xCF == 0x09 => AddHl(pair(op)),
+        _ if op & 0xCF == 0xC5 => Push(STKS[usize::from(op >> 4 & 3)]),
+        _ if op & 0xCF == 0xC1 => Pop(STKS[usize::from(op >> 4 & 3)]),
+        _ if op & 0xE7 == 0xC2 => Jp(Some(cond(op)), w()?),
+        _ if op & 0xE7 == 0x20 => Jr(Some(cond(op)), n()? as i8),
+        _ if op & 0xE7 == 0xC4 => Call(Some(cond(op)), w()?),
+        _ if op & 0xE7 == 0xC0 => Ret(Some(cond(op))),
+        _ => return None,
+    })
+}
+
 impl fmt::Display for R8 {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         let s = ["b", "c", "d", "e", "h", "l", "[hl]", "a"][*self as usize];
@@ -439,6 +537,35 @@ impl fmt::Display for Op {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decode_reverses_encode() {
+        let mut count = 0;
+        for first in 0..=255u8 {
+            for second in [0x00u8, 0x5A, 0xCB, 0xFF] {
+                let bytes = [first, second, 0x34];
+                let Some(op) = decode(&bytes) else {
+                    continue;
+                };
+                let mut out = Vec::new();
+                op.encode(&|_| 0, &mut out);
+                // `stop` ignores its second byte.
+                let len = if op == Op::Stop { 1 } else { out.len() };
+                assert_eq!(out[..len], bytes[..len], "{op}");
+                count += 1;
+            }
+        }
+        // 11 opcodes have no instruction.
+        assert_eq!(count, (256 - 11) * 4);
+        for second in 0..=255u8 {
+            let op = decode(&[0xCB, second]).expect("every 0xCB opcode is one");
+            let mut out = Vec::new();
+            op.encode(&|_| 0, &mut out);
+            assert_eq!(out, [0xCB, second], "{op}");
+        }
+        assert_eq!(decode(&[0x3E]), None, "missing operand");
+        assert_eq!(decode(&[]), None);
+    }
 
     const R8S: [R8; 8] = [R8::B, R8::C, R8::D, R8::E, R8::H, R8::L, R8::HlInd, R8::A];
     const R16S: [R16; 4] = [R16::Bc, R16::De, R16::Hl, R16::Sp];
