@@ -95,6 +95,25 @@ fn adventure() {
     game("adventure");
 }
 
+/// The game the tutorial builds; the tutorial's last listing must be this file.
+#[test]
+fn dodge() {
+    game("dodge");
+    let tutorial =
+        std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/tutorial.html"))
+            .unwrap();
+    let listing = tutorial
+        .split("<code class=\"program\" id=\"dodge\">")
+        .nth(1)
+        .and_then(|rest| rest.split("</code>").next())
+        .expect("the tutorial's full listing")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&");
+    let file = std::fs::read_to_string(examples().join("dodge/game.spk")).unwrap();
+    assert_eq!(listing.trim(), file.replace("\r\n", "\n").trim());
+}
+
 fn frames(gb: &mut Gameboy, n: u32) {
     for _ in 0..n {
         gb.run_frame();
@@ -183,7 +202,8 @@ fn site_programs_compile() {
     for page in std::fs::read_dir(site).unwrap() {
         let path = page.unwrap().path();
         let html = std::fs::read_to_string(&path).unwrap();
-        for block in html.split("<code class=\"program\">").skip(1) {
+        for block in html.split("<code class=\"program\"").skip(1) {
+            let block = &block[block.find('>').expect("the tag ends") + 1..];
             let src = block.split("</code>").next().unwrap();
             let src = src
                 .replace("&lt;", "<")
@@ -488,4 +508,65 @@ fn catch() {
         let best: Vec<u8> = (16..19).map(|x| next.bus.peek(0x9800 + x)).collect();
         assert_eq!(best, score, "{opt:?}: the best score came back");
     });
+}
+
+/// Every public item of the standard library is in the library reference.
+#[test]
+fn library_reference_names_every_public_item() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let page = std::fs::read_to_string(root.join("docs/library.html")).unwrap();
+    let mut missing = vec![];
+    for entry in std::fs::read_dir(root.join("std")).unwrap() {
+        let path = entry.unwrap().path();
+        for line in std::fs::read_to_string(&path).unwrap().lines() {
+            let Some(item) = line.strip_prefix("public ") else {
+                continue;
+            };
+            let head = item.split(['(', '[', '=', ';', '{', ':']).next().unwrap();
+            let head = head.trim().trim_end_matches(" at");
+            let name = head.rsplit(' ').next().unwrap();
+            if !page.contains(&format!("<code>{name}</code>"))
+                && !page.contains(&format!(" {name}("))
+                && !page.contains(&format!(" {name}["))
+                && !page.contains(&format!(" {name} {{"))
+                && !page.contains(&format!(" {name}</code>"))
+                && !page.contains(&format!("<code>{name}("))
+                && !page.contains(&format!("<code>{name}["))
+            {
+                missing.push(format!("{}: {name}", path.display()));
+            }
+        }
+    }
+    assert!(missing.is_empty(), "not in docs/library.html: {missing:#?}");
+}
+
+/// Every page has the same navigation bar, marking itself as the current page.
+#[test]
+fn site_pages_share_navigation() {
+    let site = Path::new(env!("CARGO_MANIFEST_DIR")).join("docs");
+    let nav = |html: &str| {
+        let start = html.find("<nav>").expect("a nav");
+        html[start..html.find("</nav>").expect("a nav end")].replace("\r\n", "\n")
+    };
+    let index = std::fs::read_to_string(site.join("index.html")).unwrap();
+    let shared = nav(&index).replace(" aria-current=\"page\"", "");
+    let mut pages = 0;
+    for entry in std::fs::read_dir(&site).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_none_or(|e| e != "html") {
+            continue;
+        }
+        let name = path.file_name().unwrap().to_str().unwrap().to_string();
+        let html = std::fs::read_to_string(&path).unwrap();
+        let link = format!("<a href=\"{name}\">");
+        assert!(shared.contains(&link), "{name} is not in the navigation");
+        let mine = shared.replace(&link, &format!("<a href=\"{name}\" aria-current=\"page\">"));
+        assert_eq!(nav(&html), mine, "{name}: navigation differs");
+        pages += 1;
+    }
+    assert_eq!(
+        pages,
+        shared.matches("<a ").count(),
+        "a page is linked but missing"
+    );
 }

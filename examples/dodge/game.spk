@@ -1,0 +1,242 @@
+// Dodge: rocks fall, and you move with left and right to stay clear. The score counts the
+// seconds you last, and the best score is saved on the cartridge.
+
+import "std/gb.spk";
+import "std/sprite.spk";
+import "std/input.spk";
+import "std/text.spk";
+import "std/math.spk";
+import "std/collide.spk";
+import "std/sound.spk";
+
+const u8 PLAYER_GLYPH[8] = {0x18, 0x3C, 0x18, 0x7E, 0x99, 0x18, 0x24, 0x66};
+const u8 ROCK_GLYPH[8] = {0x3C, 0x7E, 0xDF, 0xBF, 0xFF, 0xFB, 0x7E, 0x3C};
+const u8 GROUND_GLYPH[8] = {0xFF, 0x00, 0xAA, 0x55, 0xAA, 0x55, 0xAA, 0x55};
+
+// Tiles: the player, a rock, and the ground, then the font from tile 32.
+const u8 PLAYER = 0;
+const u8 ROCK = 1;
+const u8 GROUND = 2;
+
+const u8 ROCKS = 6;
+const i16 PLAYER_Y = 128;
+
+struct Rock { i16 x; i16 y; u8 speed; }
+
+Rock rocks[ROCKS];
+i16 player_x = 76;
+u8 level = 1;
+u8 timer;
+u16 score;
+sram u16 best;
+// True before the first game and after each one, while the window says so.
+bool over = true;
+
+// The scores as tiles, worked out in `main`, for the handler to copy when `changed`.
+u8 score_tiles[5];
+u8 best_tiles[5];
+bool changed = true;
+u8 frames;
+
+// Vblank, a fourteenth of each frame, is when the screen can change, and the handler must be
+// done by its end. So it only copies: the sprites, the scores when they changed, and whether
+// the window is on.
+interrupt(vblank) void on_vblank() {
+    sprites_flush();
+    if (changed) {
+        for (u8 i = 0; i < 5; i++) {
+            MAP[0][6 + i] = score_tiles[i];
+            MAP[0][16 + i] = best_tiles[i];
+        }
+        changed = false;
+    }
+    LCDC.win_on = over;
+    frames++;
+}
+
+const u16 TENS[4] = {10000, 1000, 100, 10};
+
+// Writes `n` into `out` as tiles of the font, left-aligned, padded with spaces.
+void digits(u16 n, u8 out[]) {
+    u8 zero = font_base + 16;
+    u8 count = 0;
+    for (u8 p = 0; p < 4; p++) {
+        u8 d = 0;
+        while (n >= TENS[p]) {
+            n -= TENS[p];
+            d++;
+        }
+        if (d != 0 || count != 0) {
+            out[count] = zero + d;
+            count++;
+        }
+    }
+    out[count] = zero + (u8)n;
+    for (u8 i = count + 1; i < 5; i++) {
+        out[i] = font_base;
+    }
+}
+
+void show_score() {
+    digits(score, score_tiles);
+    changed = true;
+}
+
+void show_best() {
+    digits(best, best_tiles);
+    changed = true;
+}
+
+// Puts rock `i` back above the screen at a random place and speed.
+void drop(u8 i, i16 height) {
+    rocks[i] = {(i16)rand_below(152), -8 - height, 1 + rand_below(level)};
+}
+
+void start() {
+    score = 0;
+    level = 1;
+    timer = 0;
+    player_x = 76;
+    for (u8 i = 0; i < ROCKS; i++) {
+        drop(i, (i16)i * 24);
+    }
+    show_score();
+    over = false;
+}
+
+// Whether the player touches rock `r`. The boxes are a little smaller than the tiles, to be
+// fair.
+bool hit(Rock* r) {
+    Rect me = {player_x + 2, PLAYER_Y + 2, 4, 6};
+    Rect rock = {r.x + 1, r.y + 1, 6, 6};
+    return overlaps(&me, &rock);
+}
+
+const u8 GAME_OVER[9] = "GAME OVER";
+
+void game_over() {
+    over = true;
+    sfx_noise(0x55, 15, 3);
+    // With the LCD on, a VRAM write can be lost; `vram_put` tries until it sticks.
+    for (u8 i = 0; i < 9; i++) {
+        vram_put(&MAP_HI[1][5 + i], GAME_OVER[i] - 32 + font_base);
+    }
+    if (score > best) {
+        best = score;
+        save();
+        show_best();
+    }
+}
+
+void step() {
+    if ((pad_held & LEFT) != 0 && player_x > 0) {
+        player_x -= 2;
+    }
+    if ((pad_held & RIGHT) != 0 && player_x < 152) {
+        player_x += 2;
+    }
+    for (u8 i = 0; i < ROCKS; i++) {
+        rocks[i].y += rocks[i].speed;
+        if (rocks[i].y > 144) {
+            drop(i, 0);
+        }
+        if (hit(&rocks[i])) {
+            game_over();
+            return;
+        }
+    }
+    // A point a second, and faster rocks every ten.
+    timer++;
+    if (timer == 60) {
+        timer = 0;
+        score++;
+        show_score();
+        sfx_tone(1, 36, 2, 8, 1);
+        if (level < 4 && score == (u16)level * 10) {
+            level++;
+        }
+    }
+}
+
+void draw() {
+    sprite_put(0, player_x, PLAYER_Y, PLAYER, 0);
+    for (u8 i = 0; i < ROCKS; i++) {
+        sprite_put(1 + i, rocks[i].x, rocks[i].y, ROCK, 0);
+    }
+}
+
+const u8 TITLE[5] = "DODGE";
+const u8 PRESS[11] = "PRESS START";
+
+void main() {
+    lcd_off();
+    put_glyph(PLAYER, PLAYER_GLYPH, Shade.Black);
+    put_glyph(ROCK, ROCK_GLYPH, Shade.Dark);
+    put_glyph(GROUND, GROUND_GLYPH, Shade.Dark);
+    font_load(32, Shade.Black);
+    clear_screen(font_base);
+    for (u8 x = 0; x < 20; x++) {
+        MAP[17][x] = GROUND;
+        // The window covers the screen from line 64 down, so it needs the ground too.
+        MAP_HI[9][x] = GROUND;
+    }
+    print(0, 0, "SCORE");
+    print(11, 0, "BEST");
+    // The window shows the other map, MAP_HI. Row 1 says "GAME OVER" after a game.
+    for (u8 i = 0; i < TITLE.len; i++) {
+        MAP_HI[1][7 + i] = TITLE[i] - 32 + font_base;
+    }
+    for (u8 i = 0; i < PRESS.len; i++) {
+        MAP_HI[3][4 + i] = PRESS[i] - 32 + font_base;
+    }
+    WY = 64;
+    WX = 7;
+    show_score();
+    show_best();
+    // Rocks wait above the screen until the first game.
+    for (u8 i = 0; i < ROCKS; i++) {
+        rocks[i] = {0, -16, 0};
+    }
+    sprites_hide_all();
+    draw();
+    BGP = { .c0 = Shade.White, .c1 = Shade.Light, .c2 = Shade.Dark, .c3 = Shade.Black };
+    OBP0 = { .c0 = Shade.White, .c1 = Shade.Light, .c2 = Shade.Dark, .c3 = Shade.Black };
+    LCDC = {
+        .lcd_on = true, .bg_on = true, .obj_on = true, .tiles_lo = true, .win_on = true,
+        .win_map_hi = true
+    };
+    sound_on();
+    IF = {};
+    IE = { .vblank = true };
+    enable_interrupts();
+
+    u8 last = frames;
+    while (true) {
+        // Sleep until the handler has run, so each pass is one frame.
+        while (frames == last) {
+            halt();
+        }
+        last = frames;
+        pad_update();
+        if (!over) {
+            step();
+        } else if ((pad_pressed & START) != 0) {
+            start();
+        }
+        draw();
+    }
+}
+
+test bool rocks_hit_the_player() {
+    player_x = 40;
+    Rock near = {42, PLAYER_Y - 4, 1};
+    Rock far = {60, PLAYER_Y, 1};
+    return hit(&near) && !hit(&far);
+}
+
+test bool scores_show_as_tiles() {
+    font_base = 32;
+    u8 out[5] = {};
+    digits(1203, out);
+    return out[0] == 49 && out[1] == 50 && out[2] == 48 && out[3] == 51 && out[4] == 32;
+}

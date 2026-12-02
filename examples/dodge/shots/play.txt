@@ -1,0 +1,12 @@
+# The title, then a game: step left, then stand still until a rock lands on you.
+wait 240
+shot title
+hold start
+wait 2
+hold left
+wait 10
+hold
+wait 120
+shot falling
+wait 900
+shot over
