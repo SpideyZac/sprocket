@@ -186,7 +186,6 @@ fn every_example_is_tested() {
     }
 }
 
-/// Every `<code class="program">` block on the documentation site compiles.
 /// The same source always builds the same ROM, at every level.
 #[test]
 fn builds_are_reproducible() {
@@ -195,6 +194,32 @@ fn builds_are_reproducible() {
     }
 }
 
+//// Checks that a documented program is formatted, compiles at every level, and keeps its budgets.
+fn check_program(src: &str, origin: &str) {
+    let formatted = fmt::format(src).unwrap_or_else(|d| panic!("{origin}:\n{src}\n{d:#?}"));
+    assert_eq!(formatted.trim_end(), src.trim(), "{origin}: not formatted");
+    let (files, diags) = load::load_mem(&[("main.spk", src)]);
+    assert!(diags.is_empty(), "{origin}:\n{src}\n{diags:#?}");
+    let (program, diags) = sema::check(&files);
+    let msgs: Vec<_> = diags.iter().map(|(_, d)| &d.message).collect();
+    assert!(msgs.is_empty(), "{origin}:\n{src}\n{msgs:#?}");
+    let module = build::build(&files, &program);
+    for opt in OptLevel::ALL {
+        let options = Options {
+            opt,
+            ..Options::default()
+        };
+        let rom =
+            codegen::compile(&module, &options).unwrap_or_else(|e| panic!("{origin}:\n{src}\n{e}"));
+        let over: Vec<_> = sprk::budget::check(&module, &files, &rom)
+            .into_iter()
+            .map(|(_, d)| d.message)
+            .collect();
+        assert!(over.is_empty(), "{origin}:\n{src}\n{opt:?}: {over:#?}");
+    }
+}
+
+/// Every `<code class="program">` block on the documentation site compiles.
 #[test]
 fn site_programs_compile() {
     let site = Path::new(env!("CARGO_MANIFEST_DIR")).join("docs");
@@ -209,32 +234,25 @@ fn site_programs_compile() {
                 .replace("&lt;", "<")
                 .replace("&gt;", ">")
                 .replace("&amp;", "&");
-            let formatted = fmt::format(&src).unwrap_or_else(|d| panic!("{src}\n{d:#?}"));
-            let shown = path.display();
-            assert_eq!(formatted.trim_end(), src.trim(), "{shown}: not formatted");
-            let (files, diags) = load::load_mem(&[("main.spk", &src)]);
-            assert!(diags.is_empty(), "{}:\n{src}\n{diags:#?}", path.display());
-            let (program, diags) = sema::check(&files);
-            let msgs: Vec<_> = diags.iter().map(|(_, d)| &d.message).collect();
-            assert!(msgs.is_empty(), "{}:\n{src}\n{msgs:#?}", path.display());
-            let module = build::build(&files, &program);
-            for opt in OptLevel::ALL {
-                let options = Options {
-                    opt,
-                    ..Options::default()
-                };
-                let rom =
-                    codegen::compile(&module, &options).unwrap_or_else(|e| panic!("{src}\n{e}"));
-                let over: Vec<_> = sprk::budget::check(&module, &files, &rom)
-                    .into_iter()
-                    .map(|(_, d)| d.message)
-                    .collect();
-                assert!(over.is_empty(), "{src}\n{opt:?}: {over:#?}");
-            }
+            check_program(&src, &path.display().to_string());
             count += 1;
         }
     }
     assert!(count >= 5, "found only {count} programs");
+}
+
+/// The README's program compiles too.
+#[test]
+fn readme_program_compiles() {
+    let readme =
+        std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("README.md")).unwrap();
+    let readme = readme.replace("\r\n", "\n");
+    let src = readme
+        .split("```c\n")
+        .nth(1)
+        .and_then(|rest| rest.split("```").next())
+        .expect("a program in the README");
+    check_program(src, "README.md");
 }
 
 #[test]
