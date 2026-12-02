@@ -128,17 +128,24 @@ public void print(u8 x, u8 y, const u8 text[]) {
     }
 }
 
-// Writes `n` in decimal from column `x` of row `y`, and returns how many digits it took.
+const u16 TENS[4] = {10000, 1000, 100, 10};
+
+// Writes `n` in decimal from column `x` of row `y`, and returns how many digits it took. Call
+// with the LCD off or during vblank: it counts digits by subtraction, without dividing, so it
+// fits in vblank.
 public u8 print_u16(u8 x, u8 y, u16 n) {
-    u8 digits[5] = {};
     u8 count = 0;
-    do {
-        digits[count] = (u8)(n % 10);
-        n /= 10;
-        count++;
-    } while (n != 0);
-    for (u8 i = 0; i < count; i++) {
-        MAP[y & 31][(x + i) & 31] = digits[count - 1 - i] + 48 - 32 + font_base;
+    for (u8 p = 0; p < 4; p++) {
+        u8 d = 0;
+        while (n >= TENS[p]) {
+            n -= TENS[p];
+            d++;
+        }
+        if (d != 0 || count != 0) {
+            MAP[y & 31][(x + count) & 31] = d + 48 - 32 + font_base;
+            count++;
+        }
     }
-    return count;
+    MAP[y & 31][(x + count) & 31] = (u8)n + 48 - 32 + font_base;
+    return count + 1;
 }

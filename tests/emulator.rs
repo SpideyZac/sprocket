@@ -1100,6 +1100,9 @@ fn standard_library() {
             font_load(128, Shade.Black);
             print(2, 3, \"Hi!\");
             u8 digits = print_u16(0, 5, 40960);
+            print_u16(0, 6, 0);
+            print_u16(0, 7, 65535);
+            print_u16(0, 8, 1005);
             sprites_hide_all();
             sprite_put(1, -4, 140, 7, FLIP_X);
             sprite_move(2, 10, 20);
@@ -1122,8 +1125,15 @@ fn standard_library() {
         [map(2, 3), map(3, 3), map(4, 3)],
         [tile(b'H'), tile(b'i'), tile(b'!')]
     );
-    assert_eq!(map(0, 5), tile(b'4'));
-    assert_eq!(map(4, 5), tile(b'0'));
+    let row = |y: u16, n: u16| -> Vec<u8> { (0..n).map(|x| map(x, y)).collect() };
+    let tiles = |s: &[u8]| -> Vec<u8> { s.iter().map(|&c| tile(c)).collect() };
+    assert_eq!(row(5, 5), tiles(b"40960"));
+    assert_eq!(row(6, 2), [tile(b'0'), 0]);
+    assert_eq!(row(7, 5), tiles(b"65535"));
+    assert_eq!(
+        row(8, 5),
+        [tile(b'1'), tile(b'0'), tile(b'0'), tile(b'5'), 0]
+    );
     assert_eq!(dump.byte(0xFE04), 156);
     assert_eq!(dump.byte(0xFE05), 4);
     assert_eq!(dump.byte(0xFE07), 0x20);

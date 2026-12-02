@@ -411,7 +411,11 @@ fn catch() {
             gb.set_buttons(button::RIGHT);
             frames(gb, 76);
         }
-        assert_ne!(map(gb, 7, 0), b'0', "{opt:?}: caught a star");
+        let first = map(gb, 7, 0);
+        assert!(
+            (b'1'..=b'9').contains(&first),
+            "{opt:?}: caught a star, and the handler drew the score ({first})"
+        );
         // The first game shows no best score; the next shows this one's, from the save.
         assert_eq!(map(gb, 16, 0), b'0', "{opt:?}");
         let score: Vec<u8> = (7..10).map(|x| map(gb, x, 0)).collect();
