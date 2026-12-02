@@ -131,8 +131,9 @@ public void print(u8 x, u8 y, const u8 text[]) {
 const u16 TENS[4] = {10000, 1000, 100, 10};
 
 // Writes `n` in decimal from column `x` of row `y`, and returns how many digits it took. Call
-// with the LCD off or during vblank: it counts digits by subtraction, without dividing, so it
-// fits in vblank.
+// with the LCD off or during vblank. It counts digits by subtraction, without dividing, but
+// still takes about 500 machine cycles optimized and 1,200 at `-O0`, a good part of vblank's
+// 1,140: a handler that does more should copy digits worked out outside it instead.
 public u8 print_u16(u8 x, u8 y, u16 n) {
     u8 count = 0;
     for (u8 p = 0; p < 4; p++) {
