@@ -2,6 +2,10 @@
 
 Every release, newest first. Sprocket follows [semantic versioning](https://semver.org); the [stability policy](https://spideyzac.github.io/sprocket/language.html#stability) says what that covers.
 
+## [1.0.1] - 2026-12-04
+
+- Fixed: the test that checks the tutorial's listing against `examples/dodge` failed on Windows checkouts with CRLF line endings.
+
 ## [1.0.0] - 2026-12-04
 
 The first stable release.
