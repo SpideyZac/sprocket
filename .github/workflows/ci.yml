@@ -29,3 +29,33 @@ jobs:
       - run: cargo test
       # Fails when a benchmark's ROM, RAM, or cycles grew past bench/baseline.json.
       - run: cargo run --release -- bench --check
+
+  # Every OS must build byte-identical ROMs from the same source.
+  rom-hashes:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup update stable && rustup default stable
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libasound2-dev pkg-config
+      - run: cargo build --release
+      - run: bash scripts/rom-hashes.sh target/release/sprk > hashes-${{ runner.os }}.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hashes-${{ runner.os }}
+          path: hashes-${{ runner.os }}.txt
+
+  reproducible:
+    needs: rom-hashes
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+      - run: diff hashes-Linux.txt hashes-macOS.txt && diff hashes-Linux.txt hashes-Windows.txt
