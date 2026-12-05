@@ -194,7 +194,7 @@ fn builds_are_reproducible() {
     }
 }
 
-//// Checks that a documented program is formatted, compiles at every level, and keeps its budgets.
+/// Checks that a documented program is formatted, compiles at every level, and keeps its budgets.
 fn check_program(src: &str, origin: &str) {
     let formatted = fmt::format(src).unwrap_or_else(|d| panic!("{origin}:\n{src}\n{d:#?}"));
     assert_eq!(formatted.trim_end(), src.trim(), "{origin}: not formatted");

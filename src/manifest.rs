@@ -4,7 +4,7 @@
 //! `false`, or integers.
 //!
 //! ```toml
-//! main = "game.spk"   # the root file, when `sprk pack` is given the directory
+//! main = "game.spk"   # the root file, for commands given the directory
 //! title = "My Game"   # the header title, at most 15 characters
 //! mbc = "mbc5"        # "none", "mbc1", "mbc3", or "mbc5"; else the smallest that fits
 //! battery = true      # battery-backed RAM even without `sram` globals
