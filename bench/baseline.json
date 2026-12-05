@@ -79,6 +79,16 @@
     "-O2 --profile": { "rom": 8193, "ram": 534, "cycles": 2039962 },
     "-Os --profile": { "rom": 8193, "ram": 534, "cycles": 2039962 }
   },
+  "dodge/": {
+    "-O0": { "rom": 30127, "ram": 1030, "cycles": 10452094 },
+    "-O1": { "rom": 7671, "ram": 351, "cycles": 5653116 },
+    "-O2": { "rom": 6120, "ram": 353, "cycles": 3956325 },
+    "-Os": { "rom": 6145, "ram": 354, "cycles": 4481307 },
+    "-Oz": { "rom": 5679, "ram": 354, "cycles": 5532392 },
+    "-Ocycles": { "rom": 6930, "ram": 368, "cycles": 3950227 },
+    "-O2 --profile": { "rom": 6529, "ram": 373, "cycles": 3953902 },
+    "-Os --profile": { "rom": 6529, "ram": 373, "cycles": 3953902 }
+  },
   "platformer/": {
     "-O0": { "rom": 33575, "ram": 1622, "cycles": 2921980 },
     "-O1": { "rom": 9104, "ram": 911, "cycles": 1658551 },
