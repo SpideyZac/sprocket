@@ -758,9 +758,8 @@ mod tests {
         ] {
             let mut apu = Apu::new();
             apu.set_sample_rate(32768.0);
-            for i in 0..16 {
-                apu.wave_ram[i] = if i < 8 { 0xFF } else { 0x00 };
-            }
+            apu.wave_ram[..8].fill(0xFF);
+            apu.wave_ram[8..].fill(0x00);
             for &(addr, v) in setup {
                 apu.write(addr, v);
             }

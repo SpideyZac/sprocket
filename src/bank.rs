@@ -503,12 +503,12 @@ pub(crate) fn place(r: &Request) -> Result<Placement, String> {
             ));
         }
     }
-    for f in 0..n {
-        if r.code[f] > BANK_SIZE {
+    for (f, &code) in r.code.iter().enumerate().take(n) {
+        if code > BANK_SIZE {
             return Err(format!(
                 "`{}` is {} bytes of code, more than a bank holds ({})",
                 name(f),
-                r.code[f],
+                code,
                 kib(BANK_SIZE)
             ));
         }
