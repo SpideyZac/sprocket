@@ -1,0 +1,26 @@
+name: Miscompilation
+description: A compiled program does something other than the language says, or differs between levels.
+labels: [miscompilation]
+body:
+  - type: textarea
+    attributes:
+      label: Program
+      description: The smallest program that shows it.
+      render: c
+    validations:
+      required: true
+  - type: textarea
+    attributes:
+      label: Expected and actual
+      description: What it should do, what it does, and at which levels (`-O0`, `-O2`, ...).
+    validations:
+      required: true
+  - type: textarea
+    attributes:
+      label: Bisect
+      description: "If it differs between levels, the step that `--opt-bisect=N` blames (see the optimizing guide)."
+  - type: input
+    attributes:
+      label: Version and system
+    validations:
+      required: true

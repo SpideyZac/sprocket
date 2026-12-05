@@ -1,0 +1,21 @@
+name: Bug
+description: Something in sprk, the emulator, or the tools does not work.
+labels: [bug]
+body:
+  - type: textarea
+    attributes:
+      label: What happened
+      description: What you did, what you expected, and what happened instead. Include any error message.
+    validations:
+      required: true
+  - type: textarea
+    attributes:
+      label: Program
+      description: The smallest program that shows it, if any.
+      render: c
+  - type: input
+    attributes:
+      label: Version and system
+      description: "The output of `sprk --version`, and your operating system."
+    validations:
+      required: true

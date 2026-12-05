@@ -1,0 +1,22 @@
+name: Language proposal
+description: Propose a change to the language or the standard library (see CONTRIBUTING.md).
+labels: [proposal]
+body:
+  - type: textarea
+    attributes:
+      label: Problem
+      description: What is hard or impossible to write today?
+    validations:
+      required: true
+  - type: textarea
+    attributes:
+      label: Proposal
+      description: The change, with code before and after.
+    validations:
+      required: true
+  - type: textarea
+    attributes:
+      label: Effects
+      description: What it does to existing programs, generated code, and the tools (formatter, language server, debugger).
+    validations:
+      required: true
