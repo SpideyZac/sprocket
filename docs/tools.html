@@ -43,6 +43,7 @@
   <tr><td><code>sprk fmt [--check] file.spk | dir ...</code></td><td>Formats source files in place: spacing, indentation, blank lines, and where braces and <code>else</code> go. Line breaks and comments stay as written. <code>--check</code> only lists the files that are not formatted, and fails if there are any.</td></tr>
   <tr><td><code>sprk lsp</code>, <code>sprk dap</code></td><td>The language server and the debug adapter, for editors (see <a href="#editors">Editors</a>).</td></tr>
   <tr><td><code>sprk bench [dir] [--check | --save]</code></td><td>Measures the benchmarks against their baseline (see <a href="optimizing.html#bench">Benchmarks</a>).</td></tr>
+  <tr><td><code>sprk --version</code></td><td>Prints the version, for bug reports.</td></tr>
   <tr><td><code>sprk superopt file.spk | dir ...</code></td><td>Searches the given programs' code for peephole rules, and prints them as Rust for the compiler's <code>src/rules.rs</code>.</td></tr>
 </table>
 <p>Options for commands that build:</p>
@@ -57,7 +58,7 @@
 <h2>Cartridges</h2>
 <p>A ROM that fits in 32 KiB with no cartridge RAM has no controller. Otherwise the smallest cartridge that holds it gets MBC1 (up to 512 KiB of ROM and 32 KiB of RAM), or MBC5 past that (up to 8 MiB); MBC3 (without the clock) only when asked for. <code>sram</code> globals give the cartridge 8 KiB of battery-backed RAM; globals placed in cartridge RAM give it RAM, kept on while the program runs. <code>sprk run</code> keeps a battery's RAM in <code>file.sav</code> beside the program.</p>
 <p>A manifest, <code>sprocket.toml</code> beside the root file, describes the cartridge for every command that builds:</p>
-<pre><code>main = "game.spk"   # the root file, beside this one (default game.spk)
+<pre><code>main = "game.spk"   # the root file, beside this one; needed to give commands the folder
 title = "My Game"   # the header title: at most 15 characters (else the file's name)
 mbc = "mbc5"        # the controller; else the smallest that fits
 battery = true      # battery-backed RAM even without sram globals

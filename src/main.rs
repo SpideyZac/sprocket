@@ -13,6 +13,7 @@ use sprk::ir::Module;
 use sprk::load::SourceFile;
 
 const USAGE: &str = "usage: sprk new <dir>  (a new game to start from)
+       sprk --version
        sprk check <file.spk | dir>
        sprk build <file.spk | dir> [-o <out.gb>] [-O<level>] [--report] [--test-dump]
        sprk pack <file.spk | dir> [-o <out.gb>] [-O<level>] [--verify] [--label <out.svg>]
@@ -70,6 +71,10 @@ fn main() -> ExitCode {
         [cmd, rest @ ..] if cmd == "bench" => bench(rest),
         [cmd, rest @ ..] if cmd == "superopt" && !rest.is_empty() => superopt(rest),
         [cmd, rest @ ..] if cmd == "fmt" => fmt(rest),
+        [cmd] if cmd == "--version" || cmd == "version" => {
+            println!("sprk {}", env!("CARGO_PKG_VERSION"));
+            ExitCode::SUCCESS
+        }
         [cmd] if cmd == "dap" => {
             dap::serve();
             ExitCode::SUCCESS

@@ -492,3 +492,10 @@ fn new_makes_a_game_that_passes_its_tests() {
     assert!(!ok && err.contains("is not empty"), "{err}");
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn version_names_the_release() {
+    let (ok, out, _) = sprk(&["--version"]);
+    assert!(ok, "{out}");
+    assert_eq!(out.trim(), format!("sprk {}", env!("CARGO_PKG_VERSION")));
+}
