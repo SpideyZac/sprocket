@@ -107,6 +107,7 @@ fn dodge() {
         .nth(1)
         .and_then(|rest| rest.split("</code>").next())
         .expect("the tutorial's full listing")
+        .replace("\r\n", "\n")
         .replace("&lt;", "<")
         .replace("&gt;", ">")
         .replace("&amp;", "&");
