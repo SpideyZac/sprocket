@@ -1,0 +1,61 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - os: ubuntu-latest
+            name: sprk-linux-x86_64
+            bin: sprk
+          - os: macos-latest
+            name: sprk-macos-arm64
+            bin: sprk
+          - os: windows-latest
+            name: sprk-windows-x86_64.exe
+            bin: sprk.exe
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup update stable && rustup default stable
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libasound2-dev pkg-config
+      - run: cargo build --release --locked
+      - run: mkdir dist && cp target/release/${{ matrix.bin }} dist/${{ matrix.name }}
+      # Signs a statement that this file was built here, from this tag.
+      - uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: dist/${{ matrix.name }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.name }}
+          path: dist/${{ matrix.name }}
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      # The release notes are the tag's section of the changelog.
+      - run: >-
+          awk -v v="${GITHUB_REF_NAME#v}" '/^## / { on = index($0, "[" v "]") > 0; next } on'
+          CHANGELOG.md > notes.md
+      - run: gh release create "$GITHUB_REF_NAME" dist/* --notes-file notes.md --verify-tag
+        env:
+          GH_TOKEN: ${{ github.token }}
